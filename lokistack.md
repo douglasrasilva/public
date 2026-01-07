@@ -685,8 +685,6 @@ spec:
         - system:serviceaccount:openshift-operators-redhat:loki-operator-controller-manager
         - system:serviceaccount:openshift-route-controller-manager:route-controller-manager-sa
         - system:serviceaccount:openshift-service-ca-operator:service-ca-operator
-        - system:serviceaccount:psc-group-sync-operator:controller-manager
-        - system:serviceaccount:psc-trident-operator:trident-operator
         verbs:
         - watch
         - get
