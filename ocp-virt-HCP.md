@@ -26940,41 +26940,6 @@ Para um ambiente que hospedará múltiplos Hosted Clusters, a confiabilidade des
 
 # Fase 2 — Bare Metal e instalação do Management Cluster
 
-## O que falta para concluirmos a Fase 2?
-
-Já cobrimos grande parte dos conhecimentos necessários para planejar e instalar o Management Cluster Bare Metal. Estamos entrando na parte de administração da infraestrutura física após a instalação, que será fundamental para sustentar o ambiente de OpenShift Virtualization.
-
-Considerando nosso roteiro original e o objetivo de adquirir autonomia operacional, proponho a seguinte evolução.
-
-### Conteúdo já estudado
-
-| Aula | Assunto | Situação |
-|---|---|---|
-| 1 | Requisitos de hardware e dimensionamento | ✅ Estudado |
-| 2 | Arquitetura e fluxo de instalação IPI Bare Metal | ✅ Estudado |
-| 3 | Provisioning Network, Baremetal Network, BMC, VLANs, bonds e MTU | ✅ Estudado |
-| 4 | DNS, DHCP, API VIP, Ingress VIP e Load Balancing | ✅ Estudado |
-| 5 | Elaboração do `install-config.yaml` | ✅ Estudado |
-| 6 | Preparação do provisioner RHEL 9.8 e execução da instalação | ✅ Estudado |
-
-### Conteúdo restante
-
-| Aula | Assunto | Situação |
-|---|---|---|
-| 7 | Bare Metal Operator, Ironic, BareMetalHost, Machine e MachineSet | 📖 Aula atual |
-| 8 | Adição, expansão, remoção e substituição de servidores físicos | ⏳ Pendente |
-| 9 | Failure Domains, distribuição física e alta disponibilidade | ⏳ Pendente |
-| 10 | Troubleshooting da instalação e do provisionamento Bare Metal | ⏳ Pendente |
-| 11 | Validação pós-instalação e preparação para OpenShift Virtualization | ⏳ Pendente |
-
-Essas quatro aulas restantes, após a atual, representam uma divisão didática proposta para completar a Fase 2.
-
-Manteremos os assuntos de manutenção avançada, upgrades, disaster recovery e troubleshooting envolvendo múltiplas camadas nas fases 6 e 7.
-
-Ao concluir a Fase 2, o objetivo será conseguir instalar, administrar, expandir e diagnosticar a infraestrutura física sobre a qual construiremos o restante da arquitetura.
-
----
-
 # Aula 7 — Bare Metal Operator, Ironic, BareMetalHost, Machine e MachineSet
 
 **Versão de referência:** OpenShift Container Platform 4.22.
