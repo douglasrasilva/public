@@ -26938,3 +26938,2638 @@ Para um ambiente que hospedará múltiplos Hosted Clusters, a confiabilidade des
 
 ---
 
+# Fase 2 — Bare Metal e instalação do Management Cluster
+
+## O que falta para concluirmos a Fase 2?
+
+Já cobrimos grande parte dos conhecimentos necessários para planejar e instalar o Management Cluster Bare Metal. Estamos entrando na parte de administração da infraestrutura física após a instalação, que será fundamental para sustentar o ambiente de OpenShift Virtualization.
+
+Considerando nosso roteiro original e o objetivo de adquirir autonomia operacional, proponho a seguinte evolução.
+
+### Conteúdo já estudado
+
+| Aula | Assunto | Situação |
+|---|---|---|
+| 1 | Requisitos de hardware e dimensionamento | ✅ Estudado |
+| 2 | Arquitetura e fluxo de instalação IPI Bare Metal | ✅ Estudado |
+| 3 | Provisioning Network, Baremetal Network, BMC, VLANs, bonds e MTU | ✅ Estudado |
+| 4 | DNS, DHCP, API VIP, Ingress VIP e Load Balancing | ✅ Estudado |
+| 5 | Elaboração do `install-config.yaml` | ✅ Estudado |
+| 6 | Preparação do provisioner RHEL 9.8 e execução da instalação | ✅ Estudado |
+
+### Conteúdo restante
+
+| Aula | Assunto | Situação |
+|---|---|---|
+| 7 | Bare Metal Operator, Ironic, BareMetalHost, Machine e MachineSet | 📖 Aula atual |
+| 8 | Adição, expansão, remoção e substituição de servidores físicos | ⏳ Pendente |
+| 9 | Failure Domains, distribuição física e alta disponibilidade | ⏳ Pendente |
+| 10 | Troubleshooting da instalação e do provisionamento Bare Metal | ⏳ Pendente |
+| 11 | Validação pós-instalação e preparação para OpenShift Virtualization | ⏳ Pendente |
+
+Essas quatro aulas restantes, após a atual, representam uma divisão didática proposta para completar a Fase 2.
+
+Manteremos os assuntos de manutenção avançada, upgrades, disaster recovery e troubleshooting envolvendo múltiplas camadas nas fases 6 e 7.
+
+Ao concluir a Fase 2, o objetivo será conseguir instalar, administrar, expandir e diagnosticar a infraestrutura física sobre a qual construiremos o restante da arquitetura.
+
+---
+
+# Aula 7 — Bare Metal Operator, Ironic, BareMetalHost, Machine e MachineSet
+
+**Versão de referência:** OpenShift Container Platform 4.22.
+
+Nesta aula, vamos compreender como o OpenShift continua administrando os servidores físicos após a conclusão da instalação IPI Bare Metal.
+
+Esse conhecimento será fundamental quando precisarmos:
+
+- Adicionar servidores físicos ao Management Cluster.
+- Expandir a capacidade do OpenShift Virtualization.
+- Substituir servidores com problemas.
+- Investigar falhas de provisionamento.
+- Diagnosticar problemas de comunicação com os BMCs.
+- Compreender os riscos de operações sobre recursos da Machine API.
+- Identificar dependências entre o gerenciamento do hardware e o funcionamento do cluster.
+
+---
+
+# 1. O que acontece com o gerenciamento do hardware após a instalação?
+
+Na aula anterior, estudamos que a instalação IPI Bare Metal utiliza inicialmente uma Bootstrap VM executada no provisioner.
+
+Essa Bootstrap VM executa os componentes responsáveis pelas primeiras operações de provisionamento dos servidores físicos.
+
+Após a inicialização do control plane, ocorre o **pivot**, momento em que as responsabilidades de gerenciamento são transferidas para o próprio cluster.
+
+## 1.1. Durante a instalação
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner RHEL 9.8"]
+        INSTALL[openshift-baremetal-install]
+
+        subgraph BOOT["Bootstrap VM"]
+            IRONIC[Ironic]
+            INSPECT[Componentes de inspeção]
+        end
+
+        INSTALL --> BOOT
+    end
+
+    subgraph OOB["Rede Out-of-Band"]
+        BMC1[iDRAC master-0]
+        BMC2[iDRAC master-1]
+        BMC3[iDRAC master-2]
+        BMC4[iDRAC workers]
+    end
+
+    IRONIC --> BMC1
+    IRONIC --> BMC2
+    IRONIC --> BMC3
+    IRONIC --> BMC4
+```
+
+## 1.2. Após a instalação
+
+```mermaid
+flowchart TB
+
+    subgraph OCP["Management Cluster OpenShift 4.22"]
+
+        CBO[Cluster Baremetal Operator]
+
+        subgraph MACHINE["Machine API"]
+            MS[MachineSet]
+            M[Machine]
+        end
+
+        subgraph METAL["Metal3"]
+            BMO[Bare Metal Operator]
+            IRONIC[Ironic]
+        end
+
+        BMH[BareMetalHost]
+
+        CBO --> METAL
+        MS --> M
+        M --> BMH
+        BMO --> BMH
+        BMO --> IRONIC
+    end
+
+    subgraph OOB["Rede Out-of-Band"]
+        BMC1[iDRAC master-0]
+        BMC2[iDRAC master-1]
+        BMC3[iDRAC master-2]
+        BMC4[iDRAC workers]
+    end
+
+    IRONIC --> BMC1
+    IRONIC --> BMC2
+    IRONIC --> BMC3
+    IRONIC --> BMC4
+```
+
+A infraestrutura definitiva de gerenciamento passa a existir dentro do próprio OpenShift.
+
+O provisioner deixa de ser responsável pela execução dos componentes temporários de instalação.
+
+Uma consequência arquitetural importante é que o Management Cluster passa a participar diretamente da administração do hardware sobre o qual ele próprio está executando.
+
+---
+
+# 2. Visão geral dos componentes
+
+Antes de aprofundarmos cada componente, precisamos compreender suas responsabilidades.
+
+| Componente | Tipo | Responsabilidade |
+|---|---|---|
+| Cluster Baremetal Operator | Operator | Implantar e manter a infraestrutura Metal3 |
+| Bare Metal Operator | Operator | Reconciliar e administrar servidores físicos |
+| Ironic | Serviço de provisionamento | Executar operações de hardware |
+| Ironic Python Agent | Agente | Executar operações de provisionamento no servidor |
+| BareMetalHost | Custom Resource | Representar um servidor físico |
+| Machine | Custom Resource | Representar a infraestrutura necessária para um node |
+| MachineSet | Custom Resource | Gerenciar um conjunto de Machines |
+| Node | Recurso Kubernetes | Representar um servidor registrado no Kubernetes |
+| BMC | Hardware de gerenciamento | Controlar o servidor independentemente do sistema operacional |
+
+Esses componentes trabalham em diferentes níveis de abstração.
+
+```mermaid
+flowchart TB
+
+    ADMIN[Administrador]
+
+    MS[MachineSet<br/>Quantidade desejada]
+    M[Machine<br/>Instância de infraestrutura]
+    BMH[BareMetalHost<br/>Servidor físico]
+    BMO[Bare Metal Operator]
+    IRONIC[Ironic]
+    BMC[Baseboard Management Controller]
+    HW[Hardware físico]
+    OS[RHCOS]
+    NODE[Node Kubernetes]
+
+    ADMIN --> MS
+    MS --> M
+    M --> BMH
+    BMO --> BMH
+    BMO --> IRONIC
+    IRONIC --> BMC
+    BMC --> HW
+    HW --> OS
+    OS --> NODE
+    M -. status.nodeRef .-> NODE
+```
+
+Uma forma prática de compreender essa organização é associar cada recurso à pergunta que ele responde.
+
+| Recurso | Pergunta |
+|---|---|
+| MachineSet | Quantas máquinas devem existir? |
+| Machine | Qual instância de infraestrutura deve existir? |
+| BareMetalHost | Qual servidor físico está disponível ou sendo utilizado? |
+| Bare Metal Operator | Como reconciliar o estado desejado desse servidor? |
+| Ironic | Como executar as operações necessárias no hardware? |
+| Node | Qual servidor está registrado no Kubernetes? |
+
+Vamos aprofundar cada uma dessas responsabilidades.
+
+---
+
+# 3. Cluster Baremetal Operator — CBO
+
+## 3.1. Qual problema ele resolve?
+
+O Cluster Baremetal Operator é responsável por disponibilizar a infraestrutura de gerenciamento Bare Metal dentro do OpenShift.
+
+A documentação do OpenShift 4.22 estabelece que o CBO implanta os componentes necessários para transformar um servidor Bare Metal em um worker operacional.
+
+Ele garante que o deployment `metal3`, composto pelos componentes do Bare Metal Operator e do Ironic, execute em um dos control plane nodes do cluster.
+
+## 3.2. Arquitetura
+
+```mermaid
+flowchart TB
+
+    CBO[Cluster Baremetal Operator]
+
+    subgraph CONTROL["Control Plane"]
+        M0[master-0]
+        M1[master-1]
+        M2[master-2]
+
+        subgraph METAL["Deployment metal3"]
+            BMO[Bare Metal Operator]
+            IRONIC[Ironic]
+        end
+
+        M1 -. Executando neste exemplo .-> METAL
+    end
+
+    CBO --> METAL
+
+    IRONIC --> BMC[BMCs dos servidores físicos]
+```
+
+O diagrama representa uma distribuição ilustrativa. O deployment não precisa permanecer especificamente no `master-1`.
+
+## 3.3. Diferença entre CBO e BMO
+
+Essa distinção é importante para troubleshooting.
+
+| Característica | Cluster Baremetal Operator | Bare Metal Operator |
+|---|---|---|
+| Abreviação | CBO | BMO |
+| Responsabilidade principal | Gerenciar a infraestrutura Metal3 | Gerenciar hosts físicos |
+| Objeto de gerenciamento | Componentes de gerenciamento Bare Metal | BareMetalHost e recursos relacionados |
+| Interação com Ironic | Disponibiliza sua infraestrutura | Utiliza sua API |
+| Escopo | Plataforma | Hardware físico |
+
+Podemos representar a relação da seguinte forma:
+
+```mermaid
+flowchart LR
+
+    CBO[CBO] -->|Mantém| METAL[Metal3]
+    METAL --> BMO[BMO]
+    METAL --> IRONIC[Ironic]
+    BMO -->|Utiliza API| IRONIC
+    IRONIC --> HW[Hardware]
+```
+
+## 3.4. Dependência com as capabilities do OpenShift
+
+O OpenShift possui uma capability denominada `baremetal`.
+
+A documentação estabelece que:
+
+- A capability `baremetal` é necessária para instalações IPI Bare Metal.
+- A capability `baremetal` depende da capability `MachineAPI`.
+- Desabilitar `baremetal` impede o provisionamento e o gerenciamento dos servidores físicos pelo cluster.
+- A Red Hat recomenda considerar sua desabilitação somente em ambientes UPI sem recursos `BareMetalHost`.
+
+> **Cuidado em produção:** no nosso Management Cluster IPI Bare Metal, a infraestrutura de gerenciamento Bare Metal deve permanecer habilitada mesmo depois que todos os servidores estiverem instalados e operacionais.
+
+## 3.5. Como verificar o CBO
+
+Podemos começar verificando o Cluster Operator correspondente.
+
+```bash
+oc get clusteroperator baremetal
+```
+
+Resultado esperado, de forma ilustrativa:
+
+```text
+NAME        VERSION   AVAILABLE   PROGRESSING   DEGRADED
+baremetal   4.22.z    True        False         False
+```
+
+Para obter mais informações:
+
+```bash
+oc describe clusteroperator baremetal
+```
+
+Observe especialmente as condições e respectivas mensagens.
+
+Uma condição saudável do Cluster Operator é uma evidência sobre o funcionamento do componente. Ela não comprova individualmente a conectividade de todos os BMCs ou a integridade de todos os servidores físicos.
+
+---
+
+# 4. Bare Metal Operator — BMO
+
+## 4.1. Qual problema ele resolve?
+
+Imagine que precisamos administrar 50 servidores físicos.
+
+Sem uma camada de gerenciamento declarativo, poderíamos ter de realizar individualmente operações como:
+
+- Acessar o iDRAC.
+- Consultar o hardware.
+- Verificar o estado de energia.
+- Montar imagens de instalação.
+- Verificar discos.
+- Alterar parâmetros de firmware.
+- Iniciar um processo de instalação.
+
+O Bare Metal Operator permite representar e administrar esses equipamentos por meio da API do OpenShift.
+
+O principal recurso utilizado para isso é o `BareMetalHost`.
+
+## 4.2. Responsabilidades do BMO
+
+Segundo a documentação do OpenShift 4.22, o BMO pode executar operações como:
+
+- Provisionar hosts físicos com uma imagem específica.
+- Ligar servidores.
+- Desligar servidores.
+- Inspecionar componentes de hardware.
+- Consultar e configurar parâmetros de BIOS.
+- Atualizar ou realizar downgrade de firmware.
+- Executar operações de limpeza de discos.
+- Manter um inventário dos servidores físicos.
+
+O BMO utiliza o serviço de API do Ironic para interagir com o hardware.
+
+## 4.3. Funcionamento da reconciliação
+
+Assim como outros Operators do OpenShift, o BMO trabalha com o modelo declarativo.
+
+```mermaid
+flowchart TD
+
+    SPEC[BareMetalHost.spec]
+    BMO[Bare Metal Operator]
+    CURRENT[Estado observado do servidor]
+    COMPARE{Estado corresponde<br/>ao desejado?}
+    ACTION[Solicitar operação ao Ironic]
+    HW[Executar operação no hardware]
+    STATUS[Atualizar BareMetalHost.status]
+
+    SPEC --> BMO
+    CURRENT --> BMO
+    BMO --> COMPARE
+
+    COMPARE -->|Sim| STATUS
+    COMPARE -->|Não| ACTION
+
+    ACTION --> HW
+    HW --> CURRENT
+
+    STATUS --> BMO
+```
+
+Essa é uma representação conceitual do processo de reconciliação. A documentação consultada não especifica a implementação interna de cada loop, seus intervalos ou a ordem exata das chamadas de API.
+
+### Exemplo de reconciliação de energia
+
+Considere o seguinte estado desejado:
+
+```yaml
+spec:
+  online: true
+```
+
+E o estado observado:
+
+```yaml
+status:
+  poweredOn: false
+```
+
+Existe uma divergência entre a configuração desejada e o estado observado.
+
+O BMO possui mecanismos para solicitar ao Ironic uma operação de gerenciamento de energia, conforme as condições do host e de seu ciclo de vida.
+
+Quando a operação é concluída e observada, o status poderá apresentar:
+
+```yaml
+status:
+  poweredOn: true
+```
+
+### Consequência operacional
+
+Desligar manualmente um servidor pelo iDRAC pode gerar divergência em relação ao estado desejado registrado no OpenShift.
+
+Por isso, uma atividade de manutenção precisa considerar os controllers responsáveis pelo gerenciamento do equipamento.
+
+---
+
+# 5. Ironic — A camada de execução das operações físicas
+
+## 5.1. O que é o Ironic?
+
+O Ironic é o componente utilizado para executar operações de provisionamento e gerenciamento dos servidores físicos.
+
+O BMO utiliza sua API para solicitar operações.
+
+O Ironic, por sua vez, interage com os mecanismos de gerenciamento disponibilizados pelo hardware, incluindo os BMCs.
+
+```mermaid
+flowchart LR
+
+    BMO[Bare Metal Operator]
+
+    subgraph IR["Ironic"]
+        API[Ironic API]
+        OPS[Operações de provisionamento]
+    end
+
+    BMC[Dell iDRAC]
+    HW[Servidor físico]
+
+    BMO --> API
+    API --> OPS
+    OPS -->|Redfish| BMC
+    BMC --> HW
+```
+
+## 5.2. Responsabilidades do Ironic
+
+Entre as operações descritas no fluxo de provisionamento estão:
+
+| Operação | Finalidade |
+|---|---|
+| Registro | Estabelecer o gerenciamento do equipamento |
+| Inspeção | Obter informações de hardware |
+| Power Management | Controlar o estado de energia |
+| Virtual Media | Disponibilizar mídia de inicialização |
+| Cleaning | Preparar e limpar o equipamento |
+| Provisioning | Instalar a imagem do sistema operacional |
+| Deprovisioning | Remover a imagem provisionada |
+
+O Ironic permite que o BMO utilize uma interface de gerenciamento comum, mesmo quando existem diferenças entre os mecanismos disponibilizados pelos fabricantes.
+
+## 5.3. Comunicação com o Dell iDRAC
+
+No nosso laboratório:
+
+```yaml
+bmc:
+  address: idrac-virtualmedia://192.168.100.31/redfish/v1/Systems/System.Embedded.1
+```
+
+Essa configuração orienta a utilização do mecanismo Redfish Virtual Media específico para Dell.
+
+O fluxo funcional será semelhante ao seguinte:
+
+```mermaid
+sequenceDiagram
+
+    participant BMO as Bare Metal Operator
+    participant I as Ironic
+    participant B as Dell iDRAC
+    participant H as Servidor
+    participant IPA as Ironic Python Agent
+
+    BMO->>I: Solicitar provisionamento
+    I->>B: Consultar e controlar hardware
+    I->>B: Solicitar montagem da mídia
+    B->>H: Disponibilizar Virtual Media
+    I->>B: Solicitar boot
+    B->>H: Ligar servidor
+    H->>IPA: Inicializar ambiente de provisionamento
+    IPA->>I: Informar hardware
+    I->>IPA: Solicitar instalação do sistema
+    IPA->>H: Instalar RHCOS
+    I-->>BMO: Informar progresso
+```
+
+O diagrama simplifica as operações internas e destaca os participantes mais importantes para diagnóstico.
+
+## 5.4. Ironic Python Agent — IPA
+
+O IPA atua no ambiente de provisionamento inicializado no próprio servidor físico.
+
+Durante a instalação, ele participa de operações como:
+
+- Obtenção de informações de hardware.
+- Comunicação com o Ironic.
+- Execução das operações de instalação.
+- Execução do `coreos-installer`.
+- Gravação do RHCOS no disco selecionado.
+
+Observe a diferença entre os componentes.
+
+| Componente | Local de execução |
+|---|---|
+| BMO | Infraestrutura Metal3 do cluster |
+| Ironic | Infraestrutura Metal3 do cluster |
+| IPA | Ambiente de provisionamento inicializado no servidor físico |
+| BMC | Controladora de gerenciamento do servidor |
+| Kubelet | RHCOS instalado no servidor |
+
+O IPA participa do processo de provisionamento. O acompanhamento normal do servidor já registrado no Kubernetes envolve outros componentes, como o kubelet.
+
+---
+
+# 6. BareMetalHost — A representação do servidor físico
+
+## 6.1. O que é um BareMetalHost?
+
+O `BareMetalHost`, frequentemente abreviado como BMH, é o recurso utilizado para representar um equipamento físico dentro do OpenShift.
+
+Sua API é:
+
+```yaml
+apiVersion: metal3.io/v1alpha1
+kind: BareMetalHost
+```
+
+Na arquitetura IPI Bare Metal, esperamos encontrar os recursos de gerenciamento dos hosts no namespace:
+
+```text
+openshift-machine-api
+```
+
+O BMO mantém um inventário dos equipamentos associando cada servidor físico a uma instância de `BareMetalHost`.
+
+## 6.2. Exemplo de inventário do nosso Management Cluster
+
+```bash
+oc get bmh -n openshift-machine-api
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME       STATE                   CONSUMER             ONLINE   ERROR
+master-0   externally provisioned  mgmt-master-0        true
+master-1   externally provisioned  mgmt-master-1        true
+master-2   externally provisioned  mgmt-master-2        true
+worker-0   provisioned             mgmt-worker-x7k2p    true
+worker-1   provisioned             mgmt-worker-r9m4q    true
+worker-2   provisioned             mgmt-worker-z8t5s    true
+```
+
+Os nomes reais dependerão da instalação.
+
+Os estados apresentados refletem possibilidades encontradas nos exemplos oficiais da documentação 4.22, incluindo hosts do control plane identificados como `externally provisioned`. O estado de cada servidor deve ser consultado no ambiente real.
+
+## 6.3. O que significa cada coluna?
+
+| Coluna | Significado |
+|---|---|
+| NAME | Nome do recurso BareMetalHost |
+| STATE | Estado de provisionamento |
+| CONSUMER | Recurso que utiliza o servidor |
+| ONLINE | Estado de energia desejado |
+| ERROR | Erro associado ao gerenciamento ou provisionamento |
+| AGE | Tempo de existência do recurso |
+
+Um detalhe especialmente importante é a diferença entre a coluna `ONLINE` e o campo `status.poweredOn`.
+
+O primeiro representa a intenção declarada. O segundo representa o estado de energia observado.
+
+---
+
+# 7. Anatomia de um BareMetalHost
+
+O recurso possui duas seções fundamentais:
+
+```yaml
+spec:
+  # Estado desejado
+
+status:
+  # Estado observado
+```
+
+Vamos utilizar o `worker-0` como exemplo.
+
+## 7.1. Exemplo de recurso
+
+O YAML seguinte é uma representação didática simplificada de um host já associado a uma Machine. Não deve ser aplicado diretamente ao ambiente.
+
+```yaml
+apiVersion: metal3.io/v1alpha1
+kind: BareMetalHost
+
+metadata:
+  name: worker-0
+  namespace: openshift-machine-api
+
+  labels:
+    hardware-profile: virtualization
+    rack: rack-a
+
+spec:
+  online: true
+
+  architecture: x86_64
+
+  bootMode: UEFI
+
+  bootMACAddress: "00:11:22:33:44:31"
+
+  automatedCleaningMode: metadata
+
+  bmc:
+    address: idrac-virtualmedia://192.168.100.31/redfish/v1/Systems/System.Embedded.1
+    credentialsName: worker-0-bmc-secret
+    disableCertificateVerification: false
+
+  rootDeviceHints:
+    wwnWithExtension: "<WWN_DO_DISCO>"
+
+  consumerRef:
+    apiVersion: machine.openshift.io/v1beta1
+    kind: Machine
+    name: mgmt-worker-x7k2p
+    namespace: openshift-machine-api
+
+status:
+  operationalStatus: OK
+
+  poweredOn: true
+
+  provisioning:
+    state: provisioned
+
+  hardware:
+    cpu:
+      arch: x86_64
+      count: 64
+
+    ramMebibytes: 524288
+```
+
+Os labels `hardware-profile` e `rack` foram definidos como exemplo de organização do inventário do nosso laboratório.
+
+---
+
+# 8. Entendendo o BareMetalHost.spec
+
+## 8.1. `online`
+
+```yaml
+online: true
+```
+
+Define o estado desejado de energia do equipamento.
+
+| Valor | Estado desejado |
+|---|---|
+| `true` | Servidor ligado |
+| `false` | Servidor desligado |
+
+A alteração desse campo pode desencadear uma operação física de energia.
+
+> **Alerta crítico:** alterar `online` em um servidor que executa workloads, máquinas virtuais ou componentes do control plane pode provocar indisponibilidade. Esse campo não deve ser utilizado isoladamente como procedimento de manutenção.
+
+## 8.2. `bmc`
+
+```yaml
+bmc:
+  address: idrac-virtualmedia://192.168.100.31/redfish/v1/Systems/System.Embedded.1
+  credentialsName: worker-0-bmc-secret
+  disableCertificateVerification: false
+```
+
+Define como o BMO e o Ironic poderão acessar o sistema de gerenciamento do servidor.
+
+Observe uma diferença em relação ao `install-config.yaml`.
+
+Durante a instalação, fornecemos as credenciais dentro da configuração do host.
+
+No recurso `BareMetalHost`, o campo `credentialsName` referencia um Secret.
+
+```mermaid
+flowchart LR
+
+    BMH[BareMetalHost]
+    SECRET[Secret do BMC]
+    BMO[Bare Metal Operator]
+    I[Ironic]
+    BMC[iDRAC]
+
+    BMH -->|credentialsName| SECRET
+    BMO --> BMH
+    BMO --> SECRET
+    BMO --> I
+    I --> BMC
+```
+
+Para identificar o Secret associado:
+
+```bash
+oc get bmh worker-0 \
+  -n openshift-machine-api \
+  -o jsonpath='{.spec.bmc.credentialsName}{"\n"}'
+```
+
+Resultado ilustrativo:
+
+```text
+worker-0-bmc-secret
+```
+
+Verifique a existência do recurso sem expor seu conteúdo:
+
+```bash
+oc get secret worker-0-bmc-secret \
+  -n openshift-machine-api
+```
+
+## 8.3. `bootMACAddress`
+
+```yaml
+bootMACAddress: "00:11:22:33:44:31"
+```
+
+Identifica a interface de rede utilizada no contexto de provisionamento do equipamento.
+
+Em servidores com diversas NICs, essa informação deve corresponder ao inventário físico.
+
+Mesmo utilizando bonds no sistema operacional, o processo de provisionamento precisa identificar corretamente as interfaces físicas envolvidas.
+
+## 8.4. `bootMode`
+
+```yaml
+bootMode: UEFI
+```
+
+A documentação apresenta os seguintes modos:
+
+| Valor | Descrição |
+|---|---|
+| `UEFI` | Inicialização UEFI |
+| `legacy` | Inicialização BIOS tradicional |
+| `UEFISecureBoot` | UEFI com Secure Boot |
+
+O valor padrão documentado é `UEFI`.
+
+## 8.5. `rootDeviceHints`
+
+```yaml
+rootDeviceHints:
+  wwnWithExtension: "<WWN_DO_DISCO>"
+```
+
+Orienta a seleção do dispositivo que receberá a imagem do sistema operacional.
+
+Para o nosso cenário, esse parâmetro é especialmente relevante porque os servidores poderão possuir discos dedicados a diferentes finalidades.
+
+```text
+worker-0
+│
+├── Disco 1 — Sistema operacional RHCOS
+├── Disco 2 — Storage para virtualização
+├── Disco 3 — Storage para virtualização
+└── Disco 4 — Storage para virtualização
+```
+
+O `rootDeviceHints` orienta a escolha do destino da instalação.
+
+Ele não representa uma política de proteção dos demais discos contra todas as operações possíveis de limpeza e provisionamento.
+
+## 8.6. `networkData`
+
+O campo `networkData` permite referenciar um Secret que contém os dados de configuração de rede utilizados durante a inicialização do host.
+
+Exemplo estrutural:
+
+```yaml
+networkData:
+  name: worker-0-network-data
+  namespace: openshift-machine-api
+```
+
+Esse recurso é particularmente relevante em ambientes que utilizam:
+
+- IPs estáticos.
+- Bonds.
+- VLANs.
+- Rotas específicas.
+- Servidores DNS definidos por host.
+
+Convém distinguir os dois momentos da configuração.
+
+| Momento | Recurso |
+|---|---|
+| Instalação inicial | `install-config.yaml` e `hosts[].networkConfig` |
+| Representação dos dados de provisionamento do BMH | `spec.networkData` |
+| Alterações de rede no sistema já implantado | Kubernetes NMState Operator |
+
+## 8.7. `consumerRef`
+
+```yaml
+consumerRef:
+  apiVersion: machine.openshift.io/v1beta1
+  kind: Machine
+  name: mgmt-worker-x7k2p
+  namespace: openshift-machine-api
+```
+
+Esse é um dos campos mais importantes para compreender a arquitetura.
+
+Ele identifica o recurso que utiliza aquele servidor físico.
+
+Em um ambiente integrado à Machine API, esse consumidor pode ser uma `Machine`.
+
+```mermaid
+flowchart LR
+
+    BMH["BareMetalHost<br/>worker-0"]
+
+    MACHINE["Machine<br/>mgmt-worker-x7k2p"]
+
+    BMH -->|spec.consumerRef| MACHINE
+```
+
+Para consultar:
+
+```bash
+oc get bmh worker-0 \
+  -n openshift-machine-api \
+  -o jsonpath='{.spec.consumerRef.name}{"\n"}'
+```
+
+Exemplo:
+
+```text
+mgmt-worker-x7k2p
+```
+
+Se não houver um consumidor, isso indica que outro recurso não está atualmente referenciado nesse campo.
+
+Para determinar se o host pode ser utilizado, também precisamos avaliar seu estado de provisionamento, condições operacionais e critérios de seleção.
+
+## 8.8. `automatedCleaningMode`
+
+```yaml
+automatedCleaningMode: metadata
+```
+
+Controla a realização de limpeza automática durante operações de provisionamento e desprovisionamento.
+
+| Valor | Comportamento documentado |
+|---|---|
+| `metadata` | Habilita a limpeza automática |
+| `disabled` | Ignora a limpeza automática |
+
+O valor padrão é:
+
+```yaml
+automatedCleaningMode: metadata
+```
+
+> **Cuidado:** habilitar limpeza automática não deve ser interpretado como comprovação de sanitização completa e segura de todos os dados dos discos. Requisitos de descarte e segurança precisam ser avaliados separadamente.
+
+## 8.9. `externallyProvisioned`
+
+```yaml
+externallyProvisioned: true
+```
+
+Indica que o provisionamento e o desprovisionamento da imagem do host são gerenciados externamente.
+
+A documentação estabelece que, nessa condição:
+
+- O estado de energia ainda pode ser administrado por `online`.
+- O inventário de hardware continua sendo acompanhado.
+- O Metal3 não executa operações de provisionamento ou desprovisionamento da imagem do sistema.
+
+Essa distinção será importante quando analisarmos os servidores de control plane.
+
+---
+
+# 9. Entendendo o BareMetalHost.status
+
+O `status` representa as informações observadas pelos componentes de gerenciamento.
+
+É uma das primeiras fontes de diagnóstico quando um servidor físico apresenta problemas.
+
+```bash
+oc get bmh worker-0 \
+  -n openshift-machine-api \
+  -o yaml
+```
+
+## 9.1. `status.operationalStatus`
+
+Representa a condição operacional do gerenciamento do servidor.
+
+| Valor | Significado |
+|---|---|
+| `OK` | Informações conhecidas e gerenciamento operacional |
+| `discovered` | Informações ausentes ou parcialmente funcionais |
+| `error` | Erro que exige investigação |
+| `delayed` | Provisionamento adiado para limitar operações simultâneas |
+| `detached` | Host marcado como não gerenciado |
+
+Exemplo:
+
+```yaml
+status:
+  operationalStatus: OK
+```
+
+Consulta:
+
+```bash
+oc get bmh worker-0 \
+  -n openshift-machine-api \
+  -o jsonpath='{.status.operationalStatus}{"\n"}'
+```
+
+## 9.2. `status.poweredOn`
+
+```yaml
+status:
+  poweredOn: true
+```
+
+Indica o estado observado de energia.
+
+Podemos consultar o estado desejado e o observado simultaneamente.
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,DESIRED:.spec.online,OBSERVED:.status.poweredOn'
+```
+
+Exemplo:
+
+```text
+HOST       DESIRED   OBSERVED
+master-0   true      true
+master-1   true      true
+master-2   true      true
+worker-0   true      true
+worker-1   true      false
+worker-2   true      true
+```
+
+O `worker-1` apresenta uma divergência que merece investigação.
+
+Esse resultado isolado ainda não identifica sua causa. Pode existir uma operação em andamento, falha de comunicação ou problema de energia.
+
+## 9.3. `status.hardware`
+
+Contém informações obtidas durante a identificação do hardware.
+
+Entre os dados documentados estão:
+
+- Arquitetura do processador.
+- Modelo da CPU.
+- Quantidade de CPUs.
+- Flags da CPU.
+- Memória.
+- Interfaces de rede.
+- MAC addresses.
+- Informações de firmware.
+- Dispositivos de armazenamento.
+- Tamanho e número de série de discos.
+
+Exemplo simplificado:
+
+```yaml
+status:
+  hardware:
+
+    cpu:
+      arch: x86_64
+      count: 64
+      model: "<MODELO_CPU>"
+
+    ramMebibytes: 524288
+
+    nics:
+      - name: eno1
+        mac: "00:11:22:33:44:31"
+        speedGbps: 25
+
+      - name: eno2
+        mac: "00:11:22:33:44:32"
+        speedGbps: 25
+
+    storage:
+      - name: /dev/sda
+        sizeBytes: 960000000000
+        serialNumber: "<SERIAL>"
+```
+
+## 9.4. Consultando o inventário de hardware
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,CPU:.status.hardware.cpu.count,RAM_MIB:.status.hardware.ramMebibytes'
+```
+
+Exemplo ilustrativo:
+
+```text
+HOST       CPU   RAM_MIB
+master-0   32    131072
+master-1   32    131072
+master-2   32    131072
+worker-0   64    524288
+worker-1   64    524288
+worker-2   64    524288
+```
+
+Essas informações podem auxiliar no levantamento de capacidade física para o OpenShift Virtualization.
+
+Entretanto, não devemos calcular a capacidade disponível para VMs utilizando exclusivamente esses valores.
+
+A quantidade de recursos efetivamente disponibilizada pelo Kubernetes e os recursos consumidos pela plataforma precisarão ser considerados posteriormente.
+
+## 9.5. Recurso HardwareData
+
+A documentação do OpenShift 4.22 também disponibiliza informações de hardware por meio do recurso `HardwareData`.
+
+```bash
+oc get hardwaredata \
+  -n openshift-machine-api
+```
+
+Para consultar um equipamento:
+
+```bash
+oc get hardwaredata worker-0 \
+  -n openshift-machine-api \
+  -o yaml
+```
+
+Esse recurso constitui uma fonte adicional para consultar o inventário físico obtido durante as operações de gerenciamento.
+
+---
+
+# 10. Estados do ciclo de vida de um BareMetalHost
+
+O campo central para acompanhar o provisionamento é:
+
+```yaml
+status:
+  provisioning:
+    state: provisioned
+```
+
+Consulta:
+
+```bash
+oc get bmh worker-0 \
+  -n openshift-machine-api \
+  -o jsonpath='{.status.provisioning.state}{"\n"}'
+```
+
+## 10.1. Estados documentados no OpenShift 4.22
+
+| Estado | Significado |
+|---|---|
+| Vazio | Nenhuma operação de provisionamento em andamento |
+| `unmanaged` | Informações insuficientes para registro |
+| `registering` | Validação das informações do BMC |
+| `inspecting` | Coleta das informações de hardware |
+| `match profile` | Comparação do hardware com perfis conhecidos |
+| `available` | Host disponível para provisionamento |
+| `preparing` | Preparação e aplicação de configurações |
+| `provisioning` | Gravação da imagem no armazenamento |
+| `provisioned` | Imagem gravada no armazenamento |
+| `externally provisioned` | Imagem gerenciada externamente ao Metal3 |
+| `deprovisioning` | Remoção da imagem provisionada |
+| `deleting` | Remoção do recurso de gerenciamento |
+
+## 10.2. Fluxo conceitual de provisionamento
+
+```mermaid
+stateDiagram-v2
+
+    [*] --> Registering
+
+    Registering --> Inspecting
+    Inspecting --> MatchProfile
+    MatchProfile --> Available
+
+    Available --> Preparing
+    Preparing --> Provisioning
+    Provisioning --> Provisioned
+
+    Provisioned --> Deprovisioning
+    Deprovisioning --> Available
+
+    Available --> Deleting
+    Deleting --> [*]
+```
+
+Esse diagrama apresenta uma trajetória simplificada do ciclo de vida. Estados intermediários e transições podem variar conforme a configuração e as operações solicitadas.
+
+## 10.3. Diferença entre `available` e `provisioned`
+
+### Available
+
+```yaml
+status:
+  provisioning:
+    state: available
+```
+
+O servidor está disponível para receber uma operação de provisionamento.
+
+Exemplo de utilização:
+
+```text
+Servidor físico instalado no rack
+        ↓
+BMC configurado
+        ↓
+BareMetalHost registrado
+        ↓
+Hardware inspecionado
+        ↓
+Available
+```
+
+Esse servidor poderá compor a capacidade física disponível para expansão.
+
+### Provisioned
+
+```yaml
+status:
+  provisioning:
+    state: provisioned
+```
+
+O provisionador gravou uma imagem no armazenamento do servidor.
+
+O próximo ponto de análise é determinar se o sistema operacional inicializou corretamente e se o servidor ingressou no cluster.
+
+> **Conceito fundamental:** um `BareMetalHost` em `provisioned` ainda pode estar associado a um servidor que não conseguiu se registrar como `Node` ou que está `NotReady`.
+
+---
+
+# 11. Machine API — A camada de gerenciamento de máquinas
+
+O OpenShift utiliza a Machine API para administrar o ciclo de vida da infraestrutura dos nodes após a instalação.
+
+Essa API é baseada em recursos derivados do projeto Cluster API e em recursos específicos do OpenShift.
+
+Os dois principais recursos são:
+
+- `Machine`.
+- `MachineSet`.
+
+## 11.1. Comparação com o VMware
+
+No VMware, você provavelmente já executou:
+
+```bash
+oc get machines \
+  -n openshift-machine-api
+```
+
+E:
+
+```bash
+oc get machinesets \
+  -n openshift-machine-api
+```
+
+Esses recursos continuam existindo no IPI Bare Metal.
+
+O que muda é o mecanismo utilizado para disponibilizar a infraestrutura física.
+
+```mermaid
+flowchart TB
+
+    MS[MachineSet]
+    M[Machine]
+
+    MS --> M
+
+    M --> VSPHERE[vSphere Provider]
+    M --> METAL[Bare Metal Provider]
+
+    VSPHERE --> VC[vCenter]
+    VC --> VM[Máquina virtual]
+
+    METAL --> BMH[BareMetalHost]
+    BMH --> BMO[Bare Metal Operator]
+    BMO --> I[Ironic]
+    I --> SERVER[Servidor físico]
+```
+
+| VMware IPI | Bare Metal IPI |
+|---|---|
+| Machine representa uma VM | Machine representa uma instância de infraestrutura física |
+| Provider interage com vCenter | Provider integra-se ao gerenciamento Bare Metal |
+| VM criada a partir da infraestrutura virtual | Servidor físico disponível é utilizado |
+| Capacidade depende dos recursos do vSphere | Capacidade depende do inventário físico elegível |
+| Remoção pode excluir a VM | Remoção pode desencadear desprovisionamento físico |
+
+---
+
+# 12. Machine — A instância de infraestrutura
+
+## 12.1. O que é uma Machine?
+
+Uma `Machine` descreve a infraestrutura necessária para fornecer um node ao cluster.
+
+Sua API é:
+
+```yaml
+apiVersion: machine.openshift.io/v1beta1
+kind: Machine
+```
+
+Ela inclui uma configuração específica da plataforma através de `providerSpec`.
+
+Em Bare Metal, o provider utilizado no exemplo oficial é:
+
+```yaml
+kind: BareMetalMachineProviderSpec
+```
+
+## 12.2. Consultar as Machines
+
+```bash
+oc get machines \
+  -n openshift-machine-api
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME                  PHASE     NODE
+mgmt-master-0         Running   master-0
+mgmt-master-1         Running   master-1
+mgmt-master-2         Running   master-2
+mgmt-worker-x7k2p     Running   worker-0
+mgmt-worker-r9m4q     Running   worker-1
+mgmt-worker-z8t5s     Running   worker-2
+```
+
+Para consultar uma Machine específica:
+
+```bash
+oc get machine mgmt-worker-x7k2p \
+  -n openshift-machine-api \
+  -o yaml
+```
+
+## 12.3. Estrutura simplificada
+
+```yaml
+apiVersion: machine.openshift.io/v1beta1
+kind: Machine
+
+metadata:
+  name: mgmt-worker-x7k2p
+  namespace: openshift-machine-api
+
+spec:
+  providerSpec:
+    value:
+      apiVersion: baremetal.cluster.k8s.io/v1alpha1
+      kind: BareMetalMachineProviderSpec
+
+      hostSelector: {}
+
+      image:
+        url: "<URL_DA_IMAGEM_RHCOS>"
+        checksum: "<URL_DO_CHECKSUM>"
+
+      userData:
+        name: worker-user-data-managed
+
+status:
+  phase: Running
+
+  nodeRef:
+    kind: Node
+    name: worker-0
+```
+
+Esse exemplo omite campos adicionais gerenciados pelos controllers.
+
+## 12.4. `providerSpec`
+
+```yaml
+providerSpec:
+  value:
+    kind: BareMetalMachineProviderSpec
+```
+
+Contém as informações específicas da infraestrutura Bare Metal.
+
+Entre os parâmetros apresentados no exemplo oficial estão:
+
+| Campo | Função |
+|---|---|
+| `hostSelector` | Critérios de seleção do host |
+| `image.url` | Localização da imagem do sistema operacional |
+| `image.checksum` | Referência de verificação da imagem |
+| `userData.name` | Referência aos dados de inicialização |
+
+## 12.5. `status.nodeRef`
+
+```yaml
+status:
+  nodeRef:
+    kind: Node
+    name: worker-0
+```
+
+Estabelece a associação entre a `Machine` e o `Node` registrado no Kubernetes.
+
+Para consultar:
+
+```bash
+oc get machine mgmt-worker-x7k2p \
+  -n openshift-machine-api \
+  -o jsonpath='{.status.nodeRef.name}{"\n"}'
+```
+
+Resultado ilustrativo:
+
+```text
+worker-0
+```
+
+Agora temos duas referências fundamentais:
+
+```mermaid
+flowchart LR
+
+    BMH["BareMetalHost<br/>worker-0"]
+
+    M["Machine<br/>mgmt-worker-x7k2p"]
+
+    N["Node<br/>worker-0"]
+
+    BMH -->|spec.consumerRef| M
+    M -->|status.nodeRef| N
+```
+
+Essas referências permitem percorrer a infraestrutura desde o equipamento físico até o node Kubernetes.
+
+---
+
+# 13. Ciclo de vida de uma Machine
+
+A documentação do OpenShift 4.22 apresenta as seguintes fases para uma `Machine`.
+
+| Fase | Significado |
+|---|---|
+| `Provisioning` | Existe uma solicitação de criação, ainda sem instância identificada |
+| `Provisioned` | A infraestrutura existe e possui identificação ou endereço |
+| `Running` | A máquina ingressou como node e possui `nodeRef` |
+| `Deleting` | Existe uma solicitação de exclusão |
+| `Failed` | Ocorreu um problema considerado irrecuperável |
+
+## 13.1. Fluxo normal
+
+```mermaid
+stateDiagram-v2
+
+    [*] --> Provisioning
+
+    Provisioning --> Provisioned
+    Provisioned --> Running
+
+    Provisioning --> Failed
+    Provisioned --> Failed
+
+    Running --> Deleting
+    Failed --> Deleting
+
+    Deleting --> [*]
+```
+
+## 13.2. Machine em Provisioning
+
+```yaml
+status:
+  phase: Provisioning
+```
+
+A Machine foi solicitada, mas ainda não possui a infraestrutura necessária identificada conforme os critérios da Machine API.
+
+Em Bare Metal, devemos verificar a disponibilidade de hosts físicos compatíveis e o progresso da camada Metal3.
+
+## 13.3. Machine em Provisioned
+
+```yaml
+status:
+  phase: Provisioned
+```
+
+A infraestrutura foi identificada e possui um provider ID ou endereço.
+
+Entretanto, a Machine ainda não se tornou um Node.
+
+Nessa etapa, `status.nodeRef` ainda não estará preenchido.
+
+Isso direciona a investigação para operações como:
+
+- Inicialização do RHCOS.
+- Configuração de rede.
+- Processamento do Ignition.
+- Comunicação com a API.
+- Registro do kubelet.
+- Emissão e aprovação de CSR.
+
+## 13.4. Machine em Running
+
+```yaml
+status:
+  phase: Running
+
+  nodeRef:
+    name: worker-0
+```
+
+A documentação indica que o Ignition foi processado, a solicitação de certificado foi aprovada e a máquina se tornou um node.
+
+Ainda precisamos verificar a condição atual do `Node`.
+
+```bash
+oc get node worker-0
+```
+
+Exemplo:
+
+```text
+NAME       STATUS   ROLES
+worker-0   Ready    worker
+```
+
+Uma Machine pode ter alcançado a fase `Running` e, posteriormente, seu Node apresentar problemas operacionais.
+
+---
+
+# 14. MachineSet — Gerenciamento da quantidade de máquinas
+
+O `MachineSet` mantém uma quantidade desejada de Machines de computação.
+
+A documentação da Red Hat estabelece uma analogia bastante útil entre esses recursos.
+
+| Workloads Kubernetes | Infraestrutura |
+|---|---|
+| ReplicaSet | MachineSet |
+| Pod | Machine |
+| Número desejado de Pods | Número desejado de Machines |
+
+## 14.1. Exemplo do nosso ambiente
+
+```mermaid
+flowchart TB
+
+    MS["MachineSet mgmt-worker<br/>replicas: 3"]
+
+    M0[Machine A]
+    M1[Machine B]
+    M2[Machine C]
+
+    H0[BareMetalHost worker-0]
+    H1[BareMetalHost worker-1]
+    H2[BareMetalHost worker-2]
+
+    N0[Node worker-0]
+    N1[Node worker-1]
+    N2[Node worker-2]
+
+    MS --> M0
+    MS --> M1
+    MS --> M2
+
+    M0 --> H0
+    M1 --> H1
+    M2 --> H2
+
+    M0 --> N0
+    M1 --> N1
+    M2 --> N2
+```
+
+## 14.2. Consultar MachineSets
+
+```bash
+oc get machinesets \
+  -n openshift-machine-api
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME                DESIRED   CURRENT   READY   AVAILABLE
+mgmt-01-abc12-worker   3         3         3       3
+```
+
+## 14.3. Estrutura de um MachineSet Bare Metal
+
+O exemplo abaixo é adaptado da estrutura oficial do OpenShift 4.22.
+
+```yaml
+apiVersion: machine.openshift.io/v1beta1
+kind: MachineSet
+
+metadata:
+  name: mgmt-01-abc12-worker
+  namespace: openshift-machine-api
+
+  labels:
+    machine.openshift.io/cluster-api-cluster: mgmt-01-abc12
+
+spec:
+  replicas: 3
+
+  selector:
+    matchLabels:
+      machine.openshift.io/cluster-api-cluster: mgmt-01-abc12
+      machine.openshift.io/cluster-api-machineset: mgmt-01-abc12-worker
+
+  template:
+    metadata:
+      labels:
+        machine.openshift.io/cluster-api-cluster: mgmt-01-abc12
+        machine.openshift.io/cluster-api-machine-role: worker
+        machine.openshift.io/cluster-api-machine-type: worker
+        machine.openshift.io/cluster-api-machineset: mgmt-01-abc12-worker
+
+    spec:
+      metadata:
+        labels:
+          node-role.kubernetes.io/worker: ""
+
+      providerSpec:
+        value:
+          apiVersion: baremetal.cluster.k8s.io/v1alpha1
+
+          kind: BareMetalMachineProviderSpec
+
+          hostSelector: {}
+
+          image:
+            url: "<URL_DA_IMAGEM_RHCOS>"
+            checksum: "<URL_DO_CHECKSUM>"
+
+          userData:
+            name: worker-user-data-managed
+```
+
+Os valores de imagem e checksum precisam corresponder à infraestrutura real. A documentação orienta utilizar a imagem mais recente ao adicionar um novo MachineSet.
+
+Para obter o identificador de infraestrutura do cluster:
+
+```bash
+oc get infrastructure cluster \
+  -o jsonpath='{.status.infrastructureName}{"\n"}'
+```
+
+Exemplo:
+
+```text
+mgmt-01-abc12
+```
+
+## 14.4. `spec.replicas`
+
+```yaml
+replicas: 3
+```
+
+Representa a quantidade desejada de Machines.
+
+Se o número de Machines estiver abaixo desse valor, o controller do MachineSet buscará criar novas Machines para atingir a quantidade configurada.
+
+Em Bare Metal, a criação do objeto `Machine` depende da existência de infraestrutura física adequada para que o provisionamento seja concluído.
+
+## 14.5. Diferença entre `selector` e `hostSelector`
+
+Essa é uma distinção particularmente importante.
+
+### Selector do MachineSet
+
+```yaml
+selector:
+  matchLabels:
+    machine.openshift.io/cluster-api-machineset: mgmt-01-abc12-worker
+```
+
+Determina quais Machines pertencem ao conjunto gerenciado pelo MachineSet.
+
+### HostSelector do provider Bare Metal
+
+```yaml
+hostSelector: {}
+```
+
+Pertence à configuração específica do provedor Bare Metal e participa da seleção dos equipamentos físicos.
+
+```mermaid
+flowchart TB
+
+    MS[MachineSet]
+
+    SELECTOR[spec.selector]
+    HOSTSELECTOR[providerSpec.hostSelector]
+
+    MACHINES[Conjunto de Machines]
+    HOSTS[Inventário de BareMetalHosts]
+
+    MS --> SELECTOR
+    MS --> HOSTSELECTOR
+
+    SELECTOR --> MACHINES
+    HOSTSELECTOR --> HOSTS
+```
+
+A documentação consultada apresenta o exemplo com `hostSelector: {}`. Os detalhes de critérios avançados de seleção e distribuição física deverão ser validados antes de utilizarmos essa configuração na aula de Failure Domains.
+
+---
+
+# 15. O que acontece quando aumentamos um MachineSet?
+
+Considere o seguinte cenário.
+
+Temos três workers instalados e um quarto servidor físico já registrado e disponível.
+
+## 15.1. Estado inicial
+
+| BareMetalHost | Estado | Consumer |
+|---|---|---|
+| worker-0 | provisioned | Machine A |
+| worker-1 | provisioned | Machine B |
+| worker-2 | provisioned | Machine C |
+| worker-3 | available | — |
+
+MachineSet:
+
+```yaml
+spec:
+  replicas: 3
+```
+
+Queremos aumentar para quatro workers.
+
+## 15.2. Alteração da quantidade desejada
+
+O exemplo de operação seria:
+
+```bash
+oc scale machineset mgmt-01-abc12-worker \
+  -n openshift-machine-api \
+  --replicas=4
+```
+
+> Esse comando é apresentado para compreender o fluxo de reconciliação. A execução real de expansão será tratada na próxima aula, incluindo os pré-requisitos do novo servidor.
+
+## 15.3. Fluxo de reconciliação
+
+```mermaid
+sequenceDiagram
+
+    participant ADM as Administrador
+    participant MS as MachineSet Controller
+    participant MC as Machine Controller
+    participant BMH as BareMetalHost
+    participant BMO as Bare Metal Operator
+    participant I as Ironic
+    participant BMC as iDRAC
+    participant OS as RHCOS
+    participant API as Kubernetes API
+
+    ADM->>MS: Alterar replicas de 3 para 4
+
+    MS->>MC: Criar nova Machine
+
+    MC->>BMH: Associar host físico elegível
+
+    BMO->>BMH: Observar estado desejado
+
+    BMO->>I: Solicitar provisionamento
+
+    I->>BMC: Operações Redfish e Virtual Media
+
+    I->>OS: Provisionar RHCOS por meio do IPA
+
+    OS->>API: Inicialização e registro do kubelet
+
+    API-->>MC: Node registrado
+
+    MC->>MC: Atualizar status.nodeRef e fase
+```
+
+Esse fluxo representa a relação funcional entre os recursos. A documentação consultada não detalha todas as operações internas do provider Bare Metal ou os mecanismos de sincronização entre controllers.
+
+## 15.4. Acompanhando o progresso
+
+Em uma sessão:
+
+```bash
+oc get machinesets \
+  -n openshift-machine-api \
+  -w
+```
+
+Em outra:
+
+```bash
+oc get machines \
+  -n openshift-machine-api \
+  -w
+```
+
+Em uma terceira:
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -w
+```
+
+Finalmente:
+
+```bash
+oc get nodes -w
+```
+
+Esses quatro comandos permitem acompanhar diferentes níveis do mesmo processo.
+
+| Recurso observado | Informação obtida |
+|---|---|
+| MachineSet | Quantidade desejada e disponível |
+| Machine | Ciclo de vida da instância |
+| BareMetalHost | Progresso do hardware |
+| Node | Registro e disponibilidade no Kubernetes |
+
+## 15.5. E se não existir um servidor físico disponível?
+
+Considere:
+
+```text
+MachineSet replicas desejadas: 4
+Servidores físicos existentes: 3
+Servidores físicos disponíveis: 0
+```
+
+O aumento de `replicas` não cria capacidade física adicional.
+
+O provisionamento da Machine adicional não poderá ser concluído enquanto não houver infraestrutura elegível disponível.
+
+Essa é uma das diferenças mais importantes entre a expansão lógica de um MachineSet e a expansão real de um ambiente Bare Metal.
+
+---
+
+# 16. Escalabilidade automática baseada na quantidade de BareMetalHosts
+
+A documentação do OpenShift 4.22 apresenta uma funcionalidade específica para ajustar automaticamente a quantidade de Machines ao inventário de hosts físicos disponíveis.
+
+Ela utiliza a annotation:
+
+```yaml
+metal3.io/autoscale-to-hosts: "true"
+```
+
+Exemplo:
+
+```bash
+oc annotate machineset mgmt-01-abc12-worker \
+  -n openshift-machine-api \
+  'metal3.io/autoscale-to-hosts=true'
+```
+
+Essa configuração altera o comportamento de escalabilidade do MachineSet e deve ser planejada antes de sua aplicação.
+
+## 16.1. Funcionamento conceitual
+
+```mermaid
+flowchart LR
+
+    H1[Hosts físicos disponíveis]
+
+    H2[Novos BareMetalHosts]
+
+    AUTO[autoscale-to-hosts]
+
+    MS[MachineSet]
+
+    M[Machines]
+
+    H1 --> AUTO
+    H2 --> AUTO
+    AUTO --> MS
+    MS --> M
+```
+
+A finalidade é ajustar a quantidade de Machines de acordo com a disponibilidade dos hosts físicos.
+
+## 16.2. Diferença em relação ao Cluster Autoscaler
+
+| Mecanismo | Base da decisão |
+|---|---|
+| MachineSet com replicas fixas | Quantidade definida pelo administrador |
+| `metal3.io/autoscale-to-hosts` | Inventário de hosts físicos disponíveis |
+| Cluster Autoscaler | Necessidades de capacidade do cluster, conforme políticas configuradas |
+
+A documentação também destaca que um BareMetalHost já utilizado por uma Machine pode continuar sendo contabilizado pelo MachineSet original mesmo após determinadas alterações posteriores de labels ou seletores.
+
+Isso exige cuidado ao reorganizar o inventário físico.
+
+Para nosso laboratório, inicialmente utilizaremos o gerenciamento manual de replicas, facilitando a compreensão e o controle das operações.
+
+---
+
+# 17. O que acontece quando uma Machine é removida?
+
+Esta é uma das operações que mais exige atenção em ambientes Bare Metal.
+
+Considere:
+
+```text
+MachineSet replicas: 3
+
+Machine A → worker-0
+Machine B → worker-1
+Machine C → worker-2
+```
+
+Se uma Machine gerenciada pelo MachineSet for removida, o MachineSet continuará desejando três Machines.
+
+Consequentemente, poderá solicitar uma substituição.
+
+## 17.1. Fluxo conceitual
+
+```mermaid
+flowchart TD
+
+    DELETE[Solicitação de remoção da Machine]
+
+    PHASE[Machine em Deleting]
+
+    INFRA[Remoção da instância pelo provider]
+
+    DEPROV[Desprovisionamento físico quando aplicável]
+
+    NODE[Remoção do Node]
+
+    MS{MachineSet ainda<br/>deseja esta capacidade?}
+
+    NEW[Criar Machine de substituição]
+
+    END[Concluir redução]
+
+    DELETE --> PHASE
+    PHASE --> INFRA
+    INFRA --> DEPROV
+    INFRA --> NODE
+
+    NODE --> MS
+
+    MS -->|Sim| NEW
+    MS -->|Não| END
+```
+
+O comportamento efetivo depende da configuração do host, do gerenciamento da imagem, dos recursos envolvidos e de eventuais mecanismos de proteção do ciclo de vida.
+
+## 17.2. Diferença entre as operações
+
+| Operação | Intenção |
+|---|---|
+| Cordon do Node | Impedir novos agendamentos |
+| Drain do Node | Evacuar workloads conforme as políticas aplicáveis |
+| Alterar `BareMetalHost.spec.online` | Solicitar mudança de energia |
+| Remover uma Machine | Retirar uma instância de infraestrutura |
+| Reduzir um MachineSet | Reduzir a capacidade desejada |
+| Remover um BareMetalHost | Retirar a representação de gerenciamento do equipamento |
+
+Essas operações possuem consequências completamente diferentes.
+
+> **Alerta crítico:** `oc delete machine` pode iniciar operações de remoção e desprovisionamento da infraestrutura física. Em um ambiente que executa máquinas virtuais, essa ação deve ser tratada como uma operação potencialmente destrutiva.
+
+A sequência segura de remoção e substituição de servidores será aprofundada na próxima aula.
+
+---
+
+# 18. Como os servidores de control plane são gerenciados?
+
+Esse assunto merece uma seção específica.
+
+Até agora, concentramos os exemplos nos workers.
+
+Entretanto, o Management Cluster também possui três servidores físicos de control plane.
+
+## 18.1. Diferença entre masters e workers
+
+A documentação da Machine API estabelece que Machines de control plane não podem ser administradas por MachineSets de computação.
+
+A documentação específica de substituição de control plane Bare Metal no OpenShift 4.22 também informa que não existem MachineSets de computação responsáveis por esses servidores.
+
+A arquitetura conceitual do nosso ambiente será:
+
+```mermaid
+flowchart TB
+
+    subgraph CP["Control Plane"]
+        CM0[Machine master-0]
+        CM1[Machine master-1]
+        CM2[Machine master-2]
+
+        BH0[BareMetalHost master-0]
+        BH1[BareMetalHost master-1]
+        BH2[BareMetalHost master-2]
+
+        CM0 --> BH0
+        CM1 --> BH1
+        CM2 --> BH2
+    end
+
+    subgraph WORKERS["Compute"]
+        MS[MachineSet worker]
+
+        WM0[Machine worker-0]
+        WM1[Machine worker-1]
+        WM2[Machine worker-2]
+
+        WH0[BareMetalHost worker-0]
+        WH1[BareMetalHost worker-1]
+        WH2[BareMetalHost worker-2]
+
+        MS --> WM0
+        MS --> WM1
+        MS --> WM2
+
+        WM0 --> WH0
+        WM1 --> WH1
+        WM2 --> WH2
+    end
+```
+
+## 18.2. Por que a substituição de um master exige maior cuidado?
+
+Um servidor físico de control plane participa de funções críticas da plataforma.
+
+Sua substituição precisa considerar:
+
+- Disponibilidade da API.
+- Integridade do etcd.
+- Quórum do control plane.
+- Estado das Machines remanescentes.
+- Infraestrutura de gerenciamento Bare Metal.
+- Disponibilidade dos componentes responsáveis pelo provisionamento.
+
+Não devemos aplicar aos masters, indiscriminadamente, os mesmos procedimentos de expansão e substituição utilizados para workers.
+
+A documentação oficial possui um procedimento específico para substituição de um control plane node Bare Metal.
+
+---
+
+# 19. Recursos adicionais gerenciados pelo Bare Metal Operator
+
+No OpenShift 4.22, o gerenciamento do hardware pelo BMO também contempla recursos relacionados ao firmware e às configurações dos servidores.
+
+## 19.1. Visão geral
+
+| Recurso | Finalidade |
+|---|---|
+| `BareMetalHost` | Representação e gerenciamento do servidor |
+| `HardwareData` | Informações de inventário físico |
+| `HostFirmwareSettings` | Consulta e configuração de parâmetros de firmware |
+| `FirmwareSchema` | Definição dos parâmetros aceitos pelo fabricante |
+| `HostFirmwareComponents` | Gerenciamento de componentes de firmware |
+| `HostUpdatePolicy` | Controle das atualizações permitidas após provisionamento |
+
+## 19.2. HostFirmwareSettings
+
+Quando o host chega ao estado disponível, o Ironic pode obter as configurações de firmware do equipamento e criar o recurso `HostFirmwareSettings`.
+
+A documentação estabelece uma associação de um para um entre `BareMetalHost` e `HostFirmwareSettings`.
+
+```mermaid
+flowchart LR
+
+    BMH[BareMetalHost]
+    HFS[HostFirmwareSettings]
+    FS[FirmwareSchema]
+    BMC[BMC]
+    BIOS[BIOS / Firmware]
+
+    BMH --> HFS
+    HFS --> FS
+    HFS --> BMC
+    BMC --> BIOS
+```
+
+Para consultar os recursos existentes:
+
+```bash
+oc get hostfirmwaresettings \
+  -n openshift-machine-api
+```
+
+A disponibilidade dos dados e das operações depende das funcionalidades suportadas pelo hardware.
+
+## 19.3. FirmwareSchema
+
+Os parâmetros de BIOS e firmware variam entre fabricantes e modelos de servidor.
+
+O recurso `FirmwareSchema` apresenta as configurações aceitas pelo equipamento.
+
+A documentação informa que esse recurso é somente leitura.
+
+Ao modificar configurações de firmware, os valores utilizados precisam respeitar o schema específico do fabricante.
+
+## 19.4. HostUpdatePolicy
+
+O `HostUpdatePolicy` permite controlar atualizações de configurações de firmware, BMC e BIOS após o provisionamento do servidor.
+
+Segundo a documentação do OpenShift 4.22, o BMO desabilita essas atualizações em funcionamento por padrão.
+
+### Relevância para o OpenShift Virtualization
+
+Em um ambiente de virtualização, precisaremos garantir consistência entre os servidores físicos.
+
+Entre os aspectos que deverão ser considerados futuramente estão:
+
+- Configurações de processador.
+- Recursos de virtualização assistida por hardware.
+- Configurações de BIOS.
+- Versões de firmware.
+- Compatibilidade entre servidores.
+
+A existência desses recursos no BMO oferece uma camada adicional de gerenciamento e inventário. A possibilidade de modificar cada parâmetro deve ser confirmada no schema e na documentação do hardware correspondente.
+
+---
+
+# 20. Como correlacionar BareMetalHost, Machine e Node na prática
+
+Essa é uma das habilidades mais importantes da aula.
+
+Imagine que recebemos um chamado informando que o servidor Kubernetes `worker-1` apresenta problemas.
+
+Precisamos identificar:
+
+- Qual Machine representa esse Node?
+- Qual servidor físico está associado?
+- Qual BMC devemos investigar?
+- Qual é o estado observado do equipamento?
+
+## 20.1. Passo 1 — Consultar os Nodes
+
+```bash
+oc get nodes -o wide
+```
+
+Exemplo:
+
+```text
+NAME       STATUS     INTERNAL-IP
+worker-0   Ready      192.168.10.31
+worker-1   NotReady   192.168.10.32
+worker-2   Ready      192.168.10.33
+```
+
+## 20.2. Passo 2 — Identificar a Machine
+
+```bash
+oc get machines \
+  -n openshift-machine-api \
+  -o custom-columns='MACHINE:.metadata.name,PHASE:.status.phase,NODE:.status.nodeRef.name'
+```
+
+Exemplo:
+
+```text
+MACHINE              PHASE     NODE
+mgmt-worker-x7k2p    Running   worker-0
+mgmt-worker-r9m4q    Running   worker-1
+mgmt-worker-z8t5s    Running   worker-2
+```
+
+Identificamos:
+
+```text
+Node:    worker-1
+Machine: mgmt-worker-r9m4q
+```
+
+## 20.3. Passo 3 — Identificar o BareMetalHost
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,CONSUMER:.spec.consumerRef.name,STATE:.status.provisioning.state'
+```
+
+Exemplo:
+
+```text
+HOST       CONSUMER             STATE
+worker-0   mgmt-worker-x7k2p    provisioned
+worker-1   mgmt-worker-r9m4q    provisioned
+worker-2   mgmt-worker-z8t5s    provisioned
+```
+
+## 20.4. Passo 4 — Verificar o estado físico
+
+```bash
+oc get bmh worker-1 \
+  -n openshift-machine-api \
+  -o yaml
+```
+
+Para obter apenas os campos mais relevantes:
+
+```bash
+oc get bmh worker-1 \
+  -n openshift-machine-api \
+  -o json | jq '{
+    host: .metadata.name,
+    bmc: .spec.bmc.address,
+    desiredPower: .spec.online,
+    observedPower: .status.poweredOn,
+    operationalStatus: .status.operationalStatus,
+    provisioningState: .status.provisioning.state,
+    errorType: .status.errorType,
+    errorMessage: .status.errorMessage
+  }'
+```
+
+Exemplo ilustrativo:
+
+```json
+{
+  "host": "worker-1",
+  "bmc": "idrac-virtualmedia://192.168.100.32/redfish/v1/Systems/System.Embedded.1",
+  "desiredPower": true,
+  "observedPower": false,
+  "operationalStatus": "error",
+  "provisioningState": "provisioned",
+  "errorType": "power management error",
+  "errorMessage": "..."
+}
+```
+
+Agora conhecemos o equipamento físico associado ao problema e a camada que requer investigação prioritária.
+
+Os comandos com `custom-columns`, JSONPath e `jq` são exemplos de consultas construídas a partir dos campos documentados dos recursos. Os resultados apresentados são ilustrativos.
+
+---
+
+# 21. Troubleshooting por camada
+
+Precisamos evitar o erro de analisar todas as falhas de infraestrutura como se fossem problemas do Kubernetes.
+
+## 21.1. Principais erros do BareMetalHost
+
+A documentação oficial descreve diferentes classes de erros no campo `status.errorType`.
+
+| Error type | Interpretação |
+|---|---|
+| `registration error` | Falha ao conectar ou registrar o BMC |
+| `provisioned registration error` | Falha ao registrar novamente um servidor já provisionado |
+| `inspection error` | Falha na obtenção dos detalhes de hardware |
+| `preparation error` | Falha na preparação ou limpeza |
+| `provisioning error` | Falha no provisionamento ou desprovisionamento |
+| `power management error` | Falha no controle de energia |
+| `detach error` | Falha ao desvincular o host do gerenciamento |
+
+Consulte todos os hosts simultaneamente.
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,STATUS:.status.operationalStatus,ERROR:.status.errorType,MESSAGE:.status.errorMessage'
+```
+
+Essa consulta ajuda a identificar problemas individuais ou generalizados.
+
+## 21.2. Matriz de diagnóstico
+
+| BareMetalHost | Machine | Node | Investigação prioritária |
+|---|---|---|---|
+| `available` | Ausente | Ausente | Host disponível e sem consumidor |
+| `registering` | Provisioning | Ausente | BMC, credenciais, certificados e rede |
+| `inspecting` | Provisioning | Ausente | Inspeção, mídia virtual e IPA |
+| `preparing` | Provisioning | Ausente | Preparação do equipamento e discos |
+| `provisioning` | Provisioning | Ausente | Imagem RHCOS, storage e provisionamento |
+| `provisioned` | Provisioned | Ausente | Boot, Ignition, DNS, API e CSR |
+| `provisioned` | Running | NotReady | RHCOS, kubelet, rede e disponibilidade física |
+| `provisioned` | Running | Ready | Node operacional, sujeito às demais verificações |
+| `deprovisioning` | Deleting | Variável | Remoção e limpeza do equipamento |
+
+Essa matriz é uma orientação de diagnóstico baseada na relação entre os estados documentados. Ela não representa uma exigência de sincronização exata entre todos os controllers.
+
+---
+
+# 22. Cenários reais de falha
+
+## 22.1. Cenário 1 — iDRAC indisponível, mas Node continua Ready
+
+Considere:
+
+```text
+BareMetalHost:
+  operationalStatus: error
+
+Machine:
+  phase: Running
+
+Node:
+  Ready: True
+```
+
+O servidor físico continua executando o RHCOS, mas o sistema de gerenciamento Out-of-Band apresenta problemas.
+
+```mermaid
+flowchart TB
+
+    BMO[Bare Metal Operator]
+    I[Ironic]
+    BMC[iDRAC indisponível]
+
+    SERVER[Servidor físico]
+    OS[RHCOS]
+    NODE[Node Ready]
+    APP[Workloads]
+
+    BMO --> I
+    I -. Falha .-> BMC
+
+    SERVER --> OS
+    OS --> NODE
+    NODE --> APP
+```
+
+A independência entre os caminhos de gerenciamento permite que essa situação ocorra.
+
+### Impacto possível
+
+- Workloads existentes podem continuar executando.
+- Operações remotas de energia podem falhar.
+- Inspeção de hardware pode ser prejudicada.
+- Reprovisionamento pode ficar indisponível.
+- Procedimentos de recuperação podem ser comprometidos.
+
+Em um futuro servidor de virtualização, as VMs existentes poderão continuar executando enquanto o sistema operacional e seus recursos permanecerem disponíveis. A capacidade de gerenciamento e recuperação do hardware estará prejudicada.
+
+---
+
+## 22.2. Cenário 2 — Ironic indisponível
+
+Imagine que o deployment `metal3` apresenta problemas.
+
+```mermaid
+flowchart TB
+
+    BMO[Bare Metal Operator]
+    IRONIC[Ironic indisponível]
+
+    H1[Servidor físico 1]
+    H2[Servidor físico 2]
+    H3[Servidor físico 3]
+
+    BMO -. Falha .-> IRONIC
+
+    H1 --> N1[Node Ready]
+    H2 --> N2[Node Ready]
+    H3 --> N3[Node Ready]
+```
+
+As operações de provisionamento e gerenciamento físico dependentes do Ironic podem ser interrompidas.
+
+A indisponibilidade desse serviço, isoladamente, não implica que os sistemas operacionais já instalados deixarão imediatamente de funcionar.
+
+Esse é um efeito arquitetural decorrente da separação entre a camada de gerenciamento físico e a execução dos sistemas já provisionados.
+
+### Diagnóstico inicial
+
+```bash
+oc get clusteroperator baremetal
+```
+
+```bash
+oc get deployments \
+  -n openshift-machine-api
+```
+
+```bash
+oc get pods \
+  -n openshift-machine-api \
+  -o wide
+```
+
+Identifique o pod do `metal3`.
+
+Para descobrir os nomes dos containers efetivamente presentes:
+
+```bash
+oc get pod <POD_METAL3> \
+  -n openshift-machine-api \
+  -o jsonpath='{.spec.containers[*].name}{"\n"}'
+```
+
+Consulte os logs do componente identificado:
+
+```bash
+oc logs \
+  -n openshift-machine-api \
+  <POD_METAL3> \
+  -c <CONTAINER>
+```
+
+Essa abordagem permite utilizar os nomes reais implantados no cluster, evitando assumir nomes de containers que possam variar.
+
+---
+
+## 22.3. Cenário 3 — BareMetalHost provisioned, mas Node não aparece
+
+```text
+BareMetalHost: provisioned
+Machine:      Provisioned
+Node:         Ausente
+```
+
+Nesse cenário, o provisionador informou a gravação da imagem, mas a integração da máquina ao Kubernetes ainda não ocorreu.
+
+A investigação deve avançar para:
+
+1. Inicialização pelo disco correto.
+2. Configuração do bond.
+3. Endereço IP estático.
+4. Gateway.
+5. DNS.
+6. Comunicação com a API.
+7. Processamento do Ignition.
+8. Inicialização do kubelet.
+9. Solicitações de certificado.
+
+Consulte:
+
+```bash
+oc get csr
+```
+
+A existência de uma CSR pendente deve ser investigada antes de qualquer aprovação.
+
+O diagnóstico precisa confirmar a identidade da solicitação e sua relação com o servidor que está sendo provisionado.
+
+---
+
+## 22.4. Cenário 4 — MachineSet deseja quatro workers, mas existem apenas três
+
+```text
+MachineSet:
+
+DESIRED   CURRENT   READY   AVAILABLE
+4         4         3       3
+```
+
+Máquinas:
+
+```text
+Machine A   Running
+Machine B   Running
+Machine C   Running
+Machine D   Provisioning
+```
+
+Hosts físicos:
+
+```text
+worker-0    provisioned
+worker-1    provisioned
+worker-2    provisioned
+```
+
+Uma hipótese prioritária é a ausência de hardware físico disponível para a nova Machine.
+
+Outras possibilidades incluem critérios de seleção incompatíveis ou problemas de gerenciamento dos hosts.
+
+O diagnóstico deve começar pelo inventário de `BareMetalHosts` e pelas informações da Machine pendente.
+
+```bash
+oc describe machine <MACHINE_PENDENTE> \
+  -n openshift-machine-api
+```
+
+```bash
+oc get bmh \
+  -n openshift-machine-api
+```
+
+---
+
+# 23. Relação com a futura arquitetura de OpenShift Virtualization e HCP
+
+Essa é uma das razões pelas quais estamos estudando Bare Metal em profundidade antes de iniciar a Fase 3.
+
+No ambiente final, teremos diferentes camadas de provisionamento.
+
+```mermaid
+flowchart TB
+
+    subgraph PHYSICAL["Camada física — Management Cluster"]
+        MS[MachineSet]
+        M[Machine]
+        BMH[BareMetalHost]
+        HW[Servidor físico]
+        NODE[Node físico OpenShift]
+
+        MS --> M
+        M --> BMH
+        BMH --> HW
+        HW --> NODE
+    end
+
+    subgraph VIRT["Camada de virtualização"]
+        VIRT1[OpenShift Virtualization]
+        VM1[VM worker Hosted Cluster A]
+        VM2[VM worker Hosted Cluster B]
+        VM3[VM worker Hosted Cluster C]
+
+        VIRT1 --> VM1
+        VIRT1 --> VM2
+        VIRT1 --> VM3
+    end
+
+    NODE --> VIRT1
+
+    subgraph GUEST["Hosted Clusters"]
+        N1[Worker Cluster A]
+        N2[Worker Cluster B]
+        N3[Worker Cluster C]
+    end
+
+    VM1 --> N1
+    VM2 --> N2
+    VM3 --> N3
+```
+
+O diagrama representa a relação entre as camadas da arquitetura que estamos construindo ao longo do curso. O detalhamento dos controllers de virtualização e HyperShift será retomado nas respectivas fases.
+
+## 23.1. Diferentes níveis de capacidade
+
+| Necessidade | Camada de administração |
+|---|---|
+| Adicionar servidor físico | BareMetalHost e Machine API |
+| Aumentar a quantidade de workers físicos | MachineSet do Management Cluster |
+| Disponibilizar capacidade de virtualização | OpenShift Virtualization sobre os nodes físicos |
+| Criar workers virtuais de um Hosted Cluster | NodePool e infraestrutura KubeVirt |
+
+Considere que o Management Cluster possua seis servidores físicos de virtualização.
+
+Um Hosted Cluster que necessite de novos workers virtuais poderá consumir a capacidade existente nesses servidores.
+
+Quando a infraestrutura física deixar de possuir capacidade suficiente, será necessário considerar a expansão do Management Cluster.
+
+Essa expansão poderá envolver um novo servidor físico, seu registro como `BareMetalHost` e seu provisionamento por meio da Machine API.
+
+## 23.2. Impacto potencial da remoção de um servidor físico
+
+Imagine um servidor físico executando:
+
+```text
+worker-0 do Management Cluster
+│
+├── VM worker-0 do Hosted Cluster A
+├── VM worker-2 do Hosted Cluster A
+├── VM worker-1 do Hosted Cluster B
+├── VM worker-3 do Hosted Cluster C
+└── Outros componentes da plataforma
+```
+
+Uma operação sobre a Machine física desse servidor possui potencial de afetar múltiplos Hosted Clusters.
+
+A possibilidade de preservar as VMs por migração, evacuação ou recuperação dependerá das configurações de virtualização, armazenamento, rede e capacidade disponível.
+
+Essas dependências serão aprofundadas durante a Fase 3.
+
+---
+
+# 24. Comparação consolidada com o OpenShift IPI VMware
+
+| Característica | VMware vSphere | Bare Metal |
+|---|---|---|
+| Infraestrutura administrada | Máquinas virtuais | Servidores físicos |
+| Interface de gerenciamento | vCenter | BMC e Ironic |
+| Recurso Machine | Representa infraestrutura virtual | Representa infraestrutura física |
+| MachineSet | Gerencia Machines | Gerencia Machines |
+| BareMetalHost | Não utilizado nesse fluxo | Representa o equipamento físico |
+| Inspeção de hardware | Gerenciamento da infraestrutura VMware | BMO, Ironic e inventário físico |
+| Provisionamento | Criação de VM | Instalação direta do RHCOS |
+| Gerenciamento de energia | API do vSphere | BMC |
+| Seleção de infraestrutura | Recursos do ambiente virtual | Hardware físico elegível |
+| Expansão | Capacidade virtual disponível | Servidores físicos disponíveis |
+| Desprovisionamento | Remoção da infraestrutura virtual | Possível remoção da imagem e limpeza física |
+| Falha de gerenciamento | Dependência de vCenter | Dependência de BMC e Metal3 |
+
+A maior mudança de mentalidade para um administrador experiente em VMware é compreender que a abstração da Machine API continua existindo, enquanto suas operações passam a ter consequências diretas sobre equipamentos físicos.
+
+---
+
+# 25. Comandos essenciais para administração diária
+
+A tabela abaixo reúne um conjunto de consultas que vale incorporar à rotina de administração.
+
+| Objetivo | Comando |
+|---|---|
+| Verificar Cluster Baremetal Operator | `oc get co baremetal` |
+| Verificar Machine API | `oc get co machine-api` |
+| Listar BareMetalHosts | `oc get bmh -n openshift-machine-api` |
+| Consultar detalhes do hardware | `oc get bmh <host> -n openshift-machine-api -o yaml` |
+| Consultar eventos do host | `oc describe bmh <host> -n openshift-machine-api` |
+| Listar Machines | `oc get machines -n openshift-machine-api` |
+| Listar MachineSets | `oc get machinesets -n openshift-machine-api` |
+| Consultar uma Machine | `oc describe machine <machine> -n openshift-machine-api` |
+| Listar HardwareData | `oc get hardwaredata -n openshift-machine-api` |
+| Consultar firmware | `oc get hostfirmwaresettings -n openshift-machine-api` |
+| Consultar componentes Metal3 | `oc get pods -n openshift-machine-api -o wide` |
+| Consultar Nodes | `oc get nodes -o wide` |
+| Verificar CSRs | `oc get csr` |
+
+Esses comandos são predominantemente de leitura e permitem investigar diferentes camadas sem iniciar operações de provisionamento ou alterações físicas.
+
+---
+
+# 26. Conhecimentos que você precisa dominar antes de avançar
+
+Ao concluir o estudo desta aula, você deverá conseguir responder às seguintes questões.
+
+### Arquitetura
+
+- Qual é a diferença entre Cluster Baremetal Operator e Bare Metal Operator?
+- Qual é a responsabilidade do Ironic?
+- Onde os componentes Metal3 executam após o pivot?
+- Por que os control plane nodes precisam de conectividade com a rede dos BMCs?
+
+### Recursos Kubernetes
+
+- Qual é a diferença entre BareMetalHost, Machine e Node?
+- Como localizar a Machine associada a um servidor físico?
+- Como localizar o Node associado a uma Machine?
+- Qual é a finalidade do `consumerRef`?
+- Qual é a finalidade do `nodeRef`?
+
+### Provisionamento
+
+- Qual é a diferença entre `available`, `provisioned` e `externally provisioned`?
+- Qual é a diferença entre uma Machine `Provisioned` e `Running`?
+- Por que um BareMetalHost provisionado pode não possuir um Node operacional?
+- O que acontece quando aumentamos um MachineSet sem hardware disponível?
+
+### Operação
+
+- Qual é o impacto de uma indisponibilidade do Ironic?
+- O que acontece quando um BMC fica inacessível?
+- Quais são os riscos de remover uma Machine?
+- Por que o gerenciamento dos masters exige procedimentos específicos?
+- Como uma operação sobre um servidor físico pode afetar diferentes Hosted Clusters?
+
+O principal conhecimento desta aula é a capacidade de percorrer toda a cadeia de gerenciamento e diagnosticar individualmente cada camada.
+
+```mermaid
+flowchart LR
+
+    MS[MachineSet]
+    M[Machine]
+    BMH[BareMetalHost]
+    BMO[BMO]
+    I[Ironic]
+    BMC[BMC]
+    HW[Hardware]
+    OS[RHCOS]
+    N[Node]
+
+    MS --> M
+    M --> BMH
+    BMH --> BMO
+    BMO --> I
+    I --> BMC
+    BMC --> HW
+    HW --> OS
+    OS --> N
+```
+
+Essa será a base para a próxima aula, na qual aplicaremos esses conhecimentos às operações de expansão, remoção e substituição de servidores físicos do Management Cluster.
+
+---
+
+# Referências oficiais consultadas
+
+**Red Hat OpenShift Container Platform 4.22**
+
+### Cluster Baremetal Operator e Bare Metal Operator
+
+- [Cluster Baremetal Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-cluster_bare_metal_operator_capability)
+- [Configuration using the Bare Metal Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmo_config_using_bare_metal_operator_configure_bare_metal_post_installation)
+- [Bare Metal Operator architecture](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmo_bare_metal_operator_architecture_configure_bare_metal_post_installation)
+
+### BareMetalHost e gerenciamento de hardware
+
+- [About the BareMetalHost resource](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmo_about_the_baremetalhost_resource_configure_bare_metal_post_installation)
+- [The BareMetalHost spec](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-the_baremetalhost_spec)
+- [The BareMetalHost status](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-the_baremetalhost_status)
+
+### Ironic e provisionamento físico
+
+- [Installation overview — Bare Metal IPI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites)
+- [Redfish virtual media for Dell iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac)
+- [Port access for the out-of-band management IP address](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_out_of_band_verify_bare_metal_ipi_prerequisites)
+
+### Machine API e ciclo de vida das Machines
+
+- [Machine API overview](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-machine_api_overview)
+- [Machine phases](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-machine_about_phases)
+- [The machine lifecycle](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-machine_about_lifecycle)
+- [Sample YAML for a compute machine set custom resource on bare metal](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-machineset_yaml_baremetal)
+
+### Expansão e gerenciamento pós-instalação
+
+- [Adding worker nodes to installer-provisioned infrastructure clusters](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-post_install_adding_nodes_ipi)
+- [Automatically scaling machines to the number of available bare-metal hosts](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-automatically_scaling_machines_to_available_bare_metal_hosts)
+- [Removing bare-metal hosts from the provisioner node](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-removing_bare_metal_hosts_from_provisioner)
+- [Replacing a bare-metal control plane node](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-ipi_install_replacing_a_bare_metal_control_plane_node)
+
+---
+
+
