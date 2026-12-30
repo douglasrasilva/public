@@ -2,14 +2,6 @@
 
 ## Aula 1 — Arquitetura completa de HCP sobre OpenShift Virtualization
 
-> **Status da consulta à documentação**
->
-> - **MCP:** `red-hat-documentation` ✅ Conectado e operacional.
-> - **Ferramenta utilizada:** `redhat_docs_search`.
-> - **Documentação:** Red Hat OpenShift Container Platform 4.22.
-> - **MCE:** versão 2.17, conforme a matriz de compatibilidade consultada.
-> - **Pesquisa web:** nenhuma.
->
 > Nesta aula, utilizei os conteúdos retornados pela ferramenta de pesquisa do MCP. Os diagramas são representações didáticas elaboradas a partir desses conteúdos. Quando uma conclusão representar uma análise operacional da arquitetura, vou identificá-la como tal.
 
 Vou conduzir nosso aprendizado considerando sua experiência com OpenShift IPI no VMware. Utilizaremos essa arquitetura como referência para compreender o que muda com HyperShift, KubeVirt e Hosted Control Planes.
@@ -1346,18 +1338,6 @@ Todas as referências abaixo foram identificadas pelo MCP `red-hat-documentation
 
 ## Aula 2 — Arquitetura interna do HyperShift Operator e Control Plane Operator
 
-> **Status do MCP**
->
-> - **Conexão:** ✅ Funcionando.
-> - **Servidor:** `red-hat-documentation`.
-> - **Ferramenta utilizada:** `redhat_docs_search`.
-> - **Documentação:** OpenShift Container Platform 4.22.
-> - **Pesquisa web:** nenhuma.
->
-> **Limitação encontrada:** durante a consulta específica sobre a cadeia interna de provisionamento envolvendo `MachineDeployment` e `KubevirtMachine`, o MCP retornou o erro `1001 — No results found`. Interrompi a pesquisa conforme sua orientação. A explicação abaixo utiliza exclusivamente os conteúdos recuperados com sucesso antes desse retorno. Não vou presumir a implementação interna dos controllers que a documentação recuperada não descreveu.
-
----
-
 # 1. O que precisamos compreender nesta aula
 
 Na aula anterior, estabelecemos que:
@@ -2634,3 +2614,1567 @@ Todas as referências são da documentação do **Red Hat OpenShift Container Pl
 | Observabilidade | [Control plane metrics for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_cp_metrics_overview) |
 
 ---
+
+# Fase 1 — Arquitetura e fundamentos do HCP
+
+## Aula 3 — Ciclo de vida de um worker no OpenShift Virtualization
+
+# 1. Objetivo desta aula
+
+Vamos acompanhar o nascimento de um worker desde o momento em que um administrador solicita capacidade computacional até o momento em que o worker está `Ready` e disponível para executar aplicações.
+
+Utilizaremos o seguinte cenário de referência:
+
+| Componente | Configuração |
+|---|---|
+| Management Cluster | `mgmt-01` |
+| Versão | OpenShift 4.22 |
+| Plataforma | Bare metal |
+| Virtualização | OpenShift Virtualization 4.22 |
+| Hosted Cluster | `hcp-prod-01` |
+| Plataforma do Hosted Cluster | KubeVirt |
+| NodePool | `general` |
+| Quantidade de workers | 3 |
+| CPU por worker | 8 vCPUs |
+| Memória por worker | 32 GiB |
+
+Os valores de CPU e memória são exemplos didáticos, sem representar uma recomendação de dimensionamento.
+
+Vamos acompanhar especificamente o provisionamento de um desses três workers.
+
+---
+
+# 2. Visão completa do ciclo de vida
+
+Antes de detalharmos cada componente, observe o fluxo geral.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster — OpenShift 4.22"]
+
+        subgraph HYPER["Camada HyperShift"]
+            HC["HostedCluster"]
+            NP["NodePool"]
+            HO["HyperShift Operator"]
+
+            HC --> NP
+            NP --> HO
+        end
+
+        subgraph CAPI["Camada de provisionamento"]
+            CA["Cluster API"]
+            CAP["CAPI Provider"]
+            INTER["Recursos intermediários de infraestrutura"]
+
+            CA -.-> CAP
+            CAP -.-> INTER
+        end
+
+        subgraph KUBEVIRT["Camada OpenShift Virtualization"]
+            VM["VirtualMachine"]
+            VMI["VirtualMachineInstance"]
+            VC["virt-controller"]
+            VL["Pod virt-launcher"]
+            VH["virt-handler"]
+            QEMU["libvirt / QEMU"]
+
+            VM --> VMI
+            VMI --> VC
+            VC --> VL
+            VH --> VL
+            VL --> QEMU
+        end
+
+        HO -.-> CA
+        INTER -.-> VM
+
+        subgraph HCP["Hosted Control Plane"]
+            API["Kube API Server"]
+            IGN["Endpoint Ignition"]
+            APPROVER["Machine Approver"]
+        end
+    end
+
+    subgraph GUEST["Interior da VM worker"]
+        OS["Sistema operacional"]
+        BOOT["Bootstrap e configuração"]
+        KUBELET["Kubelet"]
+    end
+
+    QEMU --> OS
+    OS --> BOOT
+    IGN -.-> BOOT
+    BOOT --> KUBELET
+    KUBELET --> API
+    APPROVER -.-> API
+
+    API --> NODE["Node registrado"]
+    NODE --> READY["Node Ready"]
+
+    style HYPER fill:#e3f2fd,stroke:#1565c0,color:#111
+    style CAPI fill:#fff8e1,stroke:#f57f17,color:#111
+    style KUBEVIRT fill:#ede7f6,stroke:#512da8,color:#111
+    style HCP fill:#e0f2f1,stroke:#00796b,color:#111
+    style GUEST fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style READY fill:#2e7d32,stroke:#1b5e20,color:#fff
+```
+
+**Legenda:**
+
+- Linhas contínuas representam relações funcionais sustentadas pelos conteúdos recuperados.
+- Linhas pontilhadas representam relações cujo detalhamento interno específico do HyperShift ainda não foi confirmado integralmente pelo MCP.
+
+Podemos dividir o processo em sete etapas:
+
+| Etapa | Processo | Camada |
+|---|---|---|
+| 1 | Declaração da capacidade desejada | HyperShift |
+| 2 | Reconciliação do NodePool | HyperShift |
+| 3 | Provisionamento da infraestrutura | Cluster API e provider |
+| 4 | Criação e inicialização da VM | OpenShift Virtualization |
+| 5 | Bootstrap do sistema operacional | Sistema operacional e Ignition |
+| 6 | Registro e autenticação do kubelet | Hosted Control Plane |
+| 7 | Worker operacional | Hosted Cluster |
+
+Vamos aprofundar cada uma dessas etapas.
+
+---
+
+# 3. Etapa 1 — Criação do NodePool
+
+## 3.1. O ponto de entrada do provisionamento
+
+Na arquitetura HyperShift, o `NodePool` representa um conjunto escalável de workers associado a um Hosted Cluster.
+
+A documentação do OpenShift 4.22 estabelece que um `HostedCluster` pode possuir um control plane funcional sem nenhum worker associado.
+
+É o `NodePool` que representa a capacidade computacional que desejamos disponibilizar ao cluster.
+
+```mermaid
+flowchart TB
+    HC["HostedCluster hcp-prod-01"]
+
+    HCP["HostedControlPlane"]
+    NP["NodePool general"]
+
+    HC --> HCP
+    HC --> NP
+
+    NP --> W1["Worker 01"]
+    NP --> W2["Worker 02"]
+    NP --> W3["Worker 03"]
+```
+
+📖 [Versioning for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2)
+
+## 3.2. Criação utilizando a CLI hcp
+
+A documentação da plataforma KubeVirt apresenta o comando:
+
+```bash
+hcp create cluster kubevirt
+```
+
+Entre os parâmetros disponíveis, estão:
+
+| Parâmetro | Finalidade |
+|---|---|
+| `--name` | Nome do Hosted Cluster |
+| `--node-pool-replicas` | Quantidade inicial de workers |
+| `--memory` | Memória configurada para os workers |
+| `--cores` | Quantidade de cores |
+| `--pull-secret` | Arquivo de pull secret |
+| `--release-image` | Imagem de release do OpenShift |
+| `--etcd-storage-class` | StorageClass utilizada pelo etcd |
+| `--arch` | Arquitetura do NodePool |
+
+Um exemplo parcial, utilizando nosso cenário:
+
+```bash
+hcp create cluster kubevirt \
+  --name hcp-prod-01 \
+  --node-pool-replicas 3 \
+  --memory 32Gi \
+  --cores 8 \
+  --pull-secret /path/pull-secret.json \
+  --release-image "${RELEASE_IMAGE}" \
+  --etcd-storage-class "${ETCD_STORAGE_CLASS}"
+```
+
+> Este comando demonstra os parâmetros relacionados à arquitetura estudada. Ainda precisaremos validar os demais requisitos de rede, storage, acesso e configuração antes de executá-lo em um ambiente real.
+
+### Um detalhe importante
+
+A documentação informa que `--node-pool-replicas` deve receber um valor igual ou superior a zero para criar o número correspondente de réplicas.
+
+Portanto, a solicitação inicial de workers pode ser tratada separadamente da disponibilidade do control plane.
+
+📖 [Creating a hosted cluster with the KubeVirt platform by using the CLI — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli)
+
+---
+
+## 3.3. Inspecionando o NodePool
+
+Todos os comandos desta seção são executados contra o **Management Cluster**.
+
+Primeiramente, identifique os NodePools:
+
+```bash
+oc --context=mgmt-01 get nodepools -A
+```
+
+Depois, inspecione o recurso:
+
+```bash
+oc --context=mgmt-01 get nodepool general \
+  -n clusters \
+  -o yaml
+```
+
+O namespace `clusters` é ilustrativo e segue os exemplos da documentação. Em um ambiente real, utilize o namespace identificado no primeiro comando.
+
+Para verificar a versão desejada:
+
+```bash
+oc --context=mgmt-01 get nodepool general \
+  -n clusters \
+  -o jsonpath='{.spec.release.image}{"\n"}'
+```
+
+Para verificar as condições:
+
+```bash
+oc --context=mgmt-01 get nodepool general \
+  -n clusters \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+```
+
+Uma condição documentada é:
+
+```yaml
+status:
+  conditions:
+    - type: ValidReleaseImage
+      status: "True"
+      reason: AsExpected
+      message: "Using release image: quay.io/openshift-release-dev/ocp-release:4.22.0-x86_64"
+```
+
+A versão é ilustrativa.
+
+Essa condição indica que a imagem de release foi considerada válida naquele contexto.
+
+Ela ainda não confirma que:
+
+- As máquinas virtuais foram criadas.
+- Os discos foram disponibilizados.
+- O sistema operacional inicializou.
+- O kubelet conseguiu se autenticar.
+- Os nodes estão `Ready`.
+
+📖 [Updating node pools in a hosted cluster — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_update_node_pools)
+
+---
+
+# 4. Etapa 2 — Reconciliação do NodePool
+
+Quando o recurso `NodePool` é criado ou alterado, passa a existir uma configuração declarativa de capacidade que precisa ser materializada pela infraestrutura.
+
+Por exemplo:
+
+```text
+Capacidade desejada: 3 workers
+Capacidade existente: 0 workers
+```
+
+O resultado esperado é o provisionamento da capacidade correspondente.
+
+## 4.1. Configuração dos workers
+
+Uma das diferenças mais interessantes em relação ao modelo tradicional do OpenShift é como a configuração de máquinas pode ser fornecida ao NodePool.
+
+A documentação 4.22 apresenta um mecanismo baseado em:
+
+- Um `ConfigMap` no Management Cluster.
+- Um objeto `MachineConfig` armazenado dentro desse ConfigMap.
+- Uma referência ao ConfigMap no `NodePool`.
+
+```mermaid
+flowchart LR
+    subgraph MGMT["Management Cluster"]
+        CM["ConfigMap"]
+        MC["MachineConfig"]
+        NP["NodePool"]
+
+        CM --> MC
+        NP --> CM
+    end
+
+    MC -.-> CONFIG["Configuração dos workers"]
+```
+
+### Exemplo didático de ConfigMap
+
+O exemplo abaixo adapta a estrutura documentada para representar a criação de um arquivo de laboratório.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: worker-custom-config
+  namespace: clusters
+data:
+  config: |
+    apiVersion: machineconfiguration.openshift.io/v1
+    kind: MachineConfig
+    metadata:
+      name: worker-custom-config
+      labels:
+        machineconfiguration.openshift.io/role: worker
+    spec:
+      config:
+        ignition:
+          version: 3.2.0
+        storage:
+          files:
+            - path: /etc/hcp-lab
+              mode: 420
+              overwrite: true
+              contents:
+                source: data:,hcp-prod-01
+```
+
+A referência no NodePool seria representada pelo seguinte fragmento:
+
+```yaml
+kind: NodePool
+metadata:
+  name: general
+  namespace: clusters
+spec:
+  config:
+    - name: worker-custom-config
+```
+
+### Entendendo a configuração
+
+| Campo | Finalidade |
+|---|---|
+| `data.config` | Armazena o conteúdo do MachineConfig |
+| `machineconfiguration.openshift.io/role` | Identifica a configuração destinada aos workers |
+| `ignition.version` | Versão da especificação Ignition utilizada no exemplo documentado |
+| `storage.files` | Configuração de arquivos |
+| `mode: 420` | Representação decimal da permissão `0644` |
+| `spec.config` | Referência à configuração pelo NodePool |
+
+> **Atenção:** utilize esse exemplo para compreender a relação entre os recursos. Não o aplique em produção sem validar os impactos sobre os workers existentes e o comportamento de atualização do NodePool.
+
+Essa configuração é especialmente relevante para profissionais acostumados a trabalhar diretamente com MachineConfigs em clusters standalone.
+
+No modelo apresentado pela documentação de HCP, existe um mecanismo para fornecer configurações de máquinas pelo Management Cluster, utilizando o NodePool como ponto de associação.
+
+📖 [Configure node pools for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-configuring_node_pools_for_hcp_2)
+
+---
+
+# 5. Etapa 3 — Cluster API e provisionamento da infraestrutura
+
+Este é o trecho para o qual precisamos manter maior rigor documental.
+
+A documentação oficial de criação de um Hosted Cluster na plataforma KubeVirt apresenta, entre os pods do namespace associado ao control plane:
+
+```text
+NAME                                     READY   STATUS
+capi-provider-5cc7b74f47-n5gkr           1/1     Running
+catalog-operator-5f799567b7-fd6jw        2/2     Running
+cluster-api-6bbc867966-l4dwl             1/1     Running
+```
+
+Conseguimos confirmar a presença dos seguintes componentes:
+
+- `cluster-api`
+- `capi-provider`
+
+Entretanto, os resultados recuperados pelo MCP não detalharam integralmente a sequência de criação dos objetos intermediários para a plataforma KubeVirt.
+
+## 5.1. O que está confirmado e o que permanece pendente
+
+| Recurso | Situação documental nesta consulta |
+|---|---|
+| `NodePool` | ✅ Confirmado |
+| `cluster-api` | ✅ Presença do componente confirmada |
+| `capi-provider` | ✅ Presença do componente confirmada |
+| `MachineDeployment` | ⚠️ Participação específica pendente |
+| `MachineSet` | ⚠️ Participação específica pendente |
+| `Machine` | ⚠️ Cadeia específica pendente |
+| `KubevirtMachine` | ⚠️ Participação específica pendente |
+| `VirtualMachine` | ✅ Confirmada |
+| `VirtualMachineInstance` | ✅ Confirmada na arquitetura KubeVirt |
+| `virt-launcher` | ✅ Confirmado |
+| `Node` | ✅ Confirmado |
+
+Essa limitação não significa que os recursos intermediários não existam. Significa que ainda não conseguimos estabelecer documentalmente sua participação e suas relações exatas nesse fluxo.
+
+## 5.2. Como investigar essa camada no ambiente
+
+Podemos utilizar a descoberta de APIs do próprio Management Cluster para identificar os recursos disponibilizados.
+
+```bash
+oc --context=mgmt-01 api-resources \
+  | grep -Ei 'machine|kubevirt|nodepool|hypershift'
+```
+
+Esse comando permite descobrir:
+
+- Nomes dos recursos disponíveis.
+- Grupos de API.
+- Versões disponibilizadas.
+- Se os recursos possuem escopo de namespace.
+
+Para identificar os componentes de gerenciamento:
+
+```bash
+oc --context=mgmt-01 get pods -A \
+  | grep -E 'cluster-api|capi-provider'
+```
+
+Depois de identificar o namespace e os pods reais:
+
+```bash
+oc --context=mgmt-01 get pods \
+  -n <namespace-do-control-plane> \
+  -o wide
+```
+
+### Como investigar relações de propriedade
+
+É possível examinar os metadados de um recurso descoberto:
+
+```bash
+oc --context=mgmt-01 get <recurso> <nome> \
+  -n <namespace> \
+  -o jsonpath='{.metadata.ownerReferences}{"\n"}'
+```
+
+O objetivo é identificar se o objeto possui referências de propriedade para outros recursos.
+
+Uma cadeia de `ownerReferences`, quando presente, ajuda a demonstrar relações de propriedade declaradas no ambiente. Ela não descreve necessariamente todas as relações de reconciliação entre os controllers.
+
+Esses comandos são exemplos de investigação somente leitura. Não foram executados em um ambiente seu.
+
+📖 [Creating a hosted cluster with the KubeVirt platform by using the CLI — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli)
+
+---
+
+# 6. Etapa 4 — Criação da VirtualMachine no OpenShift Virtualization
+
+A partir deste ponto, temos documentação específica do Red Hat OpenShift Virtualization 4.22 descrevendo os componentes internos envolvidos na execução da VM.
+
+Esta é uma das partes mais importantes para você, considerando sua experiência anterior com VMware.
+
+## 6.1. Arquitetura interna da virtualização
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        subgraph CONTROL["Componentes de gerenciamento da virtualização"]
+            VO["virt-operator"]
+            API["virt-api"]
+            VC["virt-controller"]
+
+            VO --> API
+            VO --> VC
+        end
+
+        VM["VirtualMachine"]
+        VMI["VirtualMachineInstance"]
+
+        VM --> VMI
+        VMI --> VC
+
+        subgraph HOST["Servidor físico — Worker do Management Cluster"]
+            VH["virt-handler"]
+
+            subgraph POD["Pod virt-launcher"]
+                LIB["libvirt"]
+                QEMU["QEMU"]
+                GUEST["VM Worker do Hosted Cluster"]
+
+                LIB --> QEMU
+                QEMU --> GUEST
+            end
+
+            VH --> POD
+        end
+
+        VC --> POD
+    end
+```
+
+A documentação do OpenShift Virtualization 4.22 identifica diretamente as responsabilidades de cada um desses componentes.
+
+📖 [OpenShift Virtualization Operator — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator)
+
+---
+
+## 6.2. virt-operator
+
+O `virt-operator` é responsável por disponibilizar, atualizar e administrar os componentes do OpenShift Virtualization.
+
+Ele também disponibiliza tipos de instância e preferências comuns.
+
+Na perspectiva de gerenciamento, encontra-se acima dos componentes que executam as operações individuais de virtualização.
+
+O inventário inicial pode ser realizado com:
+
+```bash
+oc --context=mgmt-01 get deployments -A \
+  | grep virt-operator
+```
+
+### Por que ele é importante?
+
+Imagine que você precisa investigar uma falha na infraestrutura de virtualização que afeta vários Hosted Clusters.
+
+A análise do `virt-operator` ajuda a determinar o estado da camada responsável pela administração dos componentes de virtualização.
+
+Uma VM individual com problemas exige também a inspeção dos componentes responsáveis por aquela instância.
+
+---
+
+## 6.3. virt-api
+
+A documentação define o `virt-api` como o servidor HTTP que fornece o ponto de entrada dos fluxos relacionados à virtualização.
+
+Sua representação é um `Deployment`.
+
+```bash
+oc --context=mgmt-01 get deployments -A \
+  | grep virt-api
+```
+
+Ele integra as operações de virtualização à infraestrutura de APIs do ambiente.
+
+Na comparação funcional com VMware, você pode pensar nele como parte da camada de exposição das operações administrativas de virtualização.
+
+---
+
+## 6.4. virt-controller
+
+O `virt-controller` possui um papel central no nascimento da VM.
+
+Segundo a documentação oficial 4.22, ele:
+
+1. Observa a criação de uma nova instância de máquina virtual.
+2. Cria o pod correspondente.
+3. Após o scheduling do pod, atualiza a VM com o nome do node em que ela foi posicionada.
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant VMI as VirtualMachineInstance
+    participant VC as virt-controller
+    participant API as API Management Cluster
+    participant S as Scheduler
+    participant HOST as Node físico
+
+    VMI->>VC: Instância observada
+
+    VC->>API: Criação do pod correspondente
+
+    API->>S: Pod aguardando scheduling
+
+    S->>HOST: Posicionamento do pod
+
+    HOST-->>VC: Posicionamento observado
+
+    VC->>API: Atualização da informação de node
+```
+
+Esse é um dos pontos em que a arquitetura KubeVirt se torna particularmente interessante.
+
+Uma VM passa a utilizar os mecanismos de scheduling da infraestrutura OpenShift por meio do pod correspondente à sua execução.
+
+### Comando de inspeção
+
+```bash
+oc --context=mgmt-01 get deployments -A \
+  | grep virt-controller
+```
+
+Para verificar os pods:
+
+```bash
+oc --context=mgmt-01 get pods -A \
+  | grep virt-controller
+```
+
+---
+
+## 6.5. virt-handler
+
+O `virt-handler` é executado como um `DaemonSet`.
+
+A documentação estabelece que ele:
+
+- Atua individualmente nos nodes.
+- Monitora alterações nas VMs.
+- Instrui o `virt-launcher` a realizar as operações necessárias.
+
+```mermaid
+flowchart TB
+    subgraph HOST1["Servidor físico 01"]
+        VH1["virt-handler"]
+        VL1["virt-launcher A"]
+        VL2["virt-launcher B"]
+
+        VH1 --> VL1
+        VH1 --> VL2
+    end
+
+    subgraph HOST2["Servidor físico 02"]
+        VH2["virt-handler"]
+        VL3["virt-launcher C"]
+
+        VH2 --> VL3
+    end
+
+    subgraph HOST3["Servidor físico 03"]
+        VH3["virt-handler"]
+        VL4["virt-launcher D"]
+
+        VH3 --> VL4
+    end
+```
+
+### Por que isso é relevante para troubleshooting?
+
+Imagine o seguinte comportamento:
+
+| Servidor físico | Situação |
+|---|---|
+| `baremetal-01` | VMs inicializam normalmente |
+| `baremetal-02` | VMs inicializam normalmente |
+| `baremetal-03` | Diversas VMs apresentam falhas |
+
+Nesse cenário, faz sentido investigar os componentes específicos do terceiro servidor, incluindo o `virt-handler`.
+
+Isso é uma hipótese de diagnóstico baseada na responsabilidade documentada do componente.
+
+### Comandos
+
+```bash
+oc --context=mgmt-01 get daemonsets -A \
+  | grep virt-handler
+```
+
+```bash
+oc --context=mgmt-01 get pods -A -o wide \
+  | grep virt-handler
+```
+
+A segunda consulta permite correlacionar cada instância do `virt-handler` com o node físico onde está executando.
+
+---
+
+## 6.6. virt-launcher
+
+O `virt-launcher` é o pod que contém a VM implementada por meio de libvirt e QEMU.
+
+Essa é uma distinção arquitetural fundamental.
+
+```mermaid
+flowchart TB
+    subgraph BM["Servidor físico Bare Metal"]
+        subgraph OCP["Node do Management Cluster"]
+
+            VH["virt-handler"]
+
+            subgraph VL["Pod virt-launcher"]
+                LIB["libvirt"]
+                QEMU["QEMU"]
+
+                subgraph GUEST["Máquina virtual"]
+                    OS["Sistema operacional"]
+                    KUBELET["Kubelet"]
+                    RUNTIME["Container Runtime"]
+
+                    subgraph APPS["Workloads do Hosted Cluster"]
+                        POD1["Pod aplicação 01"]
+                        POD2["Pod aplicação 02"]
+                    end
+
+                    RUNTIME --> APPS
+                end
+
+                LIB --> QEMU
+                QEMU --> GUEST
+            end
+
+            VH --> VL
+        end
+    end
+```
+
+Observe que temos ambientes de execução em camadas.
+
+Na perspectiva do Management Cluster, existe um pod associado à execução da máquina virtual.
+
+Dentro da máquina virtual, existe o ambiente operacional do worker do Hosted Cluster.
+
+Nesse worker, serão executados os workloads do Hosted Cluster.
+
+### Comando de inspeção
+
+```bash
+oc --context=mgmt-01 get pods -A -o wide \
+  | grep virt-launcher
+```
+
+Exemplo hipotético:
+
+```text
+NAMESPACE        NAME                      READY   STATUS    NODE
+hcp-prod-01      virt-launcher-w01-abc12   1/1     Running   bm-01
+hcp-prod-01      virt-launcher-w02-def34   1/1     Running   bm-02
+hcp-prod-01      virt-launcher-w03-ghi56   1/1     Running   bm-03
+```
+
+Os nomes dos objetos e namespaces acima são ilustrativos.
+
+> **Ponto essencial:** um pod `virt-launcher` em execução demonstra que existe atividade na camada de virtualização. Ainda precisamos verificar o estado da VM e do worker dentro do Hosted Cluster.
+
+📖 [OpenShift Virtualization Operator — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator)
+
+---
+
+# 7. VirtualMachine versus VirtualMachineInstance
+
+Essa distinção precisa ficar muito clara antes de avançarmos para a operação de VMs.
+
+## 7.1. VirtualMachine — VM
+
+A `VirtualMachine` representa a configuração armazenada da máquina virtual.
+
+Conceitualmente, é onde você espera encontrar informações relacionadas à configuração da VM.
+
+## 7.2. VirtualMachineInstance — VMI
+
+A `VirtualMachineInstance` representa a instância virtual ativa, ligada e em execução.
+
+A documentação também informa que é possível criar VMIs independentes de uma VM proprietária.
+
+No nosso estudo, estamos interessados na relação entre a VM gerenciada e sua instância de execução.
+
+```mermaid
+flowchart LR
+    VM["VirtualMachine<br/>Configuração persistida"]
+
+    VMI["VirtualMachineInstance<br/>Instância ativa"]
+
+    VL["virt-launcher<br/>Pod de execução"]
+
+    QEMU["QEMU<br/>Execução da VM"]
+
+    VM --> VMI
+    VMI --> VL
+    VL --> QEMU
+```
+
+## 7.3. Comparação funcional
+
+| Característica | VirtualMachine | VirtualMachineInstance |
+|---|---|---|
+| Representação | Configuração da VM | Instância ativa |
+| Finalidade | Definição da máquina virtual | Execução da máquina virtual |
+| Associação com execução | Configuração de referência | Estado da instância em execução |
+| Investigação | Configuração desejada | Estado operacional |
+| Relação de exclusão | A exclusão da VM remove sua VMI associada | Pode existir independentemente em outros cenários |
+
+## 7.4. Inspeção dos recursos
+
+```bash
+oc --context=mgmt-01 get virtualmachines -A
+```
+
+```bash
+oc --context=mgmt-01 get virtualmachineinstances -A -o wide
+```
+
+Também podemos consultar objetos individuais:
+
+```bash
+oc --context=mgmt-01 get virtualmachine <nome-vm> \
+  -n <namespace> \
+  -o yaml
+```
+
+```bash
+oc --context=mgmt-01 describe virtualmachineinstance <nome-vmi> \
+  -n <namespace>
+```
+
+### Comparação com VMware
+
+| VMware | OpenShift Virtualization |
+|---|---|
+| Configuração armazenada de uma VM | VirtualMachine |
+| Instância ligada da VM | VirtualMachineInstance |
+| Infraestrutura de execução da VM | virt-launcher, libvirt e QEMU |
+| Controle local da virtualização | virt-handler |
+
+Essa comparação é funcional e serve como apoio ao aprendizado.
+
+📖 [Virtual machine instances — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_vmis)
+
+---
+
+# 8. Onde a VM será executada?
+
+Quando existe capacidade física disponível, as VMs criadas por um NodePool podem ser posicionadas em diferentes nodes do Management Cluster.
+
+A documentação 4.22 informa que, por padrão, essas VMs podem ser posicionadas em qualquer node disponível que possua capacidade para executá-las.
+
+Também alerta para a possibilidade de concentração de VMs de um NodePool no mesmo node físico.
+
+## 8.1. Cenário indesejado
+
+```mermaid
+flowchart TB
+    subgraph BM1["Bare Metal 01"]
+        V1["Worker VM 01"]
+        V2["Worker VM 02"]
+        V3["Worker VM 03"]
+    end
+
+    subgraph BM2["Bare Metal 02"]
+        FREE2["Capacidade disponível"]
+    end
+
+    subgraph BM3["Bare Metal 03"]
+        FREE3["Capacidade disponível"]
+    end
+
+    style BM1 fill:#ffebee,stroke:#c62828,color:#111
+```
+
+## 8.2. Cenário distribuído
+
+```mermaid
+flowchart TB
+    subgraph BM1["Bare Metal 01"]
+        V1["Worker VM 01"]
+    end
+
+    subgraph BM2["Bare Metal 02"]
+        V2["Worker VM 02"]
+    end
+
+    subgraph BM3["Bare Metal 03"]
+        V3["Worker VM 03"]
+    end
+
+    style BM1 fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style BM2 fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style BM3 fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+A Red Hat documenta a utilização de `topologySpreadConstraint` e do descheduler para preservar a distribuição dessas VMs.
+
+Os perfis mencionados incluem:
+
+- `SoftTopologyAndDuplicates`
+- `KubeVirtRelieveAndMigrate`
+
+Estudaremos sua aplicação prática quando chegarmos à administração de virtualização.
+
+Por enquanto, o importante é compreender que a distribuição física dos workers faz parte do ciclo de provisionamento e da disponibilidade do Hosted Cluster.
+
+📖 [Spreading node pool VMs by using topologySpreadConstraint — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_topology_spread_constraint)
+
+---
+
+# 9. Etapa 5 — Bootstrap do sistema operacional e Ignition
+
+Neste momento, a infraestrutura de virtualização já disponibilizou uma máquina virtual.
+
+Ainda precisamos transformar essa VM em um worker operacional.
+
+## 9.1. O que precisa acontecer logicamente?
+
+```mermaid
+flowchart TB
+    VM["Máquina virtual inicializada"]
+
+    OS["Inicialização do sistema operacional"]
+
+    IGN["Configuração inicial por Ignition"]
+
+    CONFIG["Configurações necessárias ao worker"]
+
+    KUBELET["Inicialização do kubelet"]
+
+    API["API do Hosted Cluster"]
+
+    VM --> OS
+    OS --> IGN
+    IGN --> CONFIG
+    CONFIG --> KUBELET
+    KUBELET --> API
+```
+
+Esse é um modelo conceitual do bootstrap, limitado aos elementos identificados na documentação consultada.
+
+A documentação de HCP confirma dois elementos importantes:
+
+1. O HostedControlPlane contempla infraestrutura para exposição do endpoint de Ignition.
+2. O NodePool pode receber configuração de MachineConfig contendo especificações Ignition por meio de ConfigMaps no Management Cluster.
+
+## 9.2. Qual é a diferença arquitetural em relação ao IPI VMware?
+
+A mudança relevante para nosso estudo está na origem administrativa das configurações.
+
+No ambiente HCP, precisamos considerar:
+
+- O recurso NodePool no Management Cluster.
+- Os ConfigMaps associados ao NodePool.
+- Os componentes do control plane hospedado.
+- A infraestrutura de exposição do endpoint Ignition.
+- A VM que precisa receber sua configuração inicial.
+
+Assim, uma VM pode estar operacional do ponto de vista de virtualização e ainda não completar a integração ao Hosted Cluster.
+
+### Limitação documental
+
+Os resultados recuperados pelo MCP não detalharam suficientemente:
+
+- Qual controller gera cada payload Ignition da plataforma KubeVirt.
+- Como são criados os respectivos Secrets.
+- Como o endereço de bootstrap é inserido na VM.
+- O mecanismo exato de entrega do Ignition ao sistema operacional.
+- A cadeia completa de autenticação do endpoint.
+
+Esses pontos permanecem pendentes de confirmação específica.
+
+📖 [Configure node pools for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-configuring_node_pools_for_hcp_2)
+
+📖 [Updating a control plane in a hosted cluster — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/upgrade-hcp_update_ocp_hc_2)
+
+---
+
+# 10. Etapa 6 — Registro do kubelet e certificados
+
+A partir daqui, entramos na relação entre o sistema operacional da máquina virtual e a API do Hosted Cluster.
+
+A documentação geral do OpenShift 4.22 descreve a utilização de Certificate Signing Requests (CSRs) no ingresso de máquinas em um cluster.
+
+Ela estabelece que as solicitações de cliente devem ser tratadas antes das solicitações de servidor.
+
+## 10.1. Fluxo conceitual
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant VM as VM Worker
+    participant K as Kubelet
+    participant API as API Hosted Cluster
+    participant CSR as Certificate Signing Requests
+    participant APPROVER as Mecanismo de aprovação
+
+    VM->>K: Inicialização do kubelet
+
+    K->>API: Solicitação de ingresso
+
+    API->>CSR: Solicitação de certificado de cliente
+
+    CSR->>APPROVER: Avaliação da solicitação
+
+    APPROVER-->>CSR: Aprovação quando aplicável
+
+    CSR-->>K: Disponibilização do certificado
+
+    K->>API: Comunicação autenticada
+
+    K->>API: Registro e atualização do Node
+```
+
+Este diagrama representa o processo geral de ingresso documentado para o OpenShift. O mecanismo exato de aprovação automática adotado na plataforma HCP com KubeVirt ainda precisa ser confirmado de maneira específica.
+
+A documentação de HostedControlPlane identifica o componente Machine Approver entre seus artefatos.
+
+## 10.2. Onde devemos consultar as CSRs?
+
+Para investigar o ingresso do worker no Hosted Cluster, utilize o contexto da API desse Hosted Cluster.
+
+```bash
+oc --context=hcp-prod-01 get csr
+```
+
+Exemplo adaptado da documentação geral:
+
+```text
+NAME        AGE   REQUESTOR                                                   CONDITION
+csr-8b2br   2m    system:serviceaccount:openshift-machine-config-operator:node-bootstrapper   Pending
+csr-8vnps   2m    system:serviceaccount:openshift-machine-config-operator:node-bootstrapper   Approved
+```
+
+Esse exemplo demonstra o formato geral da consulta. Não estabelece que o requestor será necessariamente idêntico em um Hosted Cluster KubeVirt.
+
+Para inspecionar uma solicitação:
+
+```bash
+oc --context=hcp-prod-01 describe csr <nome-da-csr>
+```
+
+Ou:
+
+```bash
+oc --context=hcp-prod-01 get csr <nome-da-csr> \
+  -o yaml
+```
+
+## 10.3. Por que isso é importante?
+
+A documentação alerta que uma máquina pode ainda não aparecer na saída de `oc get nodes` enquanto determinadas CSRs não forem aprovadas.
+
+Assim, durante o diagnóstico, o seguinte cenário é possível:
+
+| Componente | Estado |
+|---|---|
+| VirtualMachine | Existente |
+| VirtualMachineInstance | Ativa |
+| virt-launcher | Running |
+| Sistema operacional | Inicializado |
+| Solicitação de ingresso | Pendente |
+| Node | Ainda ausente |
+
+> **Cuidado em produção:** não aprove indiscriminadamente CSRs pendentes. A documentação de aprovação recuperada é genérica do OpenShift 4.22. Ela não estabelece que a aprovação manual seja uma etapa normal do provisionamento de Hosted Clusters KubeVirt.
+
+📖 [Approve the certificate signing requests for your machines — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-installation_approve_csrs_generic)
+
+---
+
+# 11. Etapa 7 — Registro do Node e condição Ready
+
+Quando o worker aparece na API do Hosted Cluster, você passa a conseguir visualizar seu estado por meio do recurso `Node`.
+
+```bash
+oc --context=hcp-prod-01 get nodes
+```
+
+Durante a inicialização, podemos ter uma situação ilustrativa como:
+
+```text
+NAME                STATUS     ROLES    AGE
+hcp-prod-worker-01  Ready      worker   10m
+hcp-prod-worker-02  Ready      worker   10m
+hcp-prod-worker-03  NotReady   worker   25s
+```
+
+Posteriormente, o resultado esperado é:
+
+```text
+NAME                STATUS   ROLES    AGE
+hcp-prod-worker-01  Ready    worker   12m
+hcp-prod-worker-02  Ready    worker   12m
+hcp-prod-worker-03  Ready    worker   2m
+```
+
+## 11.1. Investigando o estado do Node
+
+```bash
+oc --context=hcp-prod-01 get nodes -o wide
+```
+
+Essa consulta fornece informações adicionais, como:
+
+- Endereço IP interno.
+- Versão do sistema operacional.
+- Versão do kernel.
+- Container runtime.
+- Versão do Kubernetes.
+
+Para uma investigação detalhada:
+
+```bash
+oc --context=hcp-prod-01 describe node hcp-prod-worker-03
+```
+
+Podemos consultar as condições individualmente:
+
+```bash
+oc --context=hcp-prod-01 get node hcp-prod-worker-03 \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+```
+
+Exemplo didático de resultado saudável:
+
+```text
+MemoryPressure   False
+DiskPressure     False
+PIDPressure      False
+Ready            True
+```
+
+## 11.2. Interpretando as condições
+
+| Condição | Estado normalmente desejado | Investigação |
+|---|---|---|
+| `Ready` | `True` | Disponibilidade operacional do node |
+| `MemoryPressure` | `False` | Pressão de memória |
+| `DiskPressure` | `False` | Pressão de armazenamento local |
+| `PIDPressure` | `False` | Pressão relacionada à disponibilidade de processos |
+
+Nesse momento, o worker está registrado e reportando disponibilidade.
+
+Para determinar se ele pode receber uma aplicação específica, ainda deverão ser considerados fatores de scheduling, como taints, restrições e recursos disponíveis.
+
+📖 [About listing all the nodes in a cluster — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-nodes_nodes_viewing_listing)
+
+---
+
+# 12. A mesma máquina vista pelas diferentes camadas
+
+Este é um dos conceitos que você precisa dominar para sustentar a arquitetura.
+
+Um único worker possui várias representações administrativas.
+
+```mermaid
+flowchart TB
+    NP["NodePool general"]
+
+    subgraph MANAGEMENT["Management Cluster"]
+
+        VM["VirtualMachine"]
+        VMI["VirtualMachineInstance"]
+        POD["Pod virt-launcher"]
+
+        subgraph PHYSICAL["Servidor Bare Metal"]
+            QEMU["QEMU / libvirt"]
+            GUEST["Sistema operacional da VM"]
+        end
+
+        VM --> VMI
+        VMI --> POD
+        POD --> QEMU
+        QEMU --> GUEST
+    end
+
+    subgraph HOSTED["Hosted Cluster"]
+        NODE["Node"]
+        APPS["Pods de aplicações"]
+
+        NODE --> APPS
+    end
+
+    NP -.-> VM
+    GUEST --> NODE
+```
+
+| Representação | Onde consultar | O que representa |
+|---|---|---|
+| NodePool | Management Cluster | Capacidade desejada |
+| VirtualMachine | Management Cluster | Configuração da VM |
+| VirtualMachineInstance | Management Cluster | Instância ativa |
+| virt-launcher | Management Cluster | Pod de execução da VM |
+| virt-handler | Management Cluster | Controle local da virtualização |
+| Node físico | Management Cluster | Infraestrutura computacional |
+| Node virtual | Hosted Cluster | Worker registrado |
+| Pods de aplicação | Hosted Cluster | Workloads executados |
+
+Vamos imaginar um chamado de produção:
+
+> O worker `hcp-prod-worker-03` está indisponível.
+
+A investigação precisa descobrir em qual dessas representações surgiu o primeiro problema.
+
+---
+
+# 13. Troubleshooting por estágio de provisionamento
+
+## Cenário 1 — NodePool existe, mas nenhuma VM foi criada
+
+### Situação
+
+```text
+HostedCluster: Available
+NodePool:      Existe
+VM:            Ausente
+VMI:           Ausente
+Node:          Ausente
+```
+
+### Camada de investigação
+
+- Configuração do NodePool.
+- Condições do NodePool.
+- Configuração da release.
+- Componentes responsáveis pelo provisionamento.
+- Cluster API e provider.
+
+### Comandos iniciais
+
+```bash
+oc --context=mgmt-01 get nodepools -A
+```
+
+```bash
+oc --context=mgmt-01 describe nodepool general \
+  -n clusters
+```
+
+```bash
+oc --context=mgmt-01 get pods -A \
+  | grep -E 'cluster-api|capi-provider'
+```
+
+```bash
+oc --context=mgmt-01 get virtualmachines -A
+```
+
+A ausência da VM indica que ainda não chegamos à etapa de execução da máquina virtual.
+
+---
+
+## Cenário 2 — VirtualMachine existe, mas não possui uma instância ativa
+
+### Situação
+
+```text
+NodePool:              Existe
+VirtualMachine:        Existe
+VirtualMachineInstance: Ausente
+Node:                  Ausente
+```
+
+### Camada de investigação
+
+- Configuração da VM.
+- Estado desejado da VM.
+- Eventos associados ao recurso.
+- Infraestrutura de virtualização.
+- Dependências de armazenamento.
+
+### Comandos
+
+```bash
+oc --context=mgmt-01 describe vm <nome-vm> \
+  -n <namespace>
+```
+
+```bash
+oc --context=mgmt-01 get vmi \
+  -n <namespace>
+```
+
+```bash
+oc --context=mgmt-01 get events \
+  -n <namespace> \
+  --sort-by=.metadata.creationTimestamp
+```
+
+A distinção entre configuração armazenada e instância ativa é essencial para esse diagnóstico.
+
+---
+
+## Cenário 3 — VMI existe, mas o virt-launcher está Pending
+
+### Situação
+
+```text
+VM:              Existe
+VMI:             Existe
+virt-launcher:   Pending
+Node:            Ausente
+```
+
+### Camada de investigação
+
+A prioridade passa para o posicionamento do pod e suas dependências no Management Cluster.
+
+Hipóteses iniciais:
+
+- Capacidade física insuficiente.
+- Restrições de scheduling.
+- Recursos de armazenamento indisponíveis.
+- Restrições de distribuição.
+- Taints incompatíveis.
+
+### Comandos
+
+```bash
+oc --context=mgmt-01 get pods \
+  -n <namespace> \
+  -o wide
+```
+
+```bash
+oc --context=mgmt-01 describe pod <virt-launcher-pod> \
+  -n <namespace>
+```
+
+```bash
+oc --context=mgmt-01 get nodes
+```
+
+A análise dos eventos do pod é um ponto de partida para determinar o motivo real.
+
+---
+
+## Cenário 4 — VM ativa, mas o Node não aparece
+
+### Situação
+
+```text
+VM:              Existe
+VMI:             Ativa
+virt-launcher:   Running
+Node:            Ausente
+```
+
+Esse cenário merece atenção especial porque a camada de virtualização aparentemente conseguiu iniciar a máquina.
+
+O foco da investigação avança para:
+
+- Inicialização do sistema operacional.
+- Bootstrap.
+- Configuração Ignition.
+- Conectividade com a API.
+- Solicitações de certificados.
+- Inicialização do kubelet.
+
+### No Management Cluster
+
+```bash
+oc --context=mgmt-01 describe vmi <nome-vmi> \
+  -n <namespace>
+```
+
+### No Hosted Cluster
+
+```bash
+oc --context=hcp-prod-01 get csr
+```
+
+```bash
+oc --context=hcp-prod-01 get nodes -o wide
+```
+
+Uma VM ligada e um worker integrado ao cluster representam marcos diferentes do provisionamento.
+
+---
+
+## Cenário 5 — Node registrado, mas NotReady
+
+### Situação
+
+```text
+VM:              Existe
+VMI:             Ativa
+virt-launcher:   Running
+Node:            NotReady
+```
+
+Neste ponto, já existe um recurso `Node` na API.
+
+Você poderá utilizar sua experiência tradicional de troubleshooting OpenShift para investigar suas condições.
+
+```bash
+oc --context=hcp-prod-01 describe node <worker>
+```
+
+```bash
+oc --context=hcp-prod-01 get nodes -o wide
+```
+
+Paralelamente, mantenha a correlação com a infraestrutura virtual:
+
+```bash
+oc --context=mgmt-01 get vmi -A -o wide
+```
+
+```bash
+oc --context=mgmt-01 get pods -A -o wide \
+  | grep virt-launcher
+```
+
+Isso permite investigar se o problema está restrito ao sistema operacional do worker ou se existe uma dependência física compartilhada com outros workers.
+
+---
+
+# 14. Árvore de decisão operacional
+
+```mermaid
+flowchart TD
+    START["Worker não está Ready"]
+
+    START --> CHECKNP{"NodePool existe?"}
+
+    CHECKNP -->|Não| NPERROR["Revisar definição da capacidade"]
+    CHECKNP -->|Sim| CHECKVM{"VirtualMachine existe?"}
+
+    CHECKVM -->|Não| PROVISION["Investigar NodePool e provisionamento"]
+
+    CHECKVM -->|Sim| CHECKVMI{"VMI existe e está ativa?"}
+
+    CHECKVMI -->|Não| VMERROR["Investigar configuração e inicialização da VM"]
+
+    CHECKVMI -->|Sim| CHECKPOD{"virt-launcher operacional?"}
+
+    CHECKPOD -->|Não| PODERROR["Investigar pod e node físico"]
+
+    CHECKPOD -->|Sim| CHECKNODE{"Node registrado no Hosted Cluster?"}
+
+    CHECKNODE -->|Não| BOOT["Investigar bootstrap, Ignition, API e CSR"]
+
+    CHECKNODE -->|Sim| READY{"Ready=True?"}
+
+    READY -->|Não| NODEERROR["Investigar condições do Node e kubelet"]
+
+    READY -->|Sim| SUCCESS["Worker operacional"]
+
+    style SUCCESS fill:#2e7d32,stroke:#1b5e20,color:#fff
+    style PROVISION fill:#ffebee,stroke:#c62828,color:#111
+    style VMERROR fill:#ffebee,stroke:#c62828,color:#111
+    style PODERROR fill:#ffebee,stroke:#c62828,color:#111
+    style BOOT fill:#ffebee,stroke:#c62828,color:#111
+    style NODEERROR fill:#ffebee,stroke:#c62828,color:#111
+```
+
+Essa árvore é uma proposta de diagnóstico construída a partir das responsabilidades documentadas dos componentes. Ela serve como referência para localizar o estágio em que o provisionamento deixou de avançar.
+
+---
+
+# 15. Comparação com o provisionamento tradicional no VMware
+
+| Etapa | OpenShift IPI VMware | HCP sobre OpenShift Virtualization |
+|---|---|---|
+| Solicitação de capacidade | MachineSet | NodePool |
+| Plataforma de infraestrutura | vSphere | KubeVirt |
+| Definição da VM | Configuração no ambiente VMware | VirtualMachine |
+| Instância ativa | VM ligada no ESXi | VirtualMachineInstance |
+| Execução da VM | Infraestrutura do ESXi | virt-launcher, libvirt e QEMU |
+| Controle local | Componentes de virtualização VMware | virt-handler |
+| Posicionamento | Infraestrutura de virtualização VMware | Scheduling integrado ao OpenShift |
+| Configuração de máquinas | Modelo tradicional de MachineConfig | Configuração associada ao NodePool por ConfigMap |
+| Registro do worker | API do cluster standalone | API do Hosted Cluster |
+| Investigação da virtualização | vCenter e ferramentas VMware | Recursos e componentes do Management Cluster |
+| Investigação do worker | API OpenShift | API do Hosted Cluster |
+
+A tabela representa analogias funcionais. Os mecanismos internos e as garantias operacionais de cada plataforma possuem diferenças próprias.
+
+---
+
+# 16. Checklist prático de acompanhamento de um provisionamento
+
+Quando tivermos nosso laboratório, poderemos acompanhar o provisionamento utilizando duas sessões de terminal.
+
+## Terminal 1 — Management Cluster
+
+```bash
+oc --context=mgmt-01 get hostedclusters -A
+```
+
+```bash
+oc --context=mgmt-01 get nodepools -A
+```
+
+```bash
+oc --context=mgmt-01 get virtualmachines -A -w
+```
+
+O parâmetro `-w` permite acompanhar alterações dos recursos durante o provisionamento.
+
+Em outras sessões, poderemos observar:
+
+```bash
+oc --context=mgmt-01 get vmi -A -w
+```
+
+```bash
+oc --context=mgmt-01 get pods \
+  -n <namespace-das-vms> \
+  -o wide \
+  -w
+```
+
+## Terminal 2 — Hosted Cluster
+
+Após a API do Hosted Cluster estar disponível:
+
+```bash
+oc --context=hcp-prod-01 get csr -w
+```
+
+```bash
+oc --context=hcp-prod-01 get nodes -w
+```
+
+### Marcos que queremos observar
+
+| Marco | Evidência |
+|---|---|
+| 1 | HostedCluster existe |
+| 2 | Control plane disponível |
+| 3 | NodePool existe |
+| 4 | VirtualMachine criada |
+| 5 | VirtualMachineInstance criada |
+| 6 | virt-launcher posicionado |
+| 7 | VM operacional |
+| 8 | Processo de ingresso do worker |
+| 9 | Node registrado |
+| 10 | Node `Ready` |
+
+Alguns desses eventos podem ocorrer simultaneamente. Essa tabela é uma referência de observação e não estabelece uma ordenação rígida de todos os eventos internos.
+
+---
+
+# 17. Resumo dos controllers e componentes
+
+| Componente | Tipo ou representação | Escopo | Responsabilidade |
+|---|---|---|---|
+| HyperShift Operator | Operator | Management Cluster | Ciclo de vida dos Hosted Clusters |
+| Control Plane Operator | Operator | Control plane hospedado | Operação dos componentes associados ao HCP |
+| Cluster API | Componente observado | Infraestrutura de provisionamento | Participação exata pendente de detalhamento |
+| CAPI Provider | Componente observado | Infraestrutura de provisionamento | Participação exata pendente de detalhamento |
+| virt-operator | Operator | Virtualização | Implantação e gerenciamento da virtualização |
+| virt-api | Deployment | Virtualização | Entrada das operações de virtualização |
+| virt-controller | Deployment | Virtualização | Observação da VMI e criação do pod correspondente |
+| virt-handler | DaemonSet | Node físico | Controle local das operações da VM |
+| virt-launcher | Pod | Instância da VM | Ambiente de execução da VM |
+| libvirt | Componente de virtualização | Execução da VM | Participação na implementação da VM |
+| QEMU | Componente de virtualização | Execução da VM | Implementação da execução virtualizada |
+| Machine Approver | Componente do HCP | Hosted Control Plane | Participação no processo de aprovação |
+| Kubelet | Componente do worker | Sistema operacional da VM | Integração e comunicação do worker com a API |
+
+---
+
+# 18. Referências oficiais consultadas
+
+## OpenShift Container Platform 4.22
+
+| Assunto | Referência |
+|---|---|
+| HostedCluster e NodePool | [Versioning for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2) |
+| Criação do cluster KubeVirt | [Creating a hosted cluster with the KubeVirt platform by using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli) |
+| Configuração de workers | [Configure node pools for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-configuring_node_pools_for_hcp_2) |
+| Reconciliação de versões | [Updating node pools in a hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_update_node_pools) |
+| Componentes do control plane | [Updating a control plane in a hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/upgrade-hcp_update_ocp_hc_2) |
+| Distribuição das VMs | [Spreading node pool VMs by using topologySpreadConstraint](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_topology_spread_constraint) |
+| Certificados e ingresso de máquinas | [Approve the certificate signing requests for your machines](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-installation_approve_csrs_generic) |
+| Estado dos nodes | [About listing all the nodes in a cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-nodes_nodes_viewing_listing) |
+
+## Red Hat OpenShift Virtualization 4.22
+
+| Assunto | Referência |
+|---|---|
+| virt-operator, virt-controller, virt-handler e virt-launcher | [OpenShift Virtualization Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator) |
+| VirtualMachine e VirtualMachineInstance | [Virtual machine instances](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_vmis) |
+
+Todas as referências foram obtidas pelo MCP da Red Hat. A consulta permaneceu restrita aos conteúdos retornados pela ferramenta `redhat_docs_search`.
+
+---
+
