@@ -985,8 +985,6 @@ Também são documentadas possibilidades de configuração de rede das VMs utili
 
 Estudaremos as diferenças entre esses modelos na Fase 5.
 
-> **Limitação desta consulta:** os resultados recuperados não detalham suficientemente os fluxos internos de Konnectivity ou o mecanismo de espelhamento de Services. Esses comportamentos precisarão de consultas específicas ao MCP antes de apresentarmos diagramas de comunicação em nível de portas, endpoints e recursos intermediários.
-
 📖 [Networking overview for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_networking_overview_2)
 
 📖 [Deploying hosted control planes on OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro)
@@ -1314,8 +1312,6 @@ Não considero esses assuntos concluídos apenas por termos realizado esta prime
 ---
 
 # 18. Referências oficiais consultadas
-
-Todas as referências abaixo foram identificadas pelo MCP `red-hat-documentation` e correspondem ao **OpenShift Container Platform 4.22**.
 
 | Assunto | Documentação oficial |
 |---|---|
@@ -2088,17 +2084,6 @@ As linhas pontilhadas representam relações cuja sequência interna precisa ser
 - A criação pela CLI permite configurar quantidade de workers, CPU e memória.
 - Os componentes `cluster-api` e `capi-provider` aparecem no exemplo de provisionamento.
 
-### O que ainda não conseguimos confirmar pelo MCP
-
-- A sequência exata de criação de `MachineDeployment`.
-- A utilização específica de `MachineSet` nessa cadeia.
-- O controller responsável pela criação de cada recurso intermediário.
-- A relação exata entre `Machine`, `KubevirtMachine` e `VirtualMachine`.
-- Os mecanismos de ownership e garbage collection desses recursos.
-- A ordem interna de reconciliação dos controllers envolvidos.
-
-A última pesquisa retornou o erro `1001`, portanto não vou preencher essas lacunas utilizando conhecimento externo.
-
 📖 [Creating a hosted cluster with the KubeVirt platform by using the CLI — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli)
 
 ---
@@ -2597,8 +2582,6 @@ flowchart TB
 
 # 18. Referências oficiais consultadas
 
-Todas as referências são da documentação do **Red Hat OpenShift Container Platform 4.22**, recuperadas exclusivamente pelo MCP da Red Hat.
-
 | Assunto | Documentação |
 |---|---|
 | HyperShift Operator e Control Plane Operator | [Versioning for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2) |
@@ -2716,11 +2699,6 @@ flowchart TB
     style GUEST fill:#e8f5e9,stroke:#2e7d32,color:#111
     style READY fill:#2e7d32,stroke:#1b5e20,color:#fff
 ```
-
-**Legenda:**
-
-- Linhas contínuas representam relações funcionais sustentadas pelos conteúdos recuperados.
-- Linhas pontilhadas representam relações cujo detalhamento interno específico do HyperShift ainda não foi confirmado integralmente pelo MCP.
 
 Podemos dividir o processo em sete etapas:
 
@@ -2992,8 +2970,6 @@ Conseguimos confirmar a presença dos seguintes componentes:
 
 - `cluster-api`
 - `capi-provider`
-
-Entretanto, os resultados recuperados pelo MCP não detalharam integralmente a sequência de criação dos objetos intermediários para a plataforma KubeVirt.
 
 ## 5.1. O que está confirmado e o que permanece pendente
 
@@ -3543,18 +3519,6 @@ No ambiente HCP, precisamos considerar:
 - A VM que precisa receber sua configuração inicial.
 
 Assim, uma VM pode estar operacional do ponto de vista de virtualização e ainda não completar a integração ao Hosted Cluster.
-
-### Limitação documental
-
-Os resultados recuperados pelo MCP não detalharam suficientemente:
-
-- Qual controller gera cada payload Ignition da plataforma KubeVirt.
-- Como são criados os respectivos Secrets.
-- Como o endereço de bootstrap é inserido na VM.
-- O mecanismo exato de entrega do Ignition ao sistema operacional.
-- A cadeia completa de autenticação do endpoint.
-
-Esses pontos permanecem pendentes de confirmação específica.
 
 📖 [Configure node pools for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-configuring_node_pools_for_hcp_2)
 
@@ -4174,3 +4138,2040 @@ Alguns desses eventos podem ocorrer simultaneamente. Essa tabela é uma referên
 
 ---
 
+# Fase 1 — Arquitetura e fundamentos do HCP
+
+## Aula 4 — Comunicação entre o Hosted Control Plane e os workers KubeVirt
+
+**Versão de referência: Red Hat OpenShift Container Platform 4.22**
+
+---
+
+# 1. Introdução
+
+Na arquitetura tradicional de OpenShift instalada sobre VMware, os masters e workers são máquinas virtuais que normalmente possuem conectividade de rede entre si.
+
+Os componentes do control plane conseguem estabelecer comunicação com os workers utilizando a infraestrutura de rede disponibilizada ao cluster.
+
+Na arquitetura Hosted Control Planes sobre OpenShift Virtualization, existe uma mudança significativa nessa topologia.
+
+Agora temos:
+
+- Um Management Cluster com sua própria infraestrutura de rede.
+- Control planes executados como pods no Management Cluster.
+- Workers executados como máquinas virtuais KubeVirt.
+- Uma rede de pods pertencente a cada Hosted Cluster.
+- Uma rede de Services pertencente a cada Hosted Cluster.
+- Endpoints que precisam ser disponibilizados entre essas diferentes camadas.
+
+Isso introduz uma questão arquitetural importante:
+
+**Como um API Server executado como pod em um cluster consegue acessar o kubelet de um worker que é uma máquina virtual pertencente a outro cluster?**
+
+A resposta envolve os mecanismos de publicação dos serviços do Hosted Control Plane e o componente **Konnectivity**.
+
+Nesta aula, vamos compreender:
+
+- A comunicação dos workers com o control plane.
+- A comunicação do control plane com os workers.
+- O funcionamento do túnel reverso do Konnectivity.
+- A publicação dos endpoints de API e Ignition.
+- As portas e dependências de rede.
+- Os fluxos de `oc logs`, `oc exec` e `oc port-forward`.
+- Os procedimentos iniciais de troubleshooting.
+
+---
+
+# 2. Comparação com OpenShift tradicional no VMware
+
+## 2.1. Arquitetura tradicional
+
+Considere um cluster OpenShift instalado utilizando IPI sobre VMware.
+
+```mermaid
+flowchart TB
+    ADMIN["Administrador<br/>oc / kubectl"]
+
+    LB["Load Balancer<br/>API :6443"]
+
+    subgraph VS["VMware vSphere"]
+
+        subgraph CP["Control Plane"]
+
+            M1["Master VM 01"]
+            M2["Master VM 02"]
+            M3["Master VM 03"]
+
+        end
+
+        subgraph DP["Data Plane"]
+
+            W1["Worker VM 01<br/>Kubelet :10250"]
+            W2["Worker VM 02<br/>Kubelet :10250"]
+            W3["Worker VM 03<br/>Kubelet :10250"]
+
+        end
+
+        CP <-->|"Conectividade entre máquinas"| DP
+
+    end
+
+    ADMIN --> LB
+    LB --> CP
+```
+
+Nesse modelo, considerando uma infraestrutura convencional com conectividade direta:
+
+- O kubelet dos workers acessa a API do cluster.
+- O API Server consegue alcançar os endpoints dos kubelets.
+- Os componentes compartilham uma infraestrutura de rede que permite essa comunicação.
+
+A documentação de fluxos básicos de rede do OpenShift identifica, entre outras, as portas:
+
+| Porta | Protocolo | Serviço |
+|---|---|---|
+| 6443 | TCP | Kubernetes API Server |
+| 10250 | TCP | Kubelet |
+
+Essa topologia serve como nossa referência comparativa.
+
+📖 [Base network flows — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_flow_matrix_common_configure_firewall_rules_for_installation)
+
+---
+
+## 2.2. Arquitetura com Hosted Control Planes
+
+Agora observe o mesmo cenário utilizando HCP sobre OpenShift Virtualization.
+
+```mermaid
+flowchart TB
+
+    ADMIN["Administrador<br/>oc / kubectl"]
+
+    subgraph MGMT["Management Cluster — Bare Metal"]
+
+        subgraph NETWORK["Publicação dos serviços"]
+
+            APIEP["Endpoint API"]
+            IGNEP["Endpoint Ignition"]
+            KONEP["Endpoint Konnectivity"]
+
+        end
+
+        subgraph HCP["Hosted Control Plane"]
+
+            API["Kube API Server"]
+            IGN["Ignition Server"]
+            KON["Konnectivity Server"]
+            ETCD["etcd"]
+
+            API <--> ETCD
+
+        end
+
+        subgraph VIRT["OpenShift Virtualization"]
+
+            subgraph VM1["Worker VM 01"]
+
+                K1["Kubelet"]
+                A1["Konnectivity Agent"]
+                P1["Application Pods"]
+
+            end
+
+            subgraph VM2["Worker VM 02"]
+
+                K2["Kubelet"]
+                A2["Konnectivity Agent"]
+                P2["Application Pods"]
+
+            end
+
+        end
+
+        APIEP --> API
+        IGNEP --> IGN
+        KONEP --> KON
+
+        K1 --> APIEP
+        K2 --> APIEP
+
+        A1 --> KONEP
+        A2 --> KONEP
+
+        API -.-> KON
+
+    end
+
+    ADMIN --> APIEP
+
+    style HCP fill:#fff3e0,stroke:#ef6c00,color:#111
+    style VIRT fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style NETWORK fill:#e3f2fd,stroke:#1565c0,color:#111
+```
+
+O diagrama representa os relacionamentos funcionais. A quantidade e o posicionamento dos agents são ilustrativos.
+
+A principal diferença arquitetural está na separação entre o local de execução do control plane e o ambiente de execução dos workers.
+
+O Konnectivity fornece um mecanismo para estabelecer conectividade do control plane em direção ao data plane utilizando um túnel reverso iniciado a partir do lado dos compute nodes.
+
+📖 [Egress requirements for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_egress_reqs_2)
+
+---
+
+# 3. As diferentes redes envolvidas
+
+Antes de estudar o Konnectivity, precisamos separar os domínios de rede existentes nessa arquitetura.
+
+## 3.1. Visão lógica
+
+```mermaid
+flowchart TB
+
+    subgraph PHYSICAL["Infraestrutura física"]
+
+        VLAN["VLANs / Rede física"]
+
+        subgraph MGMT["Management Cluster"]
+
+            MPOD["Pod Network do Management Cluster"]
+            MSVC["Service Network do Management Cluster"]
+
+            subgraph HCP["Hosted Control Plane"]
+
+                API["API Server"]
+                KON["Konnectivity Server"]
+                IGN["Ignition"]
+
+            end
+
+            subgraph KUBEVIRT["Rede das VMs KubeVirt"]
+
+                VM1["Worker VM 01"]
+                VM2["Worker VM 02"]
+
+            end
+
+            MPOD --> HCP
+            MSVC --> HCP
+
+        end
+
+        VLAN --> MGMT
+
+    end
+
+    subgraph GUEST["Redes internas do Hosted Cluster"]
+
+        GPOD["Pod Network do Hosted Cluster"]
+        GSVC["Service Network do Hosted Cluster"]
+
+    end
+
+    VM1 --> GUEST
+    VM2 --> GUEST
+```
+
+## 3.2. Responsabilidade de cada rede
+
+| Rede | Finalidade |
+|---|---|
+| Rede física | Conectividade dos servidores e infraestrutura externa |
+| Management Cluster Pod Network | Comunicação dos pods do Management Cluster |
+| Management Cluster Service Network | Serviços internos do Management Cluster |
+| Rede das VMs | Conectividade das interfaces virtuais dos workers |
+| Hosted Cluster Pod Network | Comunicação entre os pods do Hosted Cluster |
+| Hosted Cluster Service Network | Serviços internos do Hosted Cluster |
+
+A documentação de HCP sobre OpenShift Virtualization permite diferentes modelos de conectividade para as VMs dos NodePools, incluindo:
+
+- Utilização da rede de pods.
+- Conexão de uma rede externa às VMs por meio de bridge.
+
+Isso significa que a localização das VMs e o caminho de acesso aos endpoints podem variar conforme o desenho de rede adotado.
+
+## 3.3. Exemplo de endereçamento
+
+Considere o seguinte planejamento hipotético:
+
+| Rede | CIDR ilustrativo |
+|---|---|
+| Rede física do Management Cluster | `192.168.10.0/24` |
+| Pod Network do Management Cluster | `10.128.0.0/14` |
+| Service Network do Management Cluster | `172.30.0.0/16` |
+| Rede externa das VMs | `192.168.20.0/24` |
+| Pod Network do Hosted Cluster A | `10.132.0.0/14` |
+| Service Network do Hosted Cluster A | `172.31.0.0/16` |
+| Pod Network do Hosted Cluster B | `10.136.0.0/14` |
+| Service Network do Hosted Cluster B | `172.29.0.0/16` |
+
+Os endereços são exemplos didáticos. Eles não constituem uma recomendação de planejamento de CIDRs nem uma declaração sobre quais redes podem se sobrepor.
+
+Esse planejamento deverá ser aprofundado durante a Fase 5.
+
+📖 [Networking overview for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_networking_overview_2)
+
+---
+
+# 4. Os três fluxos fundamentais de comunicação
+
+Para compreender um Hosted Cluster, é importante separar três fluxos.
+
+| Fluxo | Origem | Destino | Finalidade |
+|---|---|---|---|
+| Worker → Control Plane | Kubelet | API Server | Registro e comunicação administrativa |
+| Worker → Ignition | Worker em bootstrap | Serviço de Ignition | Obtenção da configuração inicial |
+| Control Plane → Worker | Componentes do control plane | Data plane | Acesso aos recursos dos workers pelo túnel reverso |
+
+Esses fluxos possuem dependências e mecanismos de exposição diferentes.
+
+```mermaid
+flowchart LR
+
+    subgraph WORKER["Worker KubeVirt"]
+
+        BOOT["Bootstrap"]
+        KUBELET["Kubelet"]
+        AGENT["Konnectivity Agent"]
+
+    end
+
+    subgraph CONTROL["Hosted Control Plane"]
+
+        IGN["Ignition"]
+        API["API Server"]
+        SERVER["Konnectivity Server"]
+
+    end
+
+    BOOT -->|"Configuração inicial"| IGN
+
+    KUBELET -->|"API TCP 6443"| API
+
+    AGENT -->|"Estabelecimento do túnel"| SERVER
+
+    SERVER -.->|"Comunicação lógica reversa"| AGENT
+
+    style WORKER fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style CONTROL fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+A distinção entre a direção de estabelecimento da conexão e a direção lógica das requisições é fundamental para entender o Konnectivity.
+
+---
+
+# 5. Fluxo 1 — Comunicação do worker com o API Server
+
+## 5.1. Endpoint da API do Hosted Cluster
+
+Cada Hosted Cluster possui seu próprio endpoint de API.
+
+Exemplo ilustrativo:
+
+```text
+https://api.hcp-prod-01.example.com:6443
+```
+
+Esse endereço representa a API do Hosted Cluster.
+
+O Management Cluster possui um endpoint independente:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+Mesmo que os dois API Servers executem seus componentes na mesma infraestrutura física, são endpoints administrativos diferentes.
+
+| Endpoint | Administração |
+|---|---|
+| `api.mgmt-01.example.com` | Management Cluster |
+| `api.hcp-prod-01.example.com` | Hosted Cluster de produção |
+| `api.hcp-dev-01.example.com` | Hosted Cluster de desenvolvimento |
+
+## 5.2. Como ocorre a comunicação
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant K as Kubelet do worker
+    participant DNS as DNS
+    participant EP as Endpoint API
+    participant API as Hosted API Server
+    participant ETCD as etcd do Hosted Cluster
+
+    K->>DNS: Resolve endereço da API
+
+    DNS-->>K: Endereço do endpoint
+
+    K->>EP: Conexão TCP 6443
+
+    EP->>API: Encaminhamento da comunicação
+
+    K->>API: Comunicação autenticada
+
+    API->>ETCD: Operações de estado quando aplicável
+
+    ETCD-->>API: Resultado
+
+    API-->>K: Resposta da API
+```
+
+O diagrama representa o fluxo lógico de acesso à API.
+
+A documentação 4.22 estabelece a porta `6443/TCP` como uma exigência permanente de saída dos compute nodes para a comunicação do kubelet e gerenciamento do cluster.
+
+## 5.3. O que depende dessa conectividade?
+
+Entre os processos associados à comunicação do worker com a API estão:
+
+- Ingresso do worker no cluster.
+- Comunicação do kubelet.
+- Atualização das informações do node.
+- Operações administrativas relacionadas ao cluster.
+
+Uma falha nesse caminho exige investigar a conectividade do worker em direção ao Hosted Control Plane.
+
+## 5.4. Consultando o endpoint configurado
+
+No contexto do Hosted Cluster:
+
+```bash
+oc --context=hcp-prod-01 whoami --show-server
+```
+
+Exemplo de resultado:
+
+```text
+https://api.hcp-prod-01.example.com:6443
+```
+
+No Management Cluster:
+
+```bash
+oc --context=mgmt-01 whoami --show-server
+```
+
+Exemplo:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+Essa verificação simples ajuda a evitar um erro operacional frequente em ambientes multicluster: executar uma investigação contra a API errada.
+
+> **Importante:** conseguir acessar a API do Management Cluster não comprova que a API dos Hosted Clusters esteja acessível.
+
+📖 [Ingress requirements for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_ingress_reqs_2)
+
+📖 [Egress requirements for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_egress_reqs_2)
+
+---
+
+# 6. Fluxo 2 — Comunicação com o serviço de Ignition
+
+O segundo fluxo é particularmente importante durante a criação e o provisionamento de workers.
+
+## 6.1. Finalidade do Ignition
+
+Na aula anterior, vimos que a configuração das máquinas pode ser associada aos NodePools utilizando recursos como `ConfigMap` e `MachineConfig`.
+
+Durante o bootstrap, o compute node precisa obter a configuração necessária para sua inicialização.
+
+A arquitetura de Hosted Control Planes disponibiliza infraestrutura para exposição do serviço de Ignition.
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        NP["NodePool"]
+
+        CM["ConfigMap com MachineConfig"]
+
+        HCP["Hosted Control Plane"]
+
+        IGN["Ignition Server"]
+
+        PROXY["Ignition Proxy"]
+
+        EP["Endpoint publicado"]
+
+        NP --> CM
+        HCP --> IGN
+
+        EP --> PROXY
+        PROXY --> IGN
+
+    end
+
+    subgraph VM["Worker VM"]
+
+        BOOT["Bootstrap do sistema operacional"]
+
+        CONFIG["Configuração inicial"]
+
+        KUBELET["Inicialização do kubelet"]
+
+        BOOT --> CONFIG
+        CONFIG --> KUBELET
+
+    end
+
+    BOOT -->|"Obtenção da configuração"| EP
+
+    IGN -.->|"Conteúdo de configuração"| CONFIG
+```
+
+O diagrama representa o fluxo funcional. A cadeia interna de geração e armazenamento dos payloads Ignition pode incluir outros recursos que não estão detalhados nas referências desta aula.
+
+---
+
+## 6.2. Portas relacionadas ao Ignition
+
+A documentação 4.22 identifica as seguintes portas:
+
+| Porta | Protocolo | Componente | Finalidade |
+|---|---|---|---|
+| 9090 | TCP | Ignition Server | Comunicação relacionada ao bootstrap |
+| 443 | TCP | HTTPS via Route | Acesso ao serviço publicado por Route |
+| 8443 | TCP | Ignition Proxy | Publicação direta em cenários específicos de NodePort |
+
+Existe uma distinção importante entre a porta de um serviço interno e a porta pela qual o consumidor acessa o endpoint publicado.
+
+### Exemplo conceitual utilizando Route
+
+```mermaid
+flowchart LR
+
+    VM["Worker em bootstrap"]
+
+    ROUTER["OpenShift Router<br/>TCP 443"]
+
+    PROXY["Ignition Proxy"]
+
+    SERVER["Ignition Server<br/>TCP 9090"]
+
+    VM --> ROUTER
+    ROUTER --> PROXY
+    PROXY --> SERVER
+```
+
+A documentação de egress restringe a referência à porta `8443` para Ignition Proxy com NodePort aos cenários indicados de Agent ou bare metal.
+
+Portanto, não devemos assumir que um Hosted Cluster KubeVirt sempre precisará acessar externamente a porta `8443`.
+
+Precisamos verificar a estratégia de publicação efetivamente configurada.
+
+---
+
+## 6.3. Impacto da indisponibilidade do Ignition
+
+Considere o seguinte cenário:
+
+- O Hosted Cluster possui dez workers operacionais.
+- Um administrador solicita três workers adicionais.
+- As três VMs são criadas.
+- Os novos workers não conseguem concluir o bootstrap.
+
+Uma possibilidade é a indisponibilidade do endpoint de Ignition.
+
+| Componente | Estado hipotético |
+|---|---|
+| API Server | Disponível |
+| Workers existentes | Ready |
+| Novas VMs | Ligadas |
+| Ignition | Inacessível |
+| Novos workers | Não registrados |
+
+Esse cenário demonstra por que devemos separar os testes de disponibilidade da API dos testes relacionados ao provisionamento.
+
+A documentação caracteriza o Ignition como uma dependência do bootstrap. Por isso, uma falha nessa etapa pode se manifestar primeiro durante operações de expansão ou substituição de workers.
+
+📖 [Ingress requirements for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_ingress_reqs_2)
+
+📖 [Configure node pools for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-configuring_node_pools_for_hcp_2)
+
+---
+
+# 7. Fluxo 3 — Comunicação do control plane com os workers
+
+Este é o ponto central da arquitetura de rede de Hosted Control Planes.
+
+Já compreendemos que o worker consegue iniciar uma conexão em direção ao API Server.
+
+Entretanto, determinadas operações exigem que o control plane alcance componentes do data plane.
+
+Considere as seguintes operações:
+
+```bash
+oc logs
+```
+
+```bash
+oc exec
+```
+
+```bash
+oc port-forward
+```
+
+Essas operações possuem uma característica comum: precisam interagir com recursos que estão sendo executados no ambiente de computação do Hosted Cluster.
+
+Como o control plane está hospedado em outro ambiente de rede, precisamos de um mecanismo de conectividade entre essas camadas.
+
+É aqui que entra o Konnectivity.
+
+---
+
+# 8. Arquitetura do Konnectivity
+
+## 8.1. Qual problema ele resolve?
+
+Imagine a seguinte topologia:
+
+```text
+Pod do API Server:
+10.128.15.20
+
+Worker VM:
+192.168.20.31
+
+Kubelet do worker:
+192.168.20.31:10250
+```
+
+Dependendo do desenho de rede, o pod do API Server poderá não possuir conectividade direta com o endereço do worker.
+
+Também podem existir:
+
+- Segmentação de rede.
+- Regras de firewall.
+- Redes privadas.
+- Políticas de isolamento.
+- Restrições de roteamento.
+
+A documentação de HCP identifica o Konnectivity como o mecanismo que estabelece um **túnel reverso para acesso do control plane ao data plane**.
+
+## 8.2. Componentes principais
+
+A arquitetura possui dois componentes fundamentais.
+
+| Componente | Localização lógica | Responsabilidade |
+|---|---|---|
+| Konnectivity Server | Hosted Control Plane | Lado servidor do mecanismo de conectividade |
+| Konnectivity Agent | Data plane | Estabelecimento da conectividade a partir do lado dos workers |
+
+```mermaid
+flowchart LR
+
+    subgraph CONTROL["Hosted Control Plane"]
+
+        API["Kube API Server"]
+
+        SERVER["Konnectivity Server"]
+
+        API --> SERVER
+
+    end
+
+    subgraph DATA["Data Plane do Hosted Cluster"]
+
+        AGENT["Konnectivity Agent"]
+
+        KUBELET["Kubelet"]
+
+        AGENT --> KUBELET
+
+    end
+
+    AGENT -->|"Conexão iniciada pelo data plane"| SERVER
+
+    SERVER -.->|"Requisições pelo túnel reverso"| AGENT
+
+    style CONTROL fill:#fff3e0,stroke:#ef6c00,color:#111
+    style DATA fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+A documentação confirma a existência dos pods `konnectivity-agent` no data plane e do Deployment do Konnectivity Server no control plane.
+
+---
+
+## 8.3. Entendendo o túnel reverso
+
+Considere duas perspectivas diferentes.
+
+### Perspectiva 1 — Estabelecimento da conexão
+
+```text
+Konnectivity Agent
+        │
+        │ Conexão de saída
+        ▼
+Konnectivity Server
+```
+
+O lado do data plane inicia a comunicação com o endpoint do servidor.
+
+### Perspectiva 2 — Utilização do túnel
+
+```text
+Hosted Control Plane
+        │
+        ▼
+Konnectivity Server
+        │
+        │ Túnel estabelecido
+        ▼
+Konnectivity Agent
+        │
+        ▼
+Recursos do Data Plane
+```
+
+O control plane utiliza o mecanismo estabelecido para alcançar o data plane.
+
+Assim, temos dois sentidos que precisam ser compreendidos separadamente:
+
+| Operação | Direção |
+|---|---|
+| Estabelecimento do túnel | Data plane → Control plane |
+| Acesso lógico aos recursos | Control plane → Data plane |
+| Respostas às requisições | Data plane → Control plane |
+
+Essa característica permite fornecer conectividade lógica em direção aos workers mesmo em arquiteturas nas quais o acesso direto é restrito.
+
+> **Ponto fundamental para firewall:** a origem da conexão de transporte que estabelece o túnel é diferente da origem lógica de algumas requisições que utilizarão esse túnel.
+
+📖 [Egress requirements for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_egress_reqs_2)
+
+📖 [Troubleshooting connectivity from the control plane to the data plane — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_ts_connect_data_plane)
+
+---
+
+# 9. Publicação dos serviços do Hosted Control Plane
+
+A documentação denomina os mecanismos de exposição desses serviços de **Service Publishing Strategies**.
+
+As estratégias determinam como determinados serviços são disponibilizados aos consumidores externos ao ambiente onde seus componentes estão executando.
+
+A documentação de HCP 4.22 identifica estratégias como:
+
+- `Route`
+- `NodePort`
+- `LoadBalancer`
+
+A aplicabilidade precisa ser avaliada individualmente para cada serviço e plataforma.
+
+---
+
+## 9.1. Estratégia Route
+
+A documentação apresenta Route como estratégia padrão do OpenShift para a publicação de Ignition Proxy e Konnectivity nesses fluxos.
+
+O tráfego utiliza o OpenShift Router na porta `443`.
+
+```mermaid
+flowchart LR
+
+    VM["Worker KubeVirt"]
+
+    DNS["DNS do endpoint"]
+
+    ROUTER["OpenShift Router<br/>TCP 443"]
+
+    SVC["Service"]
+
+    KON["Konnectivity Server"]
+
+    VM --> DNS
+    VM -->|"HTTPS 443"| ROUTER
+    ROUTER --> SVC
+    SVC --> KON
+```
+
+### Características operacionais
+
+- Utiliza a infraestrutura de roteamento do OpenShift.
+- Depende da resolução DNS do endpoint publicado.
+- Utiliza a porta externa `443`.
+- Depende do funcionamento da infraestrutura de Ingress correspondente.
+
+Sob a perspectiva de firewall, a documentação informa que essa estratégia não exige regras adicionais além do acesso HTTPS padrão para esses serviços.
+
+---
+
+## 9.2. Estratégia NodePort
+
+A estratégia NodePort fornece acesso direto utilizando a infraestrutura de publicação por portas.
+
+```mermaid
+flowchart LR
+
+    VM["Worker KubeVirt"]
+
+    NODE["Endereço de acesso ao NodePort"]
+
+    SVC["Service NodePort"]
+
+    SERVER["Konnectivity Server"]
+
+    VM --> NODE
+    NODE --> SVC
+    SVC --> SERVER
+```
+
+Para Konnectivity, a documentação identifica a necessidade de acesso à porta `8091/TCP` quando utilizada a publicação NodePort.
+
+Para Ignition Proxy, a referência à porta `8443` possui restrições específicas de plataforma.
+
+O desenho efetivo deverá considerar os endereços publicados e os valores configurados nos Services.
+
+---
+
+## 9.3. Estratégia LoadBalancer
+
+Nessa estratégia, o serviço é disponibilizado por meio de um balanceador.
+
+```mermaid
+flowchart LR
+
+    VM["Worker KubeVirt"]
+
+    LB["Load Balancer"]
+
+    SVC["Service LoadBalancer"]
+
+    SERVER["Konnectivity Server"]
+
+    VM -->|"TCP 8091"| LB
+    LB --> SVC
+    SVC --> SERVER
+```
+
+A documentação de requisitos de rede estabelece `8091/TCP` para acesso ao Konnectivity Server com publicação LoadBalancer.
+
+No cenário bare metal com KubeVirt, a documentação de implantação também apresenta o MetalLB como pré-requisito para o fluxo de criação dos Hosted Clusters.
+
+Estudaremos posteriormente como o MetalLB participa da disponibilização de endereços IP externos.
+
+---
+
+## 9.4. Comparação das estratégias
+
+| Característica | Route | NodePort | LoadBalancer |
+|---|---|---|---|
+| Componente de exposição | OpenShift Router | Porta publicada no node | Balanceador |
+| Porta documentada para Konnectivity | 443 | 8091 | 8091 |
+| Dependência de Ingress Router | Sim | Não diretamente | Não diretamente |
+| Dependência de infraestrutura de balanceamento | Infraestrutura do router | Conforme desenho | Sim |
+| Endpoint | Hostname publicado | Endereço e porta publicados | Endereço do balanceador |
+
+Essa tabela apresenta os mecanismos descritos para Konnectivity. Ela não implica que todas as estratégias possam ser combinadas livremente com todos os serviços de um Hosted Cluster KubeVirt.
+
+📖 [Ingress requirements for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_ingress_reqs_2)
+
+📖 [Deploying hosted control planes on OpenShift Virtualization — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro)
+
+---
+
+# 10. Matriz de comunicação e portas de rede
+
+Esta seção será particularmente útil quando chegar o momento de desenhar a infraestrutura de produção e solicitar liberações de firewall.
+
+## 10.1. Saída dos workers
+
+A documentação 4.22 estabelece os seguintes requisitos de egress dos compute nodes.
+
+| Origem | Destino | Porta | Protocolo | Quando necessária |
+|---|---|---:|---|---|
+| Worker | Kubernetes API Server | 6443 | TCP | Sempre |
+| Worker | Serviços HTTPS e registries | 443 | TCP | Sempre |
+| Worker | Konnectivity via Route | 443 | TCP | Publicação Route |
+| Worker | Ignition via Route | 443 | TCP | Publicação Route |
+| Worker | Konnectivity Server | 8091 | TCP | NodePort ou LoadBalancer |
+| Worker | Ignition Proxy | 8443 | TCP | NodePort nos cenários Agent ou bare metal indicados |
+| Worker | DNS | 53 | TCP/UDP | Sempre |
+
+---
+
+## 10.2. Saída do Hosted Control Plane
+
+| Origem | Destino | Porta | Protocolo | Finalidade |
+|---|---|---:|---|---|
+| Hosted Control Plane | Serviços HTTPS | 443 | TCP | Imagens OLM, conteúdo Ignition e serviços externos |
+| Hosted Control Plane | API do Management Cluster | 6443 | TCP | Comunicação com a API administrativa |
+| Hosted Control Plane | DNS | 53 | TCP/UDP | Resolução de nomes |
+
+---
+
+## 10.3. Entrada no Hosted Control Plane
+
+| Porta | Protocolo | Serviço | Finalidade |
+|---|---|---|---|
+| 6443 | TCP | Kubernetes API Server | Comunicação administrativa e dos componentes do cluster |
+| 9090 | TCP | Ignition Server | Bootstrap dos compute nodes |
+| 443 | TCP | Router | Publicação de serviços via Route |
+| 8091 | TCP | Konnectivity | Acesso por NodePort ou LoadBalancer |
+| 9440 | TCP | KubeVirt CAPI health check | Verificações de saúde e prontidão do provider |
+
+A porta `9440` é identificada especificamente pela documentação para o health check do provider KubeVirt.
+
+> **Cuidado:** essas tabelas representam requisitos de comunicação documentados. Elas não constituem uma solicitação pronta de firewall. Nem todas as portas precisam ser expostas externamente, e determinadas portas pertencem a comunicações internas entre componentes.
+
+Em particular, não devemos interpretar a existência da porta do kubelet `10250` como uma exigência automática de liberação direta entre todos os pods do Management Cluster e todas as VMs workers.
+
+A arquitetura do Konnectivity precisa ser considerada nesse desenho.
+
+📖 [Ingress requirements for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_ingress_reqs_2)
+
+📖 [Egress requirements for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_egress_reqs_2)
+
+---
+
+# 11. O que acontece quando executamos oc get pods?
+
+Antes de detalhar `oc logs`, `oc exec` e `oc port-forward`, vamos utilizar uma operação mais simples para estabelecer uma comparação.
+
+Considere:
+
+```bash
+oc --context=hcp-prod-01 get pods -n producao
+```
+
+O objetivo é obter as informações dos objetos Pod armazenados e disponibilizados pela API do Hosted Cluster.
+
+## 11.1. Fluxo lógico
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant ADM as Administrador
+    participant EP as Endpoint API
+    participant API as Hosted API Server
+    participant STATE as Estado dos recursos
+
+    ADM->>EP: oc get pods
+
+    EP->>API: Requisição da API
+
+    API->>STATE: Consulta dos objetos Pod
+
+    STATE-->>API: Objetos encontrados
+
+    API-->>EP: Resposta
+
+    EP-->>ADM: Lista de pods
+```
+
+Não é necessário estabelecer uma sessão interativa com o processo de um container para listar seus objetos Pod.
+
+Essa distinção possui uma consequência operacional importante:
+
+**É possível obter informações de recursos pela API e, simultaneamente, enfrentar problemas nas operações que precisam alcançar o data plane.**
+
+Por isso, o sucesso de `oc get pods` sozinho é um teste insuficiente da conectividade completa de um Hosted Cluster.
+
+---
+
+# 12. O que acontece quando executamos oc logs?
+
+Considere uma aplicação chamada `pagamentos`, executada no Hosted Cluster de produção.
+
+```bash
+oc --context=hcp-prod-01 logs \
+  -n producao \
+  pagamentos-7c9d8f6b5-x2abc
+```
+
+Diferentemente da listagem de objetos Pod, agora desejamos obter o conteúdo de logs relacionado ao container executado no worker.
+
+## 12.1. Caminho funcional da comunicação
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant ADM as Administrador
+    participant API as Hosted API Server
+    participant KS as Konnectivity Server
+    participant KA as Konnectivity Agent
+    participant K as Kubelet
+    participant LOG as Logs do container
+
+    ADM->>API: oc logs
+
+    API->>KS: Acesso ao data plane
+
+    KS->>KA: Comunicação pelo túnel
+
+    KA->>K: Acesso ao worker de destino
+
+    K->>LOG: Obtenção dos logs
+
+    LOG-->>K: Conteúdo dos logs
+
+    K-->>KA: Resposta
+
+    KA-->>KS: Retorno pelo túnel
+
+    KS-->>API: Conteúdo solicitado
+
+    API-->>ADM: Exibição dos logs
+```
+
+Esse diagrama é uma reconstrução funcional baseada na arquitetura documentada de conectividade reversa e no papel dos componentes envolvidos. A documentação específica de HCP 4.22 utilizada nesta aula não apresenta o rastreamento interno completo de cada chamada de `oc logs`.
+
+## 12.2. Acompanhamento contínuo
+
+Quando executamos:
+
+```bash
+oc --context=hcp-prod-01 logs \
+  -f \
+  -n producao \
+  pagamentos-7c9d8f6b5-x2abc
+```
+
+Estamos solicitando o acompanhamento contínuo da saída de logs.
+
+Do ponto de vista de diagnóstico, isso permite avaliar uma característica adicional: a capacidade de manter uma comunicação durante um período prolongado.
+
+Uma conexão que funciona durante uma consulta curta pode apresentar dificuldades quando mantida por mais tempo.
+
+## 12.3. Cenário de falha
+
+Imagine o seguinte resultado:
+
+```bash
+oc get pods -n producao
+```
+
+```text
+NAME                           READY   STATUS    RESTARTS
+pagamentos-7c9d8f6b5-x2abc     1/1     Running   0
+```
+
+Entretanto:
+
+```bash
+oc logs pagamentos-7c9d8f6b5-x2abc -n producao
+```
+
+Retorna um erro de comunicação.
+
+Nesse cenário, algumas hipóteses são:
+
+- Problemas de conectividade entre control plane e data plane.
+- Indisponibilidade do Konnectivity Server.
+- Problemas nos Konnectivity Agents.
+- Problemas específicos do worker.
+- Problemas de comunicação com o kubelet.
+- Restrições de autorização.
+
+A primeira providência deve ser identificar se o problema ocorre com um único pod, com um worker específico ou com todo o Hosted Cluster.
+
+---
+
+# 13. O que acontece quando executamos oc exec?
+
+Considere:
+
+```bash
+oc --context=hcp-prod-01 exec \
+  -it \
+  -n producao \
+  pagamentos-7c9d8f6b5-x2abc \
+  -- /bin/sh
+```
+
+O objetivo é abrir uma sessão interativa dentro de um container existente, desde que a imagem forneça o executável solicitado.
+
+## 13.1. Fluxo funcional
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant ADM as Terminal do administrador
+    participant API as Hosted API Server
+    participant KS as Konnectivity Server
+    participant KA as Konnectivity Agent
+    participant K as Kubelet
+    participant C as Container
+
+    ADM->>API: Solicitação de exec
+
+    API->>KS: Acesso ao data plane
+
+    KS->>KA: Encaminhamento pelo túnel
+
+    KA->>K: Requisição para o worker
+
+    K->>C: Execução do comando
+
+    C-->>K: Saída do comando
+
+    K-->>KA: Retorno
+
+    KA-->>KS: Retorno pelo túnel
+
+    KS-->>API: Dados da sessão
+
+    API-->>ADM: Saída no terminal
+```
+
+Assim como no exemplo anterior, esse diagrama é uma representação funcional. Os detalhes internos de transporte e encaminhamento de `oc exec` para a plataforma KubeVirt não foram especificados integralmente nas páginas de HCP utilizadas.
+
+## 13.2. Diferença em relação ao oc logs
+
+| Característica | oc logs | oc exec |
+|---|---|---|
+| Objetivo | Consultar logs | Executar comando |
+| Interação com ambiente do container | Leitura de saída | Execução de processo |
+| Sessão interativa | Não necessariamente | Possível |
+| Comunicação contínua | Com `-f` | Com sessão interativa |
+| Dependência operacional do data plane | Sim | Sim |
+
+Uma sessão de `oc exec -it` é particularmente interessante para troubleshooting porque exige comunicação interativa.
+
+É necessário distinguir falhas de conectividade de problemas próprios da aplicação, como a ausência de `/bin/sh` em uma imagem minimalista.
+
+---
+
+# 14. O que acontece quando executamos oc port-forward?
+
+Para essa operação, a documentação do OpenShift 4.22 apresenta uma descrição específica do protocolo utilizado para encaminhar portas entre um cliente e um pod.
+
+Considere a aplicação:
+
+```text
+Namespace: producao
+Pod: pagamentos-7c9d8f6b5-x2abc
+Porta da aplicação: 8080
+```
+
+Executamos:
+
+```bash
+oc --context=hcp-prod-01 port-forward \
+  -n producao \
+  pod/pagamentos-7c9d8f6b5-x2abc \
+  18080:8080
+```
+
+O resultado esperado é semelhante a:
+
+```text
+Forwarding from 127.0.0.1:18080 -> 8080
+```
+
+Essa configuração permite acessar a aplicação pela porta local:
+
+```text
+http://127.0.0.1:18080
+```
+
+---
+
+## 14.1. Como funciona o protocolo
+
+A documentação estabelece que:
+
+1. O cliente inicia uma requisição de port forwarding no Kubernetes API Server.
+2. A conexão é atualizada para suportar múltiplos fluxos de dados.
+3. O cliente cria um fluxo contendo a identificação da porta de destino.
+4. Os dados são entregues por meio do kubelet ao pod e à porta especificada.
+5. As respostas retornam pelo fluxo correspondente.
+6. Ao concluir a operação, o cliente encerra os fluxos e as conexões.
+
+Na arquitetura de Hosted Control Planes, precisamos considerar adicionalmente o mecanismo de conectividade entre o control plane e o data plane.
+
+## 14.2. Diagrama do fluxo
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant APP as Cliente local
+    participant OC as Processo oc
+    participant API as Hosted API Server
+    participant KS as Konnectivity Server
+    participant KA as Konnectivity Agent
+    participant K as Kubelet
+    participant POD as Pod porta 8080
+
+    OC->>API: Solicitação de port-forward
+
+    API-->>OC: Estabelecimento da conexão de streams
+
+    APP->>OC: Dados enviados para localhost:18080
+
+    OC->>API: Dados do stream para porta 8080
+
+    API->>KS: Acesso ao data plane
+
+    KS->>KA: Encaminhamento pelo túnel
+
+    KA->>K: Encaminhamento ao worker
+
+    K->>POD: Dados na porta 8080
+
+    POD-->>K: Resposta da aplicação
+
+    K-->>KA: Resposta
+
+    KA-->>KS: Retorno pelo túnel
+
+    KS-->>API: Resposta do data plane
+
+    API-->>OC: Retorno pelo stream
+
+    OC-->>APP: Resposta local
+```
+
+O trecho cliente → API Server → kubelet → pod é documentado pelo protocolo de port forwarding do OpenShift.
+
+A inclusão do Konnectivity entre o control plane e o data plane representa a interpretação arquitetural dos mecanismos de conectividade HCP documentados.
+
+📖 [Protocol for initiating port forwarding from a client — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-nodes_containers_port_forwarding_protocol)
+
+---
+
+## 14.3. O port-forward utiliza o Ingress da aplicação?
+
+Nesse fluxo direcionado diretamente ao pod, o acesso ocorre por meio da API do cluster e do mecanismo de encaminhamento até o pod.
+
+O caminho é diferente daquele utilizado por um usuário acessando a aplicação por uma Route.
+
+### Acesso convencional pela Route da aplicação
+
+```mermaid
+flowchart LR
+
+    U["Usuário"]
+
+    LB["Load Balancer"]
+
+    R["Ingress Router"]
+
+    S["Service"]
+
+    P["Application Pod"]
+
+    U --> LB
+    LB --> R
+    R --> S
+    S --> P
+```
+
+### Acesso utilizando port-forward
+
+```mermaid
+flowchart LR
+
+    U["Cliente local"]
+
+    OC["oc port-forward"]
+
+    API["Hosted API Server"]
+
+    KON["Konnectivity"]
+
+    K["Kubelet"]
+
+    P["Application Pod"]
+
+    U --> OC
+    OC --> API
+    API --> KON
+    KON --> K
+    K --> P
+```
+
+Essa diferença é extremamente útil durante um troubleshooting.
+
+| Resultado | Hipótese inicial |
+|---|---|
+| Route funciona e port-forward falha | Investigar caminho administrativo e acesso ao data plane |
+| Port-forward funciona e Route falha | Investigar publicação da aplicação, Ingress, Service e DNS |
+| Ambos funcionam | Os dois caminhos estão operacionais para o teste realizado |
+| Ambos falham | Investigar dependências comuns e estado da aplicação |
+
+Essas interpretações orientam a investigação, mas não determinam isoladamente a causa raiz.
+
+---
+
+# 15. Comparação entre as operações administrativas
+
+| Operação | Acesso à API | Interação adicional com o ambiente do worker |
+|---|---|---|
+| `oc get pods` | Sim | Normalmente dispensável para a leitura dos objetos |
+| `oc get deployments` | Sim | Normalmente dispensável |
+| `oc get nodes` | Sim | Consulta o estado reportado |
+| `oc describe pod` | Sim | Predominantemente consulta de recursos e eventos |
+| `oc logs` | Sim | Necessária para os logs do container |
+| `oc logs -f` | Sim | Comunicação contínua |
+| `oc exec` | Sim | Execução no ambiente do container |
+| `oc port-forward` | Sim | Encaminhamento até o pod pelo kubelet |
+
+Essa comparação nos permite construir uma metodologia de diagnóstico muito útil para HCP.
+
+Se operações de leitura dos recursos administrativos funcionam, mas operações de acesso aos containers apresentam falhas generalizadas, devemos investigar a comunicação entre o control plane e o data plane.
+
+---
+
+# 16. Como verificar a saúde do Konnectivity
+
+A documentação do OpenShift 4.22 apresenta uma condição particularmente importante para esse diagnóstico:
+
+```text
+DataPlaneConnectionAvailable
+```
+
+Essa condição representa a capacidade do control plane de alcançar os nodes do data plane por meio dos pods `konnectivity-agent`.
+
+## 16.1. Interpretação
+
+| Valor | Significado |
+|---|---|
+| `True` | O control plane consegue alcançar os nodes do data plane por meio dos agents |
+| `False` | Existe um problema de conectividade do control plane em direção ao data plane |
+
+Essa condição deve fazer parte do procedimento de investigação de problemas de conectividade de um Hosted Cluster.
+
+📖 [Troubleshooting connectivity from the control plane to the data plane — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_ts_connect_data_plane)
+
+---
+
+## 16.2. Identificando a condição nos recursos
+
+A referência específica de troubleshooting identifica o nome da condição e seu significado. O trecho disponível não identifica explicitamente em qual dos recursos de gerenciamento ela é apresentada.
+
+Por isso, podemos inspecionar os dois recursos sem presumir onde estará disponível.
+
+### Management Cluster — HostedCluster
+
+```bash
+oc --context=mgmt-01 get hostedclusters -A
+```
+
+```bash
+oc --context=mgmt-01 get hostedcluster hcp-prod-01 \
+  -n clusters \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+```
+
+### Management Cluster — HostedControlPlane
+
+```bash
+oc --context=mgmt-01 get hostedcontrolplanes -A
+```
+
+```bash
+oc --context=mgmt-01 get hostedcontrolplane <nome> \
+  -n <namespace-do-control-plane> \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+```
+
+Procure pela condição:
+
+```text
+DataPlaneConnectionAvailable
+```
+
+Exemplo conceitual:
+
+```yaml
+status:
+  conditions:
+    - type: DataPlaneConnectionAvailable
+      status: "True"
+```
+
+A ausência dessa condição na saída de um recurso específico não deve ser interpretada automaticamente como falha de conectividade.
+
+---
+
+# 17. Inspecionando os componentes do Konnectivity
+
+Quando `DataPlaneConnectionAvailable` estiver `False`, a Red Hat orienta investigar quatro áreas:
+
+1. NetworkPolicies que possam bloquear o tráfego.
+2. Regras de firewall entre o control plane e o data plane.
+3. Estado dos pods `konnectivity-agent`.
+4. Deployment do Konnectivity Server.
+
+Vamos transformar essas orientações em um fluxo operacional.
+
+## 17.1. Localizando o Konnectivity Server
+
+Execute no Management Cluster:
+
+```bash
+oc --context=mgmt-01 get deployments -A \
+  | grep -i konnectivity
+```
+
+Depois:
+
+```bash
+oc --context=mgmt-01 get pods -A -o wide \
+  | grep -i konnectivity
+```
+
+O objetivo é identificar:
+
+- Namespace onde o servidor está executando.
+- Nome do Deployment.
+- Quantidade de réplicas disponíveis.
+- Estado dos pods.
+- Reinicializações.
+- Posicionamento nos nodes físicos.
+
+Para examinar o Deployment identificado:
+
+```bash
+oc --context=mgmt-01 describe deployment <deployment> \
+  -n <namespace-do-control-plane>
+```
+
+Para consultar os logs:
+
+```bash
+oc --context=mgmt-01 logs \
+  -n <namespace-do-control-plane> \
+  deployment/<deployment> \
+  --all-containers=true \
+  --tail=200
+```
+
+Procure mensagens relacionadas a falhas de conexão, resolução de nomes, indisponibilidade e autenticação.
+
+---
+
+## 17.2. Localizando os Konnectivity Agents
+
+Execute contra o Hosted Cluster:
+
+```bash
+oc --context=hcp-prod-01 get pods -A -o wide \
+  | grep -i konnectivity
+```
+
+Esse comando ajuda a identificar os agents instalados no data plane.
+
+Depois de localizar um pod:
+
+```bash
+oc --context=hcp-prod-01 describe pod <agent-pod> \
+  -n <namespace-do-agent>
+```
+
+Para consultar os logs:
+
+```bash
+oc --context=hcp-prod-01 logs \
+  -n <namespace-do-agent> \
+  <agent-pod> \
+  --all-containers=true \
+  --tail=200
+```
+
+### Uma dificuldade operacional importante
+
+Se o problema investigado estiver justamente na comunicação do control plane com o data plane, a consulta de logs dos agents pelo Hosted Cluster também poderá apresentar falhas.
+
+Nesse caso, priorize as evidências que continuam disponíveis:
+
+- Estado dos objetos Pod.
+- Eventos da API.
+- Condições dos recursos do Hosted Cluster.
+- Logs dos componentes hospedados no Management Cluster.
+- Estado das VMs KubeVirt.
+
+Essa é uma razão importante para conhecer os dois contextos administrativos.
+
+---
+
+## 17.3. Verificando Services e Routes
+
+No namespace em que o control plane está hospedado:
+
+```bash
+oc --context=mgmt-01 get services \
+  -n <namespace-do-control-plane> \
+  -o wide
+```
+
+```bash
+oc --context=mgmt-01 get routes \
+  -n <namespace-do-control-plane>
+```
+
+Para filtrar os componentes relacionados:
+
+```bash
+oc --context=mgmt-01 get services \
+  -n <namespace-do-control-plane> \
+  | grep -Ei 'konnectivity|ignition|api'
+```
+
+```bash
+oc --context=mgmt-01 get routes \
+  -n <namespace-do-control-plane> \
+  | grep -Ei 'konnectivity|ignition|api'
+```
+
+O objetivo é descobrir como os serviços estão efetivamente publicados.
+
+Não presuma que todas as instalações utilizarão exatamente os mesmos nomes ou estratégias de exposição.
+
+Para investigar individualmente:
+
+```bash
+oc --context=mgmt-01 get service <nome-do-service> \
+  -n <namespace-do-control-plane> \
+  -o yaml
+```
+
+Observe especialmente:
+
+```yaml
+spec:
+  type:
+  ports:
+  selector:
+```
+
+Para uma Route:
+
+```bash
+oc --context=mgmt-01 get route <nome-da-route> \
+  -n <namespace-do-control-plane> \
+  -o yaml
+```
+
+Observe:
+
+```yaml
+spec:
+  host:
+  to:
+  port:
+  tls:
+```
+
+Esses comandos permitem correlacionar a configuração declarada com a infraestrutura utilizada para publicação.
+
+---
+
+## 17.4. Verificando NetworkPolicies
+
+No Management Cluster:
+
+```bash
+oc --context=mgmt-01 get networkpolicies \
+  -n <namespace-do-control-plane>
+```
+
+No Hosted Cluster:
+
+```bash
+oc --context=hcp-prod-01 get networkpolicies \
+  -n <namespace-do-agent>
+```
+
+Para investigar uma política:
+
+```bash
+oc --context=mgmt-01 describe networkpolicy <nome> \
+  -n <namespace-do-control-plane>
+```
+
+Avalie:
+
+- Seletores de pods.
+- Restrições de entrada.
+- Restrições de saída.
+- Portas permitidas.
+- Namespaces autorizados.
+- Destinos permitidos.
+
+A documentação aponta explicitamente NetworkPolicies como uma das áreas de investigação quando o control plane não consegue acessar o data plane.
+
+---
+
+# 18. Cenários reais de troubleshooting
+
+## Cenário 1 — A API funciona, mas oc logs e oc exec falham em todos os workers
+
+### Sintomas
+
+```text
+oc get nodes                 OK
+oc get pods                  OK
+oc get deployments           OK
+oc logs                      FALHA
+oc exec                      FALHA
+oc port-forward              FALHA
+```
+
+### Interpretação inicial
+
+A API está respondendo a determinadas operações administrativas.
+
+As operações que exigem interação com o ambiente de execução dos workers estão apresentando problemas.
+
+### Ordem de investigação
+
+1. Verificar `DataPlaneConnectionAvailable`.
+2. Verificar o Deployment do Konnectivity Server.
+3. Verificar os pods do Konnectivity Agent.
+4. Identificar a estratégia de publicação.
+5. Verificar a porta correspondente.
+6. Verificar NetworkPolicies.
+7. Revisar firewall e resolução DNS.
+8. Descartar problemas de autorização administrativa.
+
+Essa combinação de sintomas torna o Konnectivity uma das principais hipóteses de investigação.
+
+---
+
+## Cenário 2 — Novos workers não ingressam, mas os existentes continuam operacionais
+
+### Sintomas
+
+| Componente | Situação |
+|---|---|
+| API do Hosted Cluster | Disponível |
+| Workers existentes | Ready |
+| Novas VMs | Executando |
+| Novos nodes | Ausentes |
+| Aplicações existentes | Operacionais |
+
+### Hipóteses iniciais
+
+- Endpoint de Ignition indisponível.
+- Problemas de DNS durante o bootstrap.
+- Falha de acesso à API.
+- Configuração inicial inválida.
+- Problemas no processo de ingresso do worker.
+
+### Investigação
+
+No Management Cluster:
+
+```bash
+oc --context=mgmt-01 get nodepools -A
+```
+
+```bash
+oc --context=mgmt-01 get vmi -A -o wide
+```
+
+```bash
+oc --context=mgmt-01 get services \
+  -n <namespace-do-control-plane>
+```
+
+No Hosted Cluster:
+
+```bash
+oc --context=hcp-prod-01 get nodes
+```
+
+```bash
+oc --context=hcp-prod-01 get csr
+```
+
+A investigação deve localizar em qual estágio o ingresso deixou de avançar.
+
+---
+
+## Cenário 3 — Apenas um worker apresenta problemas com logs e exec
+
+Considere:
+
+| Worker | oc logs | oc exec |
+|---|---|---|
+| `worker-01` | Funciona | Funciona |
+| `worker-02` | Funciona | Funciona |
+| `worker-03` | Falha | Falha |
+
+Nesse cenário, a infraestrutura compartilhada do control plane continua funcionando para outros workers.
+
+A prioridade passa a ser a identificação das dependências específicas do terceiro node.
+
+### Pontos de investigação
+
+- Estado do worker.
+- Condições reportadas pelo node.
+- Conectividade até o worker.
+- Estado dos componentes de conectividade no data plane.
+- Estado da VMI.
+- Posicionamento físico da VM.
+- Problemas de rede no servidor físico correspondente.
+
+```bash
+oc --context=hcp-prod-01 describe node worker-03
+```
+
+```bash
+oc --context=hcp-prod-01 get pods -A -o wide
+```
+
+```bash
+oc --context=mgmt-01 get vmi -A -o wide
+```
+
+```bash
+oc --context=mgmt-01 get pods -A -o wide \
+  | grep virt-launcher
+```
+
+A correlação entre o node virtual e o servidor físico ajuda a determinar se existe um problema localizado na infraestrutura de virtualização.
+
+---
+
+## Cenário 4 — Diversos Hosted Clusters apresentam problemas simultaneamente
+
+Imagine que três Hosted Clusters apresentam os seguintes sintomas:
+
+| Hosted Cluster | API | oc logs | oc exec |
+|---|---|---|---|
+| Produção | OK | Falha | Falha |
+| Homologação | OK | Falha | Falha |
+| Desenvolvimento | OK | Falha | Falha |
+
+Antes de investigar individualmente cada cluster, precisamos identificar os componentes compartilhados.
+
+```mermaid
+flowchart TB
+
+    subgraph SHARED["Infraestrutura compartilhada"]
+
+        DNS["DNS"]
+
+        ROUTER["Ingress Router"]
+
+        FW["Firewall"]
+
+        NET["Rede do Management Cluster"]
+
+        LB["Load Balancing"]
+
+    end
+
+    subgraph A["Hosted Cluster A"]
+        KA["Konnectivity A"]
+    end
+
+    subgraph B["Hosted Cluster B"]
+        KB["Konnectivity B"]
+    end
+
+    subgraph C["Hosted Cluster C"]
+        KC["Konnectivity C"]
+    end
+
+    SHARED --> A
+    SHARED --> B
+    SHARED --> C
+
+    style SHARED fill:#ffebee,stroke:#c62828,color:#111
+```
+
+Se todos utilizam a mesma infraestrutura de publicação por Route, por exemplo, uma falha compartilhada nessa infraestrutura torna-se uma hipótese relevante.
+
+O mesmo raciocínio se aplica à infraestrutura DNS, às regras de firewall e aos componentes de rede utilizados pelos endpoints.
+
+Essa capacidade de identificar dependências comuns será fundamental para administrar dezenas de Hosted Clusters.
+
+---
+
+# 19. Árvore de decisão para falhas de conectividade
+
+```mermaid
+flowchart TD
+
+    A["Problema de comunicação no Hosted Cluster"]
+
+    A --> B{"API responde?"}
+
+    B -->|Não| C["Investigar DNS, endpoint API, balanceamento e control plane"]
+
+    B -->|Sim| D{"oc get pods funciona?"}
+
+    D -->|Não| E["Investigar API, autenticação e autorização"]
+
+    D -->|Sim| F{"logs, exec e port-forward funcionam?"}
+
+    F -->|Sim| G["Caminhos administrativos testados estão operacionais"]
+
+    F -->|Não| H{"Problema afeta vários workers?"}
+
+    H -->|Não| I["Investigar worker, VM, kubelet e conectividade local"]
+
+    H -->|Sim| J{"DataPlaneConnectionAvailable está False?"}
+
+    J -->|Sim| K["Investigar Konnectivity"]
+
+    J -->|Não ou ausente| L["Investigar autorização, operação específica e alcance dos destinos"]
+
+    K --> M["Verificar Konnectivity Server"]
+
+    K --> N["Verificar Konnectivity Agents"]
+
+    K --> O["Verificar NetworkPolicies"]
+
+    K --> P["Verificar firewall, DNS e publicação"]
+
+    style K fill:#fff3e0,stroke:#ef6c00,color:#111
+    style G fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style C fill:#ffebee,stroke:#c62828,color:#111
+```
+
+Essa árvore representa um procedimento inicial de isolamento de falhas.
+
+Ela deve ser complementada pelas mensagens reais dos componentes, pelos eventos e pelas condições reportadas pelos recursos.
+
+---
+
+# 20. Considerações importantes para ambientes de produção
+
+## 20.1. Monitore os caminhos de comunicação separadamente
+
+Uma plataforma HCP precisa oferecer visibilidade sobre diferentes dimensões de disponibilidade.
+
+| Verificação | Objetivo |
+|---|---|
+| API do Management Cluster | Disponibilidade administrativa da plataforma |
+| API de cada Hosted Cluster | Disponibilidade do respectivo control plane |
+| Endpoint de Ignition | Capacidade de provisionar novos workers |
+| Konnectivity | Comunicação do control plane com o data plane |
+| Estado dos workers | Disponibilidade computacional |
+| Ingress das aplicações | Disponibilidade dos serviços aos usuários |
+
+Uma plataforma pode apresentar saúde em algumas dessas dimensões e falha em outras.
+
+---
+
+## 20.2. Considere a latência entre as camadas
+
+A matriz de suporte de Hosted Control Planes 4.22 estabelece uma latência máxima de **200 ms entre o Management Cluster e os Hosted Clusters**.
+
+A documentação destaca esse requisito especialmente para ambientes de infraestrutura mista.
+
+Em nossa arquitetura, na qual os workers são VMs hospedadas sobre o próprio Management Cluster, o planejamento deve considerar também:
+
+- Latência da infraestrutura física.
+- Congestionamento de rede.
+- Capacidade das interfaces.
+- Segmentação.
+- Caminho de publicação dos serviços.
+- Infraestrutura compartilhada entre os Hosted Clusters.
+
+O limite documentado de 200 ms não deve ser utilizado como objetivo de desempenho de uma instalação local bare metal.
+
+📖 [Support matrix for hosted control planes — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/discover-hcp_support_matrix)
+
+---
+
+## 20.3. Não confunda disponibilidade administrativa com disponibilidade das aplicações
+
+Considere os seguintes caminhos:
+
+```mermaid
+flowchart TB
+
+    subgraph ADMIN["Caminho administrativo"]
+
+        OC["oc"]
+
+        API["Hosted API Server"]
+
+        KON["Konnectivity"]
+
+        K["Kubelet"]
+
+        OC --> API
+        API --> KON
+        KON --> K
+
+    end
+
+    subgraph USER["Caminho da aplicação"]
+
+        CLIENT["Cliente"]
+
+        LB["Load Balancer"]
+
+        ROUTER["Ingress"]
+
+        SVC["Service"]
+
+        CLIENT --> LB
+        LB --> ROUTER
+        ROUTER --> SVC
+
+    end
+
+    POD["Application Pod"]
+
+    K --> POD
+    SVC --> POD
+
+    style ADMIN fill:#e3f2fd,stroke:#1565c0,color:#111
+    style USER fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+Uma aplicação pode continuar respondendo aos usuários enquanto determinadas operações administrativas enfrentam problemas de conectividade.
+
+Da mesma forma, um administrador pode conseguir executar comandos dentro de um container enquanto a aplicação permanece inacessível externamente.
+
+Por isso, o monitoramento de produção precisa abranger os dois caminhos.
+
+---
+
+## 20.4. Delimitação técnica sobre certificados e protocolos internos
+
+Os requisitos de comunicação documentam endpoints HTTPS, portas, estratégias de publicação e o túnel reverso do Konnectivity.
+
+As referências específicas da versão 4.22 utilizadas nesta aula não detalham integralmente:
+
+- A cadeia de certificados entre Konnectivity Agent e Server.
+- O mecanismo exato de autenticação mútua entre esses componentes.
+- Os nomes dos Secrets utilizados.
+- Os procedimentos internos de rotação desses certificados.
+- A configuração detalhada do API Server para seleção de conexões de saída.
+- O protocolo interno completo de multiplexação do Konnectivity.
+- A correspondência exata entre agents e workers para cada requisição.
+- O rastreamento interno de cada chamada de `oc logs` e `oc exec`.
+
+Esses detalhes não devem ser presumidos a partir dos diagramas funcionais.
+
+Para atividades de análise de certificados, alterações de NetworkPolicies ou configuração de firewall em produção, será necessário confirmar os recursos efetivamente utilizados pela instalação.
+
+---
+
+# 21. Resumo arquitetural
+
+A arquitetura de comunicação de um Hosted Cluster sobre OpenShift Virtualization pode ser consolidada em cinco caminhos principais.
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        subgraph HCP["Hosted Control Plane"]
+
+            API["API Server"]
+
+            IGN["Ignition Server"]
+
+            KON["Konnectivity Server"]
+
+            ETCD["etcd"]
+
+            API <--> ETCD
+
+        end
+
+        subgraph PUB["Publicação dos serviços"]
+
+            APIEP["API Endpoint"]
+
+            IGNEP["Ignition Endpoint"]
+
+            KONEP["Konnectivity Endpoint"]
+
+            APIEP --> API
+            IGNEP --> IGN
+            KONEP --> KON
+
+        end
+
+        subgraph VIRT["OpenShift Virtualization"]
+
+            subgraph WORKER["Worker VM"]
+
+                BOOT["Bootstrap"]
+
+                KUBELET["Kubelet"]
+
+                AGENT["Konnectivity Agent"]
+
+                APP["Pods da aplicação"]
+
+                KUBELET --> APP
+
+            end
+
+        end
+
+        BOOT -->|"1. Configuração inicial"| IGNEP
+
+        KUBELET -->|"2. Comunicação com API"| APIEP
+
+        AGENT -->|"3. Estabelecimento do túnel"| KONEP
+
+        API -.->|"4. Acesso lógico ao data plane"| KON
+
+        KON -.-> AGENT
+
+        AGENT -.-> KUBELET
+
+    end
+
+    ADMIN["Administrador"]
+
+    USER["Usuário da aplicação"]
+
+    INGRESS["Ingress da aplicação"]
+
+    ADMIN --> APIEP
+
+    USER -->|"5. Tráfego da aplicação"| INGRESS
+
+    INGRESS --> APP
+
+    style HCP fill:#fff3e0,stroke:#ef6c00,color:#111
+    style PUB fill:#e3f2fd,stroke:#1565c0,color:#111
+    style VIRT fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+| Caminho | Finalidade | Principal dependência |
+|---|---|---|
+| 1 | Bootstrap do worker | Ignition |
+| 2 | Registro e gerenciamento do worker | API Server |
+| 3 | Estabelecimento da conectividade reversa | Konnectivity Agent e Server |
+| 4 | Acesso administrativo ao data plane | Túnel Konnectivity e componentes do worker |
+| 5 | Acesso dos usuários às aplicações | Infraestrutura de publicação das aplicações |
+
+O conhecimento desses cinco caminhos permite separar falhas de provisionamento, gerenciamento, comunicação reversa e exposição de aplicações.
+
+Essa separação será uma das principais ferramentas de diagnóstico ao longo da administração de uma plataforma com múltiplos Hosted Clusters.
+
+---
+
+# 22. Referências oficiais consultadas
+
+## Red Hat OpenShift Container Platform 4.22
+
+| Assunto | Documentação oficial |
+|---|---|
+| Arquitetura de rede dos Hosted Control Planes | [Networking overview for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_networking_overview_2) |
+| Portas de entrada do Hosted Control Plane | [Ingress requirements for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_ingress_reqs_2) |
+| Portas de saída dos workers e control planes | [Egress requirements for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_egress_reqs_2) |
+| Konnectivity e condição DataPlaneConnectionAvailable | [Troubleshooting connectivity from the control plane to the data plane](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_ts_connect_data_plane) |
+| Fluxos básicos de rede e porta do kubelet | [Base network flows](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_flow_matrix_common_configure_firewall_rules_for_installation) |
+| Protocolo de port forwarding | [Protocol for initiating port forwarding from a client](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-nodes_containers_port_forwarding_protocol) |
+| Comandos administrativos da CLI | [OpenShift CLI (oc) developer commands](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/reference-oc_by_example_content) |
+| Configuração de workers e Ignition | [Configure node pools for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-configuring_node_pools_for_hcp_2) |
+| Componentes e endpoints do Hosted Control Plane | [Updating a control plane in a hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/upgrade-hcp_update_ocp_hc_2) |
+| Implantação sobre OpenShift Virtualization | [Deploying hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro) |
+| Matriz de suporte e latência | [Support matrix for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/discover-hcp_support_matrix) |
+
+---
