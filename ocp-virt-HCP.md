@@ -23988,3 +23988,2953 @@ A qualidade desse arquivo terá impacto direto na previsibilidade da instalaçã
 | Pré-requisitos para Hosted Control Planes sobre KubeVirt | [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs) |
 
 ---
+
+# Fase 2 — Bare Metal e instalação do Management Cluster
+
+## Aula 6 — Preparação do provisioner RHEL 9.8 e execução da instalação IPI Bare Metal
+
+**Versão de referência:** Red Hat OpenShift Container Platform 4.22.
+
+Nesta aula, vamos transformar o planejamento das aulas anteriores em um procedimento de instalação do Management Cluster.
+
+Partiremos de servidores físicos preparados, infraestrutura de rede disponível, DNS configurado e um `install-config.yaml` previamente elaborado.
+
+Nosso objetivo será compreender tanto a execução dos comandos quanto os processos internos desencadeados pelo instalador.
+
+Ao final, você deverá compreender como:
+
+- Preparar o servidor provisioner.
+- Configurar o ambiente de virtualização utilizado durante o bootstrap.
+- Configurar a bridge Linux da rede bare metal.
+- Obter o instalador correspondente à versão desejada.
+- Validar as configurações de rede dos servidores físicos.
+- Executar a instalação IPI utilizando Redfish Virtual Media.
+- Acompanhar o provisionamento dos servidores.
+- Identificar falhas nas diferentes etapas da instalação.
+- Validar o funcionamento inicial do Management Cluster.
+
+> **Importante:** Os comandos e configurações apresentados constituem um roteiro de laboratório baseado na documentação do OpenShift 4.22. Eles não foram executados em servidores físicos. Os endereços, interfaces, credenciais e identificadores de hardware devem corresponder ao ambiente real.
+
+---
+
+# 1. Arquitetura do ambiente que será instalado
+
+Manteremos a arquitetura definida nas aulas anteriores.
+
+## 1.1. Características do ambiente
+
+| Componente | Configuração |
+|---|---|
+| OpenShift Container Platform | 4.22 |
+| Método de instalação | IPI Bare Metal |
+| Sistema operacional do provisioner | RHEL 9.8 |
+| Arquitetura | x86_64 |
+| Fabricante dos servidores | Dell PowerEdge |
+| BMC | Dell iDRAC |
+| Protocolo de gerenciamento | Redfish |
+| Método de boot remoto | Virtual Media |
+| Provisioning Network | Disabled |
+| Endereçamento IP | Estático |
+| DHCP | Ausente |
+| Bond dos servidores | Active-backup |
+| MTU | 1500 |
+| Control plane nodes | 3 |
+| Worker nodes | 3 |
+| Network plugin | OVN-Kubernetes |
+| Load Balancing | Gerenciado pela plataforma |
+
+Estamos preparando o Management Cluster que, posteriormente, receberá o OpenShift Virtualization e os componentes necessários para hospedar múltiplos Hosted Clusters.
+
+## 1.2. Planejamento de endereçamento
+
+### Baremetal Network — VLAN 10
+
+| Componente | Endereço IP |
+|---|---|
+| Rede | `192.168.10.0/24` |
+| Gateway | `192.168.10.1` |
+| DNS primário | `192.168.10.2` |
+| DNS secundário | `192.168.10.3` |
+| NTP | `192.168.10.4` |
+| API VIP | `192.168.10.5` |
+| Ingress VIP | `192.168.10.6` |
+| Provisioner | `192.168.10.7` |
+| Bootstrap VM | `192.168.10.8` |
+| master-0 | `192.168.10.11` |
+| master-1 | `192.168.10.12` |
+| master-2 | `192.168.10.13` |
+| worker-0 | `192.168.10.31` |
+| worker-1 | `192.168.10.32` |
+| worker-2 | `192.168.10.33` |
+
+### Rede de gerenciamento Out-of-Band — VLAN 100
+
+| Equipamento | Endereço iDRAC |
+|---|---|
+| master-0 | `192.168.100.11` |
+| master-1 | `192.168.100.12` |
+| master-2 | `192.168.100.13` |
+| worker-0 | `192.168.100.31` |
+| worker-1 | `192.168.100.32` |
+| worker-2 | `192.168.100.33` |
+
+Para este exemplo, consideraremos que existe roteamento entre as redes, com as respectivas políticas de firewall permitindo os fluxos necessários.
+
+## 1.3. Visão geral da arquitetura durante a instalação
+
+```mermaid
+flowchart TB
+
+    ADMIN[Administrador OpenShift]
+
+    subgraph PROV["Provisioner — RHEL 9.8"]
+        INSTALL[openshift-baremetal-install]
+        OC[OpenShift CLI]
+        LIB[Libvirt + QEMU/KVM]
+        BR[Linux Bridge baremetal]
+        BOOT[Bootstrap VM<br/>192.168.10.8]
+        NIC[Interface física eno1]
+
+        INSTALL --> LIB
+        LIB --> BOOT
+        BOOT --> BR
+        BR --> NIC
+    end
+
+    subgraph NET["Baremetal Network — VLAN 10"]
+        SW[Switches de rede]
+        DNS[DNS]
+        NTP[NTP]
+        REG[Registries]
+    end
+
+    subgraph OOB["Rede Out-of-Band — VLAN 100"]
+        BMC1[iDRAC master-0]
+        BMC2[iDRAC master-1]
+        BMC3[iDRAC master-2]
+        BMC4[iDRAC workers]
+    end
+
+    subgraph CLUSTER["Servidores físicos"]
+        M0[master-0]
+        M1[master-1]
+        M2[master-2]
+        W[worker-0 a worker-2]
+    end
+
+    ADMIN --> INSTALL
+    NIC --> SW
+
+    SW --> DNS
+    SW --> NTP
+    SW --> REG
+
+    BOOT -. Redfish .-> BMC1
+    BOOT -. Redfish .-> BMC2
+    BOOT -. Redfish .-> BMC3
+    BOOT -. Redfish .-> BMC4
+
+    BMC1 --> M0
+    BMC2 --> M1
+    BMC3 --> M2
+    BMC4 --> W
+
+    SW --- M0
+    SW --- M1
+    SW --- M2
+    SW --- W
+```
+
+Observe que existem dois ambientes de virtualização conceitualmente diferentes ao longo do projeto.
+
+| Tecnologia | Finalidade |
+|---|---|
+| Libvirt e QEMU/KVM no provisioner | Executar a Bootstrap VM durante a instalação |
+| OpenShift Virtualization no Management Cluster | Executar futuramente as VMs dos Hosted Clusters |
+
+Não precisamos instalar o OpenShift Virtualization para executar o bootstrap do próprio Management Cluster.
+
+Essa distinção é fundamental para compreender a arquitetura.
+
+---
+
+# 2. O que é efetivamente o provisioner?
+
+O provisioner é o servidor utilizado para orquestrar a instalação IPI Bare Metal.
+
+Ele executa o instalador e fornece a infraestrutura local necessária para inicializar a Bootstrap VM.
+
+Durante a instalação, o provisioner reúne os seguintes componentes.
+
+| Componente | Responsabilidade |
+|---|---|
+| RHEL 9.8 | Sistema operacional do provisioner |
+| `openshift-baremetal-install` | Orquestração da instalação |
+| `oc` | Manipulação da release e administração do cluster |
+| Libvirt | Gerenciamento da Bootstrap VM |
+| QEMU/KVM | Execução da máquina virtual |
+| NMState | Configuração declarativa de rede |
+| Linux Bridge | Conectividade da Bootstrap VM |
+| SSH | Acesso administrativo |
+| Pull Secret | Autenticação para obtenção de imagens |
+| Firewalld | Controle de acesso aos serviços locais |
+
+## 2.1. Comparação com a instalação IPI no VMware
+
+Como você já possui experiência em VMware, vale estabelecer uma correspondência entre os ambientes.
+
+| OpenShift IPI VMware | OpenShift IPI Bare Metal |
+|---|---|
+| vCenter | BMCs e componentes de gerenciamento bare metal |
+| ESXi | Servidores físicos que receberão RHCOS |
+| Bootstrap VM no vSphere | Bootstrap VM local no provisioner |
+| Port Group | Rede física e bridge Linux |
+| Datastore | Discos físicos selecionados para instalação |
+| API do vCenter | Redfish e APIs dos BMCs |
+| Criação de VMs | Provisionamento de servidores físicos |
+| Infraestrutura virtual previamente disponível | Hardware preparado individualmente |
+
+A principal diferença operacional é que, no Bare Metal, o processo de instalação precisa interagir diretamente com o hardware.
+
+Isso inclui operações como:
+
+- Identificar servidores.
+- Consultar informações de hardware.
+- Controlar o estado de energia.
+- Montar mídia virtual.
+- Inicializar o servidor.
+- Preparar discos.
+- Instalar o RHCOS.
+- Inicializar o sistema operacional instalado.
+
+## 2.2. O provisioner permanece necessário após a instalação?
+
+A arquitetura prevê que, após a configuração do control plane, o gerenciamento do provisionamento seja transferido da Bootstrap VM para os componentes executados no próprio cluster.
+
+Essa transferência é frequentemente chamada de **pivot**.
+
+A Bootstrap VM é removida pelo instalador.
+
+O provisioner pode continuar sendo utilizado como servidor administrativo, desde que essa função seja planejada.
+
+Entretanto, ele não passa a integrar automaticamente o control plane do OpenShift.
+
+> **Recomendação operacional:** mantenha o provisioner e os artefatos da instalação disponíveis até a conclusão de todas as validações do ambiente. Se ele também hospedar serviços adicionais, como registry, DNS ou outros recursos administrativos, essas dependências deverão ser tratadas separadamente.
+
+---
+
+# 3. Visão geral das etapas de instalação
+
+Antes de executar os comandos, vamos visualizar o processo completo.
+
+```mermaid
+flowchart TD
+    A[Instalar RHEL 9.8]
+    B[Preparar usuário administrativo]
+    C[Registrar RHEL e habilitar repositórios]
+    D[Instalar pacotes]
+    E[Configurar Libvirt e KVM]
+    F[Configurar bridge baremetal]
+    G[Validar DNS NTP e BMC]
+    H[Obter release e instalador]
+    I[Preparar install-config.yaml]
+    J[Validar configurações NMState]
+    K[Executar create cluster]
+    L[Criar Bootstrap VM]
+    M[Inicializar Ironic]
+    N[Provisionar servidores físicos]
+    O[Inicializar control plane]
+    P[Transferir gerenciamento para o cluster]
+    Q[Remover Bootstrap VM]
+    R[Concluir workers]
+    S[Validar Management Cluster]
+
+    A --> B --> C --> D --> E --> F
+    F --> G --> H --> I --> J --> K
+    K --> L --> M --> N --> O
+    O --> P --> Q --> R --> S
+```
+
+Dividiremos a aula seguindo essas etapas.
+
+---
+
+# 4. Etapa 1 — Instalação do RHEL 9.8
+
+A documentação do OpenShift Container Platform 4.22 especifica o **RHEL 9.8** para o provisioner.
+
+A instalação do sistema operacional pode ser realizada, por exemplo, utilizando:
+
+- Mídia de instalação do RHEL.
+- Red Hat Satellite.
+- PXE.
+- Outros mecanismos de instalação da infraestrutura existente.
+
+A instalação detalhada do próprio RHEL encontra-se fora do escopo do procedimento IPI documentado.
+
+## 4.1. Configuração utilizada no laboratório
+
+Para o provisioner, adotaremos a seguinte configuração inicial.
+
+| Parâmetro | Valor |
+|---|---|
+| Hostname | `provisioner.example.com` |
+| Sistema operacional | RHEL 9.8 |
+| Arquitetura | x86_64 |
+| Interface de rede | `eno1` |
+| IP | `192.168.10.7/24` |
+| Gateway | `192.168.10.1` |
+| DNS primário | `192.168.10.2` |
+| DNS secundário | `192.168.10.3` |
+| NTP | `192.168.10.4` |
+
+Para manter o procedimento alinhado ao exemplo oficial de configuração da bridge do provisioner, utilizaremos uma interface física nesse servidor.
+
+Os seis servidores físicos que formarão o cluster utilizarão bonds com duas interfaces.
+
+Essa é uma escolha de topologia do laboratório. A documentação consultada apresenta diretamente a bridge do provisioner sobre uma interface física e o bond dos servidores por meio de `hosts[].networkConfig`.
+
+---
+
+# 5. Etapa 2 — Preparação do usuário administrativo
+
+A Red Hat utiliza nos procedimentos de referência um usuário chamado `kni`.
+
+Esse usuário será responsável por executar as operações de instalação.
+
+## 5.1. Criar o usuário
+
+Inicialmente, execute como `root`.
+
+```bash
+useradd kni
+```
+
+Defina a senha.
+
+```bash
+passwd kni
+```
+
+Configure os privilégios administrativos.
+
+```bash
+echo "kni ALL=(root) NOPASSWD:ALL" \
+  | tee -a /etc/sudoers.d/kni
+```
+
+Ajuste as permissões.
+
+```bash
+chmod 0440 /etc/sudoers.d/kni
+```
+
+### O que estamos configurando?
+
+O usuário `kni` poderá executar comandos administrativos por meio de `sudo`.
+
+Durante a preparação do ambiente, isso será necessário para realizar operações como:
+
+- Instalar pacotes.
+- Configurar serviços.
+- Manipular interfaces de rede.
+- Configurar recursos do Libvirt.
+- Instalar os binários do OpenShift.
+
+> **Cuidado em produção:** a configuração `NOPASSWD:ALL` concede privilégios administrativos amplos. Esse usuário e suas credenciais devem receber o mesmo nível de proteção aplicado a contas administrativas privilegiadas.
+
+## 5.2. Gerar a chave SSH
+
+Execute:
+
+```bash
+su - kni -c \
+  "ssh-keygen -t ed25519 \
+  -f /home/kni/.ssh/id_rsa \
+  -N ''"
+```
+
+O comando segue o procedimento apresentado na documentação de instalação.
+
+Embora o arquivo seja denominado `id_rsa`, o algoritmo utilizado nesse exemplo é Ed25519.
+
+Serão gerados os arquivos:
+
+```text
+/home/kni/.ssh/
+├── id_rsa
+└── id_rsa.pub
+```
+
+| Arquivo | Finalidade |
+|---|---|
+| `id_rsa` | Chave privada |
+| `id_rsa.pub` | Chave pública |
+
+A chave pública será utilizada no campo `sshKey` do `install-config.yaml`.
+
+Exemplo:
+
+```yaml
+sshKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... kni@provisioner'
+```
+
+A chave permite o acesso administrativo aos sistemas RHCOS provisionados, incluindo a Bootstrap VM, quando necessário para troubleshooting.
+
+**Nunca inclua o conteúdo da chave privada no `install-config.yaml`.**
+
+## 5.3. Acessar o usuário
+
+```bash
+su - kni
+```
+
+A partir deste ponto, considere que os comandos serão executados como `kni`, utilizando `sudo` quando necessário.
+
+---
+
+# 6. Etapa 3 — Registro e habilitação dos repositórios RHEL
+
+O provisioner precisa ter acesso aos pacotes necessários para executar o ambiente de instalação.
+
+## 6.1. Registrar o servidor
+
+O procedimento documentado utiliza o Red Hat Subscription Manager.
+
+```bash
+sudo subscription-manager register \
+  --username='<USUARIO_RED_HAT>' \
+  --password='<SENHA_RED_HAT>' \
+  --auto-attach
+```
+
+Os valores entre `< >` representam parâmetros a serem substituídos.
+
+> **Segurança:** evite registrar credenciais reais no histórico do shell ou em scripts compartilhados. Utilize o mecanismo de registro aprovado pela sua organização.
+
+## 6.2. Habilitar os repositórios
+
+Para a arquitetura x86_64:
+
+```bash
+sudo subscription-manager repos \
+  --enable=rhel-9-for-x86_64-appstream-rpms \
+  --enable=rhel-9-for-x86_64-baseos-rpms
+```
+
+Os dois repositórios utilizados são:
+
+| Repositório | Finalidade |
+|---|---|
+| BaseOS | Componentes fundamentais do RHEL |
+| AppStream | Aplicações e componentes adicionais |
+
+O objetivo é disponibilizar os pacotes exigidos na preparação do provisioner.
+
+---
+
+# 7. Etapa 4 — Instalação dos pacotes
+
+Execute:
+
+```bash
+sudo dnf install -y \
+  libvirt \
+  qemu-kvm \
+  mkisofs \
+  python3-devel \
+  jq \
+  ipmitool
+```
+
+Instale também as ferramentas necessárias para configuração declarativa de rede e sincronização de horário.
+
+```bash
+sudo dnf install -y \
+  nmstate \
+  chrony
+```
+
+## 7.1. Função dos pacotes
+
+| Pacote | Responsabilidade |
+|---|---|
+| `libvirt` | Gerenciamento da infraestrutura de virtualização |
+| `qemu-kvm` | Execução da Bootstrap VM |
+| `mkisofs` | Manipulação e criação de imagens ISO |
+| `python3-devel` | Dependências de desenvolvimento Python |
+| `jq` | Manipulação de estruturas JSON |
+| `ipmitool` | Administração e diagnóstico de dispositivos IPMI |
+| `nmstate` | Configuração declarativa da rede |
+| `chrony` | Sincronização de horário |
+
+### Por que instalar `ipmitool` se utilizaremos Redfish?
+
+O `ipmitool` integra a lista de pacotes indicada no procedimento de preparação do provisioner.
+
+Sua instalação não determina qual protocolo será utilizado no provisionamento.
+
+Essa escolha será definida pela configuração de BMC em cada host do `install-config.yaml`.
+
+No nosso ambiente Dell, utilizaremos:
+
+```yaml
+address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+```
+
+Portanto, o provisionamento planejado utilizará Redfish Virtual Media.
+
+---
+
+# 8. Etapa 5 — Configuração do Libvirt e QEMU/KVM
+
+Esta é uma das etapas mais importantes da preparação.
+
+O provisioner precisa ser capaz de executar localmente a Bootstrap VM.
+
+## 8.1. Entendendo a pilha de virtualização
+
+```mermaid
+flowchart TB
+
+    INSTALL[openshift-baremetal-install]
+    LIB[Libvirt]
+    QEMU[QEMU]
+    KVM[KVM]
+    CPU[CPU e memória físicas]
+
+    VM[Bootstrap VM RHCOS]
+
+    INSTALL --> LIB
+    LIB --> QEMU
+    QEMU --> KVM
+    KVM --> CPU
+    QEMU --> VM
+```
+
+O instalador utiliza a infraestrutura de virtualização disponibilizada pelo RHEL.
+
+A Bootstrap VM será um ambiente temporário de execução dos componentes necessários para inicializar o cluster.
+
+## 8.2. Adicionar o usuário ao grupo Libvirt
+
+```bash
+sudo usermod --append --groups libvirt kni
+```
+
+Abra uma nova sessão do usuário para que a associação ao grupo esteja disponível.
+
+## 8.3. Configurar o Firewalld
+
+Execute:
+
+```bash
+sudo systemctl start firewalld
+```
+
+Adicione o serviço HTTP à zona pública.
+
+```bash
+sudo firewall-cmd \
+  --zone=public \
+  --add-service=http \
+  --permanent
+```
+
+Recarregue as configurações.
+
+```bash
+sudo firewall-cmd --reload
+```
+
+### Atenção às portas adicionais
+
+A configuração anterior faz parte do procedimento básico de preparação do provisioner.
+
+Para um ambiente que utiliza Virtual Media, também é necessário considerar os requisitos de conectividade Out-of-Band.
+
+A documentação do OpenShift 4.22 estabelece os seguintes requisitos.
+
+| Porta | Finalidade |
+|---|---|
+| TCP 6180 | Acesso relacionado ao provisionamento Out-of-Band |
+| TCP 6183 | Acesso TLS necessário para Virtual Media |
+
+Esses acessos devem ser considerados tanto no provisioner quanto nos control plane nodes, conforme a etapa do provisionamento.
+
+> **Importante:** liberar o serviço HTTP na zona pública não garante automaticamente que todos os fluxos necessários ao Redfish Virtual Media estejam disponíveis. As políticas de firewall locais e da infraestrutura precisam contemplar os requisitos adicionais.
+
+## 8.4. Inicializar os sockets modulares do Libvirt
+
+No procedimento de instalação do OpenShift 4.22 com RHEL 9.8, a Red Hat utiliza os sockets modulares do Libvirt.
+
+Execute em Bash:
+
+```bash
+for drv in qemu interface network nodedev nwfilter secret storage
+do
+  sudo systemctl start virt${drv}d{,-ro,-admin}.socket
+done
+```
+
+Esse comando inicializa diferentes sockets relacionados aos componentes do Libvirt.
+
+Entre eles:
+
+```text
+virtqemud.socket
+virtinterfaced.socket
+virtnetworkd.socket
+virtnodedevd.socket
+virtnwfilterd.socket
+virtsecretd.socket
+virtstoraged.socket
+```
+
+O comando também contempla as variantes administrativas e de acesso somente leitura.
+
+### Por que isso é importante?
+
+Ao analisar procedimentos de versões anteriores do RHEL, você poderá encontrar instruções relacionadas ao serviço monolítico `libvirtd`.
+
+Na preparação documentada especificamente para o OpenShift 4.22, o procedimento utiliza os sockets modulares apresentados acima.
+
+Essa diferença deve ser considerada durante o troubleshooting.
+
+## 8.5. Criar o storage pool do Libvirt
+
+O Libvirt precisa de um local para armazenar os recursos de disco das máquinas virtuais.
+
+Crie o storage pool padrão.
+
+```bash
+sudo virsh pool-define-as \
+  --name default \
+  --type dir \
+  --target /var/lib/libvirt/images
+```
+
+Inicialize o pool.
+
+```bash
+sudo virsh pool-start default
+```
+
+Configure sua inicialização automática.
+
+```bash
+sudo virsh pool-autostart default
+```
+
+Esse procedimento considera um provisioner recém-instalado, sem um storage pool `default` previamente configurado.
+
+## 8.6. Arquitetura resultante
+
+```mermaid
+flowchart TB
+
+    subgraph RHEL["Provisioner RHEL 9.8"]
+        LIB[Libvirt]
+        POOL[Storage Pool default]
+        DIR["/var/lib/libvirt/images"]
+        VM[Bootstrap VM]
+        DISK[Disco virtual]
+
+        LIB --> POOL
+        POOL --> DIR
+        LIB --> VM
+        VM --> DISK
+        DISK --> DIR
+    end
+```
+
+O storage utilizado pela Bootstrap VM pertence ao servidor provisioner.
+
+Ele é independente dos discos físicos que receberão o RHCOS e do storage que será utilizado futuramente pelo OpenShift Virtualization.
+
+---
+
+# 9. Etapa 6 — Configuração da rede do provisioner
+
+Esta é uma das etapas que exigem maior atenção em instalações Bare Metal.
+
+Um erro de configuração pode impedir:
+
+- O acesso SSH ao provisioner.
+- A comunicação da Bootstrap VM com os servidores.
+- O acesso aos BMCs.
+- A resolução DNS.
+- O download das imagens.
+- A inicialização do control plane.
+
+## 9.1. Por que precisamos de uma Linux Bridge?
+
+Inicialmente, após a instalação do RHEL, o provisioner poderá possuir uma configuração semelhante a esta:
+
+```mermaid
+flowchart TB
+
+    HOST["RHEL<br/>192.168.10.7"]
+    NIC[eno1]
+    SW[Switch VLAN 10]
+
+    HOST --> NIC
+    NIC --> SW
+```
+
+Precisamos disponibilizar essa mesma rede física para a Bootstrap VM.
+
+Para isso, o procedimento IPI utiliza uma Linux Bridge denominada `baremetal`.
+
+A configuração resultante será:
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner RHEL 9.8"]
+        HOST["RHEL<br/>192.168.10.7"]
+        VM["Bootstrap VM<br/>192.168.10.8"]
+        BR[Linux Bridge baremetal]
+        NIC[eno1]
+
+        HOST --> BR
+        VM --> BR
+        BR --> NIC
+    end
+
+    SW[Switch VLAN 10]
+
+    NIC --> SW
+```
+
+O endereço IP do provisioner será configurado na bridge.
+
+A interface física `eno1` será utilizada como porta dessa bridge.
+
+Essa organização é semelhante, conceitualmente, à conexão de uma VM e da administração do host com uma rede virtual associada a um uplink físico no VMware.
+
+## 9.2. Por que não criaremos uma bridge de provisioning?
+
+Estamos utilizando a seguinte configuração:
+
+```yaml
+platform:
+  baremetal:
+    provisioningNetwork: Disabled
+```
+
+O OpenShift permite realizar a instalação sem uma Provisioning Network dedicada quando é utilizado um mecanismo de boot por Virtual Media.
+
+Consequentemente, neste cenário:
+
+- Não utilizaremos PXE.
+- Não configuraremos uma bridge dedicada chamada `provisioning`.
+- Não dependeremos de uma rede privada de provisioning para inicializar os servidores.
+- A conectividade necessária deverá existir pela infraestrutura da Baremetal Network e da rede Out-of-Band.
+
+## 9.3. Criar a configuração NMState
+
+Crie o arquivo:
+
+```bash
+vim ~/baremetal-bridge.yaml
+```
+
+Conteúdo adaptado ao laboratório:
+
+```yaml
+dns-resolver:
+  config:
+    server:
+      - 192.168.10.2
+      - 192.168.10.3
+
+routes:
+  config:
+    - destination: 0.0.0.0/0
+      next-hop-interface: baremetal
+      next-hop-address: 192.168.10.1
+
+interfaces:
+  - name: eno1
+    type: ethernet
+    state: up
+    mtu: 1500
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+
+  - name: baremetal
+    type: linux-bridge
+    state: up
+    mtu: 1500
+
+    ipv4:
+      enabled: true
+      dhcp: false
+
+      address:
+        - ip: 192.168.10.7
+          prefix-length: 24
+
+    ipv6:
+      enabled: false
+
+    bridge:
+      options:
+        stp:
+          enabled: false
+
+      port:
+        - name: eno1
+```
+
+O exemplo considera que a VLAN 10 chega à interface física sem tagging.
+
+## 9.4. Analisando os parâmetros
+
+### Interface física
+
+```yaml
+- name: eno1
+  type: ethernet
+  state: up
+```
+
+A interface física permanecerá operacional e será conectada à bridge.
+
+### Desabilitação do IP na interface física
+
+```yaml
+ipv4:
+  enabled: false
+```
+
+A configuração de camada 3 será atribuída à bridge.
+
+A interface física será utilizada como porta de camada 2.
+
+### Criação da bridge
+
+```yaml
+- name: baremetal
+  type: linux-bridge
+  state: up
+```
+
+Define uma bridge Linux com o nome esperado pelo procedimento de instalação.
+
+### Endereço IP estático
+
+```yaml
+ipv4:
+  enabled: true
+  dhcp: false
+
+  address:
+    - ip: 192.168.10.7
+      prefix-length: 24
+```
+
+O provisioner utilizará o endereço `192.168.10.7/24`.
+
+Esse endereço não pertence à Bootstrap VM.
+
+### Rota padrão
+
+```yaml
+routes:
+  config:
+    - destination: 0.0.0.0/0
+      next-hop-interface: baremetal
+      next-hop-address: 192.168.10.1
+```
+
+A saída para outras redes ocorrerá através da bridge `baremetal`.
+
+Isso inclui os acessos roteados à rede dos BMCs.
+
+### Associação da interface física
+
+```yaml
+bridge:
+  port:
+    - name: eno1
+```
+
+Estabelece a associação entre a interface física e a bridge Linux.
+
+### Spanning Tree Protocol
+
+```yaml
+stp:
+  enabled: false
+```
+
+Segue a configuração apresentada no exemplo oficial da bridge de instalação.
+
+## 9.5. Salvar a configuração atual
+
+Como precaução operacional, registre o estado anterior da rede.
+
+```bash
+sudo nmstatectl show > ~/network-before-ipi.yaml
+```
+
+Isso facilita a comparação das configurações caso seja necessário investigar algum problema.
+
+## 9.6. Aplicar a configuração
+
+```bash
+sudo nmstatectl apply ~/baremetal-bridge.yaml
+```
+
+> **Atenção:** essa operação modifica a conectividade de rede do próprio provisioner. Se estiver executando remotamente, mantenha acesso ao console Out-of-Band do servidor. O NMState possui mecanismo de rollback para situações de perda de conectividade SSH, conforme descrito na documentação.
+
+## 9.7. Verificar o estado resultante
+
+```bash
+sudo nmstatectl show
+```
+
+O estado esperado, de forma resumida, será:
+
+```yaml
+interfaces:
+  - name: eno1
+    type: ethernet
+    state: up
+
+  - name: baremetal
+    type: linux-bridge
+    state: up
+
+    ipv4:
+      address:
+        - ip: 192.168.10.7
+          prefix-length: 24
+```
+
+Confira também:
+
+- Associação de `eno1` à bridge.
+- Endereço IP do provisioner.
+- Gateway.
+- Servidores DNS.
+- MTU.
+- Ausência de DHCP na configuração estática.
+
+Salve o estado configurado.
+
+```bash
+sudo nmstatectl show > ~/backup-nmstate.yml
+```
+
+---
+
+# 10. Etapa 7 — Validação de DNS e NTP
+
+Antes de executar a instalação, precisamos confirmar os serviços externos dos quais o cluster dependerá.
+
+## 10.1. Registros DNS
+
+Considerando o cluster:
+
+```yaml
+baseDomain: example.com
+
+metadata:
+  name: mgmt-01
+```
+
+Teremos os seguintes registros planejados.
+
+| Registro | Endereço |
+|---|---|
+| `api.mgmt-01.example.com` | `192.168.10.5` |
+| `api-int.mgmt-01.example.com` | `192.168.10.5` |
+| `*.apps.mgmt-01.example.com` | `192.168.10.6` |
+| `master-0.mgmt-01.example.com` | `192.168.10.11` |
+| `master-1.mgmt-01.example.com` | `192.168.10.12` |
+| `master-2.mgmt-01.example.com` | `192.168.10.13` |
+| `worker-0.mgmt-01.example.com` | `192.168.10.31` |
+| `worker-1.mgmt-01.example.com` | `192.168.10.32` |
+| `worker-2.mgmt-01.example.com` | `192.168.10.33` |
+
+## 10.2. Registros PTR
+
+No cenário de endereçamento estático configurado via NMState, a documentação estabelece a necessidade de registros PTR válidos para os servidores.
+
+Exemplo:
+
+```text
+192.168.10.11 → master-0.mgmt-01.example.com
+192.168.10.12 → master-1.mgmt-01.example.com
+192.168.10.13 → master-2.mgmt-01.example.com
+
+192.168.10.31 → worker-0.mgmt-01.example.com
+192.168.10.32 → worker-1.mgmt-01.example.com
+192.168.10.33 → worker-2.mgmt-01.example.com
+```
+
+Esse ponto merece atenção especial porque não teremos um servidor DHCP fornecendo informações de hostname aos servidores.
+
+## 10.3. Verificar sincronização de horário
+
+Execute no provisioner:
+
+```bash
+chronyc sources
+```
+
+Exemplo ilustrativo de resultado:
+
+```text
+MS Name/IP address       Stratum Poll Reach LastRx
+==================================================
+^* 192.168.10.4                2    6   377     25
+```
+
+O objetivo é confirmar que o servidor possui uma fonte de horário disponível e sincronizada.
+
+A documentação estabelece que todos os nós precisam ter acesso a uma fonte NTP para conclusão da instalação.
+
+No `install-config.yaml`, podemos utilizar a configuração planejada anteriormente:
+
+```yaml
+platform:
+  baremetal:
+    additionalNTPServers:
+      - 192.168.10.4
+```
+
+Não basta garantir que somente o provisioner esteja sincronizado.
+
+O servidor NTP também precisa estar acessível pelos servidores que receberão o RHCOS.
+
+---
+
+# 11. Etapa 8 — Preparação dos BMCs e Redfish Virtual Media
+
+Antes de executar o instalador, precisamos verificar a infraestrutura de gerenciamento dos servidores físicos.
+
+## 11.1. Fluxos de comunicação
+
+É importante compreender que existem dois sentidos de comunicação envolvidos na utilização de Virtual Media.
+
+```mermaid
+sequenceDiagram
+    participant I as Ironic
+    participant B as Dell iDRAC
+    participant V as Serviço de Virtual Media
+    participant H as Servidor físico
+
+    I->>B: Autenticação Redfish
+    I->>B: Solicitar montagem da mídia
+    B->>V: Recuperar imagem de boot
+    V-->>B: Fornecer conteúdo da imagem
+    I->>B: Solicitar inicialização
+    B->>H: Inicializar pela mídia virtual
+    H->>I: Informações de provisionamento
+```
+
+O diagrama representa os fluxos funcionais principais e simplifica as operações internas do Ironic.
+
+Um erro comum de planejamento é considerar apenas o acesso da infraestrutura de instalação aos BMCs.
+
+Também precisamos garantir que os BMCs consigam alcançar os serviços necessários para recuperar a mídia virtual.
+
+## 11.2. Matriz de conectividade
+
+| Origem | Destino | Finalidade |
+|---|---|---|
+| Provisioner | iDRACs | Gerenciamento Out-of-Band |
+| Bootstrap VM | iDRACs | Operações de provisionamento |
+| iDRACs | Infraestrutura de provisionamento | Recuperação da mídia virtual |
+| iDRACs | Control plane nodes | Operações de provisionamento após o pivot |
+| Bootstrap VM | DNS | Resolução de nomes |
+| Bootstrap VM | Registries | Obtenção de imagens |
+| Servidores físicos | NTP | Sincronização de horário |
+| Servidores físicos | Infraestrutura de instalação | Provisionamento do RHCOS |
+
+Considere especialmente as portas TCP `6180` e `6183` nos fluxos Out-of-Band documentados.
+
+## 11.3. Configuração específica para Dell iDRAC
+
+A configuração para Dell deve utilizar:
+
+```yaml
+bmc:
+  address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+  username: "<USUARIO_IDRAC>"
+  password: "<SENHA_IDRAC>"
+  disableCertificateVerification: false
+```
+
+### Por que utilizar `idrac-virtualmedia://`?
+
+A documentação da Red Hat informa explicitamente que, em servidores Dell, deve ser utilizado o protocolo:
+
+```text
+idrac-virtualmedia://
+```
+
+A utilização de:
+
+```text
+redfish-virtualmedia://
+```
+
+não funciona nesse cenário Dell, conforme a documentação específica do fabricante apresentada para o OpenShift 4.22.
+
+O driver `idrac-virtualmedia` utiliza o padrão Redfish com as extensões OEM da Dell.
+
+## 11.4. Certificados dos BMCs
+
+Para um ambiente de produção, manteremos a validação dos certificados habilitada.
+
+```yaml
+platform:
+  baremetal:
+    bmcCACert: |
+      -----BEGIN CERTIFICATE-----
+      CONTEUDO_DO_CERTIFICADO_DA_CA
+      -----END CERTIFICATE-----
+```
+
+Em cada BMC:
+
+```yaml
+disableCertificateVerification: false
+```
+
+A documentação permite, a partir do OpenShift 4.17, configurar a autoridade certificadora através de `bmcCACert` para esse cenário.
+
+## 11.5. Checklist dos servidores físicos
+
+Antes de prosseguir, valide individualmente:
+
+- [ ] BMC acessível.
+- [ ] Credenciais administrativas válidas.
+- [ ] Redfish disponível.
+- [ ] Virtual Media disponível.
+- [ ] Configuração de Virtual Media compatível com o fabricante.
+- [ ] Certificados confiáveis.
+- [ ] Identificador Redfish correto.
+- [ ] Boot UEFI configurado conforme planejamento.
+- [ ] MAC address da interface de boot confirmado.
+- [ ] Interfaces físicas identificadas.
+- [ ] Discos de instalação identificados.
+- [ ] Conectividade com os serviços de mídia virtual.
+- [ ] VLANs configuradas nas portas dos switches.
+
+---
+
+# 12. Etapa 9 — Obtenção do Pull Secret
+
+O Pull Secret permite o acesso autenticado às imagens necessárias para a instalação.
+
+O procedimento oficial orienta obter o Pull Secret por meio da área de instalação de OpenShift Bare Metal da Red Hat.
+
+Crie o arquivo:
+
+```bash
+vim ~/pull-secret.txt
+```
+
+Insira o conteúdo obtido.
+
+Sua estrutura será semelhante a:
+
+```json
+{
+  "auths": {
+    "cloud.openshift.com": {
+      "auth": "..."
+    },
+    "quay.io": {
+      "auth": "..."
+    },
+    "registry.redhat.io": {
+      "auth": "..."
+    }
+  }
+}
+```
+
+Esse exemplo representa somente a estrutura do arquivo.
+
+Utilize o conteúdo completo fornecido pela Red Hat.
+
+Como medida de proteção local:
+
+```bash
+chmod 600 ~/pull-secret.txt
+```
+
+## 12.1. Onde esse Pull Secret será utilizado?
+
+Existem dois pontos importantes neste procedimento.
+
+### Extração do instalador
+
+```bash
+oc adm release extract \
+  --registry-config="${pullsecret_file}"
+```
+
+### Configuração do cluster
+
+```yaml
+pullSecret: '<CONTEUDO_COMPLETO_DO_PULL_SECRET>'
+```
+
+É importante distinguir o arquivo utilizado pelo administrador durante a preparação do provisioner da configuração incorporada ao processo de instalação do cluster.
+
+---
+
+# 13. Etapa 10 — Obtenção do instalador OpenShift 4.22
+
+No procedimento IPI Bare Metal, a documentação orienta extrair o binário:
+
+```text
+openshift-baremetal-install
+```
+
+a partir da release do OpenShift.
+
+## 13.1. Definir a versão
+
+Como usuário `kni`:
+
+```bash
+cd ~
+```
+
+Defina:
+
+```bash
+export VERSION=stable-4.22
+```
+
+Configure a arquitetura:
+
+```bash
+export RELEASE_ARCH=x86_64
+```
+
+## 13.2. Identificar a imagem da release
+
+```bash
+export RELEASE_IMAGE=$(
+  curl -s \
+    https://mirror.openshift.com/pub/openshift-v4/$RELEASE_ARCH/clients/ocp/$VERSION/release.txt \
+  | grep 'Pull From: quay.io' \
+  | awk -F ' ' '{print $3}'
+)
+```
+
+Confira o valor:
+
+```bash
+echo "${RELEASE_IMAGE}"
+```
+
+O resultado esperado terá uma estrutura semelhante a:
+
+```text
+quay.io/openshift-release-dev/ocp-release@sha256:<DIGEST>
+```
+
+### O que esse comando está fazendo?
+
+1. Consulta o arquivo de informações da release selecionada.
+2. Identifica a imagem correspondente.
+3. Extrai a referência da imagem.
+4. Armazena o resultado na variável `RELEASE_IMAGE`.
+
+### Consideração importante para produção
+
+O identificador:
+
+```text
+stable-4.22
+```
+
+representa uma referência à versão estável disponibilizada naquela linha.
+
+Para um ambiente com controle de mudanças, registre a versão exata e o digest efetivamente selecionados durante a preparação.
+
+Isso é particularmente importante quando diferentes ambientes precisam ser reproduzidos em momentos distintos.
+
+## 13.3. Definir variáveis de extração
+
+```bash
+export cmd=openshift-baremetal-install
+```
+
+```bash
+export pullsecret_file=~/pull-secret.txt
+```
+
+```bash
+export extract_dir=$(pwd)
+```
+
+| Variável | Conteúdo |
+|---|---|
+| `cmd` | Nome do binário a extrair |
+| `pullsecret_file` | Caminho do Pull Secret |
+| `extract_dir` | Diretório de destino |
+| `RELEASE_IMAGE` | Imagem da release |
+| `VERSION` | Linha de versão selecionada |
+| `RELEASE_ARCH` | Arquitetura dos binários |
+
+## 13.4. Obter o OpenShift CLI
+
+```bash
+curl -s \
+  https://mirror.openshift.com/pub/openshift-v4/clients/ocp/$VERSION/openshift-client-linux.tar.gz \
+  | tar zxvf - oc
+```
+
+Instale o binário:
+
+```bash
+sudo cp oc /usr/local/bin
+```
+
+## 13.5. Extrair o instalador Bare Metal
+
+```bash
+oc adm release extract \
+  --registry-config "${pullsecret_file}" \
+  --command=$cmd \
+  --to "${extract_dir}" \
+  ${RELEASE_IMAGE}
+```
+
+Copie o binário:
+
+```bash
+sudo cp openshift-baremetal-install /usr/local/bin
+```
+
+Ao final, teremos:
+
+```text
+/usr/local/bin/
+├── oc
+└── openshift-baremetal-install
+```
+
+## 13.6. Entendendo a relação entre release e instalador
+
+```mermaid
+flowchart LR
+
+    RELEASE[Release OpenShift 4.22]
+    IMAGE[Release Image]
+    OC[oc adm release extract]
+    INSTALL[openshift-baremetal-install]
+
+    RELEASE --> IMAGE
+    IMAGE --> OC
+    OC --> INSTALL
+```
+
+Ao extrair o instalador da release selecionada, seguimos a abordagem documentada para obter o binário correspondente ao processo de instalação.
+
+---
+
+# 14. Etapa 11 — Preparação do diretório da instalação
+
+Crie o diretório de trabalho:
+
+```bash
+mkdir -p ~/clusterconfigs
+```
+
+Adotaremos a seguinte organização operacional:
+
+```text
+/home/kni/
+├── .ssh/
+│   ├── id_rsa
+│   └── id_rsa.pub
+├── pull-secret.txt
+├── oc
+├── openshift-baremetal-install
+├── baremetal-bridge.yaml
+├── backup-nmstate.yml
+├── network-before-ipi.yaml
+├── clusterconfigs/
+│   └── install-config.yaml
+└── backups/
+    └── install-config.yaml
+```
+
+Crie o diretório de backup:
+
+```bash
+mkdir -p ~/backups
+```
+
+Restrinja o acesso:
+
+```bash
+chmod 700 ~/clusterconfigs
+chmod 700 ~/backups
+```
+
+O arquivo `install-config.yaml` contém informações sensíveis, incluindo:
+
+- Credenciais dos BMCs.
+- Pull Secret.
+- Endereçamento da infraestrutura.
+- Identificadores dos equipamentos.
+- Configuração de rede.
+- Informações dos discos físicos.
+
+Não armazene esses arquivos diretamente em um repositório Git sem o tratamento adequado dos segredos.
+
+---
+
+# 15. Etapa 12 — Revisão do install-config.yaml
+
+Na aula anterior, estudamos a elaboração detalhada do arquivo.
+
+Nesta etapa, vamos revisar os blocos que possuem influência direta na execução da instalação.
+
+## 15.1. Configuração geral
+
+```yaml
+apiVersion: v1
+
+baseDomain: example.com
+
+metadata:
+  name: mgmt-01
+
+compute:
+  - name: worker
+    replicas: 3
+
+controlPlane:
+  name: master
+  replicas: 3
+
+networking:
+  networkType: OVNKubernetes
+
+  machineNetwork:
+    - cidr: 192.168.10.0/24
+
+  clusterNetwork:
+    - cidr: 10.128.0.0/14
+      hostPrefix: 23
+
+  serviceNetwork:
+    - 172.30.0.0/16
+```
+
+Os valores representam a topologia definida no laboratório.
+
+## 15.2. Configuração da plataforma Bare Metal
+
+```yaml
+platform:
+  baremetal:
+
+    apiVIPs:
+      - 192.168.10.5
+
+    ingressVIPs:
+      - 192.168.10.6
+
+    provisioningNetwork: Disabled
+
+    bootstrapExternalStaticIP: "<IP_E_PREFIXO_DO_BOOTSTRAP>"
+
+    bootstrapExternalStaticGateway: 192.168.10.1
+
+    bootstrapExternalStaticDNS: 192.168.10.2
+
+    additionalNTPServers:
+      - 192.168.10.4
+
+    bmcCACert: |
+      -----BEGIN CERTIFICATE-----
+      CONTEUDO_DO_CERTIFICADO
+      -----END CERTIFICATE-----
+```
+
+> **Limitação documental:** as páginas consultadas confirmam a obrigatoriedade dos três parâmetros `bootstrapExternalStatic*` quando não existe DHCP. Entretanto, o conteúdo recuperado não apresenta um exemplo preenchido que permita confirmar inequivocamente o formato do prefixo em `bootstrapExternalStaticIP`. O endereço planejado é `192.168.10.8`, na rede `/24`. O marcador acima deve ser resolvido antes da execução real. Não considere esse fragmento um arquivo pronto para implantação.
+
+## 15.3. Por que a Bootstrap VM precisa de configuração própria?
+
+Observe que existem três configurações independentes de rede.
+
+| Componente | Origem da configuração |
+|---|---|
+| Provisioner | NMState aplicado no RHEL |
+| Bootstrap VM | `bootstrapExternalStatic*` |
+| Servidores físicos | `hosts[].networkConfig` |
+
+Essa separação é essencial.
+
+Configurar um IP estático no provisioner não configura automaticamente o endereço da Bootstrap VM.
+
+Da mesma forma, configurar os IPs dos servidores físicos não fornece conectividade à Bootstrap VM.
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner"]
+        NM1[baremetal-bridge.yaml]
+        IP1[192.168.10.7]
+
+        NM1 --> IP1
+    end
+
+    subgraph BOOT["Bootstrap VM"]
+        NM2[bootstrapExternalStaticIP]
+        IP2[192.168.10.8]
+
+        NM2 --> IP2
+    end
+
+    subgraph MASTER["Servidor físico"]
+        NM3[hosts.networkConfig]
+        IP3[192.168.10.11]
+
+        NM3 --> IP3
+    end
+
+    IP1 --> NET[Baremetal Network]
+    IP2 --> NET
+    IP3 --> NET
+```
+
+### Atenção ao DNS da Bootstrap VM
+
+A documentação informa que, quando `bootstrapExternalStaticDNS` não é definido, o instalador pode utilizar o valor de `bootstrapExternalStaticGateway`.
+
+No nosso ambiente:
+
+```text
+Gateway = 192.168.10.1
+DNS     = 192.168.10.2
+```
+
+Como são endereços diferentes, a omissão do DNS pode ocasionar problemas de resolução de nomes.
+
+---
+
+# 16. Etapa 13 — Configuração dos bonds dos servidores físicos
+
+Os bonds dos servidores físicos serão configurados individualmente por meio do `networkConfig`.
+
+A documentação do OpenShift 4.22 informa que o OpenShift Virtualization suporta os seguintes modos de bonding:
+
+| Modo | Nome |
+|---|---|
+| 1 | `active-backup` |
+| 2 | `balance-xor` |
+| 4 | `802.3ad` |
+
+Neste laboratório, utilizaremos `active-backup`.
+
+## 16.1. Arquitetura das interfaces físicas
+
+```mermaid
+flowchart TB
+
+    subgraph HOST["master-0"]
+        IP[192.168.10.11/24]
+        BOND[bond0<br/>active-backup]
+        NIC1[eno1<br/>Primary]
+        NIC2[eno2<br/>Backup]
+
+        IP --> BOND
+        BOND --> NIC1
+        BOND --> NIC2
+    end
+
+    NIC1 --> SW1[Switch A]
+    NIC2 --> SW2[Switch B]
+
+    SW1 --> VLAN[VLAN 10]
+    SW2 --> VLAN
+```
+
+As duas portas físicas devem possuir conectividade compatível com a rede planejada para o servidor.
+
+## 16.2. Exemplo de configuração do master-0
+
+O trecho abaixo representa uma entrada dentro de `platform.baremetal.hosts`.
+
+```yaml
+hosts:
+  - name: master-0
+    role: master
+
+    bmc:
+      address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+      username: "<USUARIO_IDRAC>"
+      password: "<SENHA_IDRAC>"
+      disableCertificateVerification: false
+
+    bootMACAddress: "00:11:22:33:44:01"
+
+    bootMode: UEFI
+
+    rootDeviceHints:
+      wwnWithExtension: "<WWN_DO_DISCO_MASTER_0>"
+
+    networkConfig:
+
+      interfaces:
+        - name: eno1
+          type: ethernet
+          state: up
+          mtu: 1500
+
+          ipv4:
+            enabled: false
+
+          ipv6:
+            enabled: false
+
+        - name: eno2
+          type: ethernet
+          state: up
+          mtu: 1500
+
+          ipv4:
+            enabled: false
+
+          ipv6:
+            enabled: false
+
+        - name: bond0
+          type: bond
+          state: up
+          mtu: 1500
+
+          link-aggregation:
+            mode: active-backup
+
+            options:
+              primary: eno1
+              miimon: "150"
+
+            port:
+              - eno1
+              - eno2
+
+          ipv4:
+            enabled: true
+            dhcp: false
+
+            address:
+              - ip: 192.168.10.11
+                prefix-length: 24
+
+          ipv6:
+            enabled: false
+
+      dns-resolver:
+        config:
+          server:
+            - 192.168.10.2
+            - 192.168.10.3
+
+      routes:
+        config:
+          - destination: 0.0.0.0/0
+            next-hop-address: 192.168.10.1
+            next-hop-interface: bond0
+```
+
+Os endereços MAC e WWNs são ilustrativos e precisam ser substituídos pelos identificadores reais dos servidores.
+
+## 16.3. O que precisa mudar em cada servidor?
+
+| Host | Role | IP bond0 | IP iDRAC |
+|---|---|---|---|
+| master-0 | master | `.11` | `.11` |
+| master-1 | master | `.12` | `.12` |
+| master-2 | master | `.13` | `.13` |
+| worker-0 | worker | `.31` | `.31` |
+| worker-1 | worker | `.32` | `.32` |
+| worker-2 | worker | `.33` | `.33` |
+
+Além desses parâmetros, cada servidor deve possuir os valores correspondentes de:
+
+- `bootMACAddress`.
+- `rootDeviceHints`.
+- Credenciais do BMC.
+- Identificadores das interfaces.
+- Endereço Redfish.
+
+Não presuma que todos os servidores possuem exatamente os mesmos nomes de interfaces apenas porque pertencem ao mesmo modelo de hardware.
+
+---
+
+# 17. Etapa 14 — Validação das configurações NMState
+
+Essa etapa merece destaque especial.
+
+> **A documentação do OpenShift 4.22 alerta que o instalador não verifica a sintaxe NMState contida em `networkConfig`.**
+
+Isso significa que um arquivo `install-config.yaml` pode avançar no processo de instalação e, posteriormente, apresentar falhas quando a configuração de rede for aplicada aos servidores.
+
+## 17.1. Separar as configurações de rede para validação
+
+Adote uma estrutura auxiliar:
+
+```text
+/home/kni/nmstate/
+├── master-0.yaml
+├── master-1.yaml
+├── master-2.yaml
+├── worker-0.yaml
+├── worker-1.yaml
+└── worker-2.yaml
+```
+
+Cada arquivo deverá conter somente o conteúdo interno do respectivo `networkConfig`.
+
+Exemplo:
+
+```yaml
+interfaces:
+  - name: eno1
+    type: ethernet
+    state: up
+
+  - name: eno2
+    type: ethernet
+    state: up
+
+  - name: bond0
+    type: bond
+    state: up
+
+    link-aggregation:
+      mode: active-backup
+      options:
+        primary: eno1
+        miimon: "150"
+
+      port:
+        - eno1
+        - eno2
+
+    ipv4:
+      enabled: true
+      dhcp: false
+
+      address:
+        - ip: 192.168.10.11
+          prefix-length: 24
+```
+
+Para a validação real, utilize a configuração completa, incluindo DNS, rotas e demais parâmetros.
+
+## 17.2. Utilizar `nmstatectl gc`
+
+O procedimento oficial recomenda considerar a utilização do comando `nmstatectl gc` antes de incluir a configuração no `install-config.yaml`.
+
+Exemplo:
+
+```bash
+nmstatectl gc ~/nmstate/master-0.yaml
+```
+
+Repita para os demais arquivos.
+
+```bash
+nmstatectl gc ~/nmstate/master-1.yaml
+```
+
+```bash
+nmstatectl gc ~/nmstate/master-2.yaml
+```
+
+```bash
+nmstatectl gc ~/nmstate/worker-0.yaml
+```
+
+A finalidade é verificar se o NMState consegue processar a configuração e gerar os arquivos correspondentes.
+
+## 17.3. Diferença entre `gc` e `apply`
+
+| Comando | Finalidade |
+|---|---|
+| `nmstatectl show` | Consultar o estado da rede |
+| `nmstatectl gc` | Gerar configurações a partir do estado declarado |
+| `nmstatectl apply` | Aplicar a configuração ao sistema |
+
+> **Atenção:** não execute `nmstatectl apply` no provisioner utilizando o arquivo de rede de um dos masters ou workers. Isso aplicaria a configuração destinada ao servidor físico à máquina administrativa.
+
+## 17.4. O que essa validação não garante?
+
+Mesmo que a configuração seja processada com sucesso, ainda precisamos confirmar:
+
+- A existência das interfaces no hardware real.
+- A correspondência entre MAC e interface.
+- A configuração dos switches.
+- A disponibilidade dos endereços IP.
+- A conectividade do gateway.
+- A resolução DNS.
+- A disponibilidade da VLAN.
+- A correspondência da MTU ao longo do caminho.
+
+A validação sintática é apenas uma das etapas de validação da infraestrutura.
+
+---
+
+# 18. Etapa 15 — Backup do install-config.yaml
+
+Quando o arquivo estiver completo, preserve uma cópia antes de iniciar a instalação.
+
+```bash
+cp ~/clusterconfigs/install-config.yaml \
+   ~/backups/install-config.yaml
+```
+
+Restrinja as permissões.
+
+```bash
+chmod 600 ~/clusterconfigs/install-config.yaml
+```
+
+```bash
+chmod 600 ~/backups/install-config.yaml
+```
+
+Uma prática operacional útil é manter a configuração original separada do diretório em que o instalador gerará seus artefatos.
+
+Essa cópia será importante para:
+
+- Auditoria da instalação.
+- Revisão da configuração.
+- Comparação entre ambientes.
+- Investigação de falhas.
+- Planejamento de novas instalações.
+
+A cópia precisa receber proteção equivalente à do arquivo original.
+
+---
+
+# 19. Etapa 16 — Checklist final antes da instalação
+
+Antes de executar o instalador, utilize uma lista de verificação formal.
+
+## 19.1. Provisioner
+
+- [ ] RHEL 9.8 instalado.
+- [ ] Sistema registrado.
+- [ ] Repositórios habilitados.
+- [ ] Usuário administrativo configurado.
+- [ ] Chave SSH gerada.
+- [ ] Pacotes instalados.
+- [ ] Libvirt configurado.
+- [ ] Sockets modulares inicializados.
+- [ ] Storage pool disponível.
+- [ ] Bridge `baremetal` configurada.
+- [ ] IP estático configurado.
+- [ ] Gateway e DNS disponíveis.
+- [ ] NTP sincronizado.
+- [ ] Pull Secret disponível.
+- [ ] Binário `oc` disponível.
+- [ ] Binário `openshift-baremetal-install` disponível.
+
+## 19.2. Infraestrutura
+
+- [ ] DNS da API configurado.
+- [ ] DNS interno da API configurado.
+- [ ] Wildcard DNS de aplicações configurado.
+- [ ] Registros PTR dos servidores configurados.
+- [ ] VIPs reservados.
+- [ ] IP da Bootstrap VM reservado.
+- [ ] IPs dos servidores reservados.
+- [ ] Portas dos switches configuradas.
+- [ ] VLANs disponíveis.
+- [ ] MTU validada.
+- [ ] Comunicação Out-of-Band disponível.
+- [ ] Comunicação de Virtual Media disponível.
+- [ ] Acesso aos registries disponível.
+
+## 19.3. Servidores físicos
+
+- [ ] Redfish disponível.
+- [ ] Virtual Media disponível.
+- [ ] Certificados dos BMCs validados.
+- [ ] Identificadores Redfish confirmados.
+- [ ] MAC addresses conferidos.
+- [ ] Interfaces de rede conferidas.
+- [ ] Bonds planejados.
+- [ ] Discos de instalação identificados.
+- [ ] Dados existentes protegidos ou removidos conforme planejamento.
+- [ ] Boot mode compatível.
+
+## 19.4. Arquivo de instalação
+
+- [ ] Nome do cluster correto.
+- [ ] Domínio correto.
+- [ ] Número de replicas correto.
+- [ ] Machine Network correta.
+- [ ] Cluster Network correta.
+- [ ] Service Network correta.
+- [ ] VIPs corretos.
+- [ ] `provisioningNetwork: Disabled`.
+- [ ] Configuração estática da Bootstrap VM validada.
+- [ ] Configuração NMState validada para todos os hosts.
+- [ ] Credenciais corretas.
+- [ ] Pull Secret completo.
+- [ ] Chave SSH pública correta.
+- [ ] Backup realizado.
+
+> **Alerta crítico:** o processo de provisionamento Bare Metal inclui uma etapa de limpeza de discos. Considere os servidores selecionados como sujeitos à perda de dados durante a instalação. Confirme o inventário físico e preserve previamente qualquer dado necessário.
+
+---
+
+# 20. Etapa 17 — Executando a instalação
+
+Com todos os parâmetros reais preenchidos e as pendências de validação resolvidas, podemos iniciar a instalação.
+
+O comando documentado para o OpenShift 4.22 é:
+
+```bash
+./openshift-baremetal-install \
+  --dir ~/clusterconfigs \
+  --log-level debug \
+  create cluster
+```
+
+Execute a partir do diretório em que o binário foi extraído.
+
+Como anteriormente copiamos o binário para `/usr/local/bin`, também podemos utilizar o caminho correspondente:
+
+```bash
+/usr/local/bin/openshift-baremetal-install \
+  --dir ~/clusterconfigs \
+  --log-level debug \
+  create cluster
+```
+
+Execute apenas uma das formas.
+
+## 20.1. Entendendo os parâmetros
+
+| Parâmetro | Função |
+|---|---|
+| `openshift-baremetal-install` | Instalador Bare Metal |
+| `--dir` | Diretório de trabalho da instalação |
+| `~/clusterconfigs` | Local do arquivo de configuração e dos artefatos |
+| `--log-level debug` | Nível detalhado de mensagens |
+| `create cluster` | Inicia a criação do cluster |
+
+## 20.2. Por que utilizar o nível debug?
+
+Para uma primeira implantação Bare Metal, ele permite acompanhar mais detalhadamente as etapas do instalador.
+
+Em especial, queremos identificar em qual ponto uma eventual falha aconteceu:
+
+- Preparação dos recursos.
+- Inicialização do bootstrap.
+- Comunicação com os BMCs.
+- Provisionamento dos servidores.
+- Inicialização do control plane.
+- Conclusão da instalação.
+
+Os registros gerados durante o processo devem ser tratados como informações sensíveis de infraestrutura.
+
+---
+
+# 21. O que acontece internamente após `create cluster`?
+
+Esta é a parte mais importante da aula do ponto de vista arquitetural.
+
+O comando inicia uma sequência de operações que envolve múltiplas camadas de infraestrutura.
+
+## 21.1. Fase A — Processamento da configuração
+
+O instalador utiliza os dados do `install-config.yaml` para preparar os recursos necessários à instalação.
+
+Entre as informações relevantes estão:
+
+- Identidade do cluster.
+- Hosts físicos.
+- Credenciais dos BMCs.
+- Configurações de rede.
+- Parâmetros de bootstrap.
+- Configurações de armazenamento.
+- Parâmetros de autenticação.
+- Configuração dos VIPs.
+
+A documentação descreve a geração dos manifests e a verificação dos pré-requisitos como parte do fluxo de instalação.
+
+Atenção à ressalva anterior sobre a validação específica de NMState.
+
+## 21.2. Fase B — Inicialização da Bootstrap VM
+
+O instalador utiliza o ambiente Libvirt preparado anteriormente.
+
+```mermaid
+sequenceDiagram
+    participant U as Administrador
+    participant I as Instalador
+    participant L as Libvirt
+    participant B as Bootstrap VM
+
+    U->>I: create cluster
+    I->>I: Processar configuração
+    I->>L: Preparar Bootstrap VM
+    L->>B: Inicializar máquina virtual
+    B->>B: Configurar rede
+    B->>B: Inicializar serviços de instalação
+```
+
+A Bootstrap VM deverá obter conectividade por meio da bridge `baremetal`.
+
+No laboratório, utilizaremos o endereço:
+
+```text
+192.168.10.8
+```
+
+Ela precisará alcançar a infraestrutura necessária para iniciar o provisionamento.
+
+## 21.3. Fase C — Inicialização dos componentes Bare Metal
+
+A documentação descreve que os componentes da plataforma Bare Metal são iniciados como serviços systemd na Bootstrap VM, envolvendo containers relacionados ao Ironic.
+
+Entre os componentes relevantes estão:
+
+| Componente | Responsabilidade |
+|---|---|
+| Ironic | Gerenciamento do provisionamento físico |
+| Ironic Inspector | Inspeção do hardware |
+| Ironic Python Agent — IPA | Execução de operações no servidor físico |
+| Ironic dnsmasq | Serviços de rede utilizados nos cenários de provisioning aplicáveis |
+
+Como estamos utilizando Virtual Media e IPs estáticos, não planejamos uma dependência de PXE ou DHCP fornecido pela Provisioning Network.
+
+## 21.4. Fase D — Registro e inicialização dos servidores físicos
+
+O Ironic utiliza as informações fornecidas no arquivo de instalação para interagir com os equipamentos.
+
+```mermaid
+sequenceDiagram
+
+    participant I as Ironic
+    participant B as iDRAC
+    participant H as Hardware físico
+    participant A as IPA
+
+    I->>B: Acessar API Redfish
+    I->>B: Solicitar montagem da mídia
+    B->>H: Disponibilizar mídia virtual
+    I->>B: Solicitar inicialização
+    B->>H: Ligar servidor
+    H->>A: Inicializar ambiente de provisionamento
+    A->>I: Enviar informações do hardware
+    I->>A: Solicitar operações de provisionamento
+```
+
+Esse é um dos momentos em que a diferença em relação ao VMware se torna evidente.
+
+No VMware, a infraestrutura virtual já fornece dispositivos virtuais para a máquina.
+
+No Bare Metal, o processo precisa efetivamente trabalhar com o hardware instalado no servidor.
+
+## 21.5. Fase E — Inspeção e limpeza dos equipamentos
+
+A documentação apresenta uma sequência que inclui:
+
+1. Recebimento das informações de hardware.
+2. Entrada no estado de limpeza.
+3. Preparação dos discos.
+4. Transição para o estado disponível.
+5. Início do deployment.
+
+Uma representação simplificada dos estados internos do provisionamento é:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Inspection
+    Inspection --> Cleaning
+    Cleaning --> Available
+    Available --> Deploying
+    Deploying --> Active
+    Active --> [*]
+```
+
+Esses estados representam o fluxo de provisionamento descrito para o Ironic. Os estados apresentados em recursos Kubernetes como `BareMetalHost` podem possuir nomenclaturas e transições próprias.
+
+### Cleaning
+
+É a etapa que deve receber maior atenção quanto à proteção de dados.
+
+O processo documentado descreve a limpeza dos discos durante a preparação dos servidores.
+
+Por isso, a existência de um `rootDeviceHints` não deve ser interpretada como garantia de preservação dos demais discos durante todas as etapas de provisionamento.
+
+## 21.6. Fase F — Instalação do RHCOS
+
+A documentação informa que o IPA executa o `coreos-installer` para instalar o RHCOS no disco definido por `rootDeviceHints`.
+
+```mermaid
+flowchart TD
+
+    IPA[Ironic Python Agent]
+    HINT[rootDeviceHints]
+    DISK[Disco físico selecionado]
+    COREOS[coreos-installer]
+    RHCOS[RHCOS instalado]
+    BOOT[Boot pelo disco local]
+
+    HINT --> DISK
+    IPA --> COREOS
+    COREOS --> DISK
+    DISK --> RHCOS
+    RHCOS --> BOOT
+```
+
+No nosso exemplo:
+
+```yaml
+rootDeviceHints:
+  wwnWithExtension: "<WWN_DO_DISCO_MASTER_0>"
+```
+
+Esse parâmetro orienta a seleção do disco de destino da instalação do sistema operacional.
+
+### Por que isso é especialmente importante para OpenShift Virtualization?
+
+Futuramente, os servidores poderão possuir discos com finalidades diferentes.
+
+Exemplo de organização física planejada:
+
+```text
+Servidor físico
+│
+├── Disco de sistema operacional
+│   └── RHCOS
+│
+├── Disco de dados 1
+│   └── Storage planejado
+│
+├── Disco de dados 2
+│   └── Storage planejado
+│
+└── Disco de dados 3
+    └── Storage planejado
+```
+
+A instalação precisa utilizar o disco destinado ao sistema operacional.
+
+A preparação e utilização dos demais discos deverá ser planejada de acordo com a solução de armazenamento escolhida.
+
+## 21.7. Fase G — Inicialização do control plane
+
+Após o provisionamento dos servidores de control plane, os componentes do OpenShift começam a assumir suas funções.
+
+A infraestrutura evolui de:
+
+```mermaid
+flowchart TB
+
+    B[Bootstrap VM]
+
+    B --> M0[master-0]
+    B --> M1[master-1]
+    B --> M2[master-2]
+```
+
+Para:
+
+```mermaid
+flowchart TB
+
+    subgraph CP["Control Plane OpenShift"]
+        M0[master-0]
+        M1[master-1]
+        M2[master-2]
+    end
+
+    API[API VIP]
+    BMO[Bare Metal Operator]
+
+    API --> M0
+    API --> M1
+    API --> M2
+
+    CP --> BMO
+```
+
+Como você já conhece a arquitetura tradicional do OpenShift, o diferencial aqui é acompanhar a transferência das responsabilidades de gerenciamento do hardware físico.
+
+---
+
+# 22. Fase H — Pivot e transferência do gerenciamento
+
+O pivot é um dos principais marcos da instalação IPI Bare Metal.
+
+## 22.1. Antes do pivot
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner"]
+        BOOT[Bootstrap VM]
+        IRONIC[Ironic]
+
+        BOOT --> IRONIC
+    end
+
+    IRONIC --> BMC1[iDRAC master-0]
+    IRONIC --> BMC2[iDRAC master-1]
+    IRONIC --> BMC3[iDRAC master-2]
+    IRONIC --> BMC4[iDRAC workers]
+```
+
+O gerenciamento do provisionamento depende da infraestrutura temporária de bootstrap.
+
+## 22.2. Depois do pivot
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+        BMO[Bare Metal Operator]
+        IRONIC[Ironic]
+        HOSTS[BareMetalHost]
+
+        BMO --> HOSTS
+        BMO --> IRONIC
+    end
+
+    IRONIC --> BMC1[iDRAC master-0]
+    IRONIC --> BMC2[iDRAC master-1]
+    IRONIC --> BMC3[iDRAC master-2]
+    IRONIC --> BMC4[iDRAC workers]
+```
+
+Após a configuração dos servidores de control plane, o instalador transfere o gerenciamento para o cluster e remove a Bootstrap VM.
+
+O Bare Metal Operator continua as atividades de provisionamento dos demais servidores aplicáveis.
+
+## 22.3. Implicação para a arquitetura de rede
+
+Essa transferência explica por que o acesso aos BMCs não pode ser planejado exclusivamente a partir do provisioner.
+
+Se somente o provisioner possuir conectividade com a rede Out-of-Band, poderemos ter uma situação em que as etapas iniciais funcionam, mas as operações posteriores de gerenciamento de hardware encontram problemas.
+
+Essa dependência também será relevante durante:
+
+- Adição de novos servidores físicos.
+- Substituição de hardware.
+- Expansão da capacidade do cluster.
+- Reprovisionamento.
+- Recuperação de equipamentos.
+
+Para nossa arquitetura futura, isso terá impacto direto na capacidade física disponível para o OpenShift Virtualization.
+
+---
+
+# 23. Acompanhando a instalação em tempo real
+
+É recomendável acompanhar a instalação utilizando sessões administrativas separadas.
+
+| Sessão | Finalidade |
+|---|---|
+| Terminal 1 | Execução do instalador |
+| Terminal 2 | Acompanhamento do Libvirt |
+| Terminal 3 | Troubleshooting da Bootstrap VM |
+| Console iDRAC | Acompanhamento do boot físico |
+| Terminal adicional | Validação do cluster quando a API estiver disponível |
+
+## 23.1. Verificar a Bootstrap VM
+
+A documentação recomenda verificar seu funcionamento aproximadamente 10 a 15 minutos após iniciar o processo.
+
+Execute:
+
+```bash
+sudo virsh list
+```
+
+Exemplo ilustrativo:
+
+```text
+ Id   Name                           State
+------------------------------------------------
+ 12   mgmt-01-xf6fq-bootstrap        running
+```
+
+O nome possui a estrutura:
+
+```text
+<nome-cluster>-<identificador>-bootstrap
+```
+
+O identificador é gerado durante o processo.
+
+### O que significa encontrar a VM em execução?
+
+Significa que a infraestrutura local de virtualização conseguiu inicializar a máquina.
+
+Isso ainda não comprova:
+
+- A conectividade da VM.
+- A resolução DNS.
+- O funcionamento do Ironic.
+- A autenticação nos BMCs.
+- A conclusão do provisionamento.
+
+São verificações independentes.
+
+## 23.2. Acessar o console da Bootstrap VM
+
+Utilize o nome real retornado pelo comando anterior.
+
+```bash
+sudo virsh console mgmt-01-xf6fq-bootstrap
+```
+
+O console poderá apresentar informações semelhantes a:
+
+```text
+Red Hat Enterprise Linux CoreOS
+
+SSH host key:
+...
+
+ens3: 192.168.10.8
+```
+
+O nome da interface interna da VM poderá variar.
+
+O objetivo é confirmar se o endereço esperado está presente.
+
+## 23.3. Acessar a Bootstrap VM por SSH
+
+No cenário do laboratório:
+
+```bash
+ssh core@192.168.10.8
+```
+
+Caso seja necessário especificar a chave:
+
+```bash
+ssh -i ~/.ssh/id_rsa core@192.168.10.8
+```
+
+A documentação apresenta exemplos utilizando o endereço `172.22.0.2` para a rede de provisioning.
+
+Como não estamos utilizando essa rede, devemos utilizar o endereço acessível pela Baremetal Network.
+
+No nosso laboratório, esse endereço é `192.168.10.8`.
+
+## 23.4. Consultar os logs do Ironic
+
+Dentro da Bootstrap VM:
+
+```bash
+sudo podman logs -f ironic
+```
+
+Acompanhe também os registros do componente de inspeção.
+
+```bash
+sudo podman logs -f ironic-inspector
+```
+
+Esses comandos fazem parte do procedimento de troubleshooting documentado para os componentes de provisionamento.
+
+São especialmente úteis quando:
+
+- O servidor físico não inicia.
+- O BMC rejeita a autenticação.
+- A mídia virtual não é montada.
+- Há falhas na inspeção.
+- O hardware não avança no provisionamento.
+
+---
+
+# 24. Como interpretar o progresso da instalação
+
+Para desenvolver autonomia operacional, é importante relacionar as evidências observadas às etapas internas.
+
+| Evidência | Interpretação |
+|---|---|
+| Instalador iniciou | Processamento inicial em andamento |
+| Bootstrap VM aparece no Libvirt | Infraestrutura virtual inicializada |
+| Bootstrap possui IP | Configuração de rede inicial aplicada |
+| SSH na Bootstrap funciona | Há conectividade administrativa e autenticação |
+| Ironic inicia operações | Serviços de provisionamento ativos |
+| Virtual Media aparece no iDRAC | Operação de mídia virtual avançou |
+| Servidor inicializa pela mídia | Boot remoto realizado |
+| Hardware é identificado | Processo de inspeção avançou |
+| Instalação no disco inicia | Provisionamento do RHCOS em andamento |
+| Servidor inicializa pelo disco | Sistema operacional instalado |
+| API torna-se acessível | Control plane em inicialização |
+| Bootstrap VM é removida após o pivot | Gerenciamento transferido |
+| Workers são registrados | Capacidade computacional sendo incorporada |
+| Operators estabilizam | Cluster avançando para conclusão |
+
+A ausência da Bootstrap VM possui interpretações diferentes dependendo da etapa da instalação.
+
+- No início, pode indicar uma falha.
+- Após o pivot concluído, representa o comportamento esperado.
+
+---
+
+# 25. Troubleshooting — Cenários reais de falha
+
+Vamos utilizar situações práticas para desenvolver o raciocínio de diagnóstico.
+
+## 25.1. Cenário 1 — Bootstrap VM não foi criada
+
+### Sintoma
+
+Após iniciar o instalador e aguardar o período inicial:
+
+```bash
+sudo virsh list
+```
+
+Resultado:
+
+```text
+ Id   Name   State
+-------------------
+```
+
+### Camada a investigar
+
+Provisioner e infraestrutura de virtualização.
+
+### Verificações prioritárias
+
+- Instalação do Libvirt.
+- Disponibilidade dos sockets modulares.
+- Associação do usuário ao grupo `libvirt`.
+- Storage pool.
+- Configuração da bridge `baremetal`.
+- Mensagens do instalador.
+
+Para verificar o socket relacionado ao QEMU, considerando a configuração modular utilizada na preparação:
+
+```bash
+sudo systemctl status virtqemud.socket
+```
+
+A página específica de troubleshooting também apresenta:
+
+```bash
+systemctl status libvirtd
+```
+
+Entretanto, o procedimento de preparação do RHEL 9.8 utiliza os sockets modulares do Libvirt. Portanto, a ausência isolada do serviço monolítico não deve ser tomada como diagnóstico conclusivo nesse ambiente.
+
+---
+
+## 25.2. Cenário 2 — Bootstrap VM executando, mas sem acesso SSH
+
+### Sintoma
+
+```bash
+sudo virsh list
+```
+
+```text
+mgmt-01-xf6fq-bootstrap    running
+```
+
+Entretanto:
+
+```bash
+ssh core@192.168.10.8
+```
+
+Resultado:
+
+```text
+Connection timed out
+```
+
+### Possíveis pontos de falha
+
+- Bridge Linux.
+- Interface física da bridge.
+- VLAN incorreta.
+- Endereço estático da Bootstrap VM.
+- Gateway.
+- Firewall.
+- Conflito de IP.
+
+### Procedimento inicial
+
+```bash
+sudo virsh console mgmt-01-xf6fq-bootstrap
+```
+
+No provisioner:
+
+```bash
+sudo nmstatectl show
+```
+
+Compare o estado da rede com o planejamento.
+
+Se o erro apresentado for:
+
+```text
+Permission denied (publickey)
+```
+
+a investigação deve incluir a correspondência da chave pública informada em `sshKey` com a chave privada utilizada pelo administrador.
+
+---
+
+## 25.3. Cenário 3 — Bootstrap funciona, mas os servidores não ligam
+
+### Sintomas
+
+- Bootstrap VM operacional.
+- SSH disponível.
+- Servidores físicos desligados.
+- Instalação sem progresso.
+
+### Camada prioritária
+
+Comunicação entre Ironic e BMC.
+
+### Procedimento
+
+```bash
+ssh core@192.168.10.8
+```
+
+```bash
+sudo podman logs -f ironic
+```
+
+Investigue:
+
+- Endereço IP dos BMCs.
+- Caminho Redfish.
+- Credenciais.
+- Permissões da conta.
+- Certificado da autoridade certificadora.
+- Acesso entre as redes.
+- Driver `idrac-virtualmedia`.
+
+Neste cenário, ainda não faz sentido concentrar a investigação em componentes como Ingress ou Cluster Operators.
+
+O servidor físico sequer concluiu sua inicialização para provisionamento.
+
+---
+
+## 25.4. Cenário 4 — Servidor liga, mas não inicializa pela mídia virtual
+
+### Sintomas
+
+- iDRAC acessível.
+- Controle de energia funcionando.
+- Servidor inicia.
+- Mídia virtual indisponível ou boot incorreto.
+
+### Pontos de investigação
+
+- Configuração de Virtual Media.
+- Disponibilidade da funcionalidade no BMC.
+- Configuração UEFI.
+- Caminho Redfish.
+- Comunicação do BMC com o serviço de mídia.
+- Portas TCP 6180 e 6183.
+- Certificados.
+
+### Situação típica
+
+```mermaid
+flowchart LR
+
+    I[Ironic]
+    B[iDRAC]
+    V[Serviço Virtual Media]
+
+    I -->|Redfish funcionando| B
+    B -. Acesso bloqueado .-> V
+```
+
+O gerenciamento de energia pode funcionar enquanto o acesso à mídia virtual falha.
+
+Esse comportamento deve direcionar a análise para o segundo fluxo de comunicação.
+
+---
+
+## 25.5. Cenário 5 — Servidor inicializa, mas perde conectividade ao configurar o bond
+
+### Sintomas
+
+- Virtual Media funcionando.
+- Servidor inicializou.
+- Configuração de rede não funciona como esperado.
+- Provisionamento deixa de avançar.
+
+### Pontos de investigação
+
+| Elemento | Verificação |
+|---|---|
+| `eno1` | Nome real e conexão física |
+| `eno2` | Nome real e conexão física |
+| `bond0` | Criação do bond |
+| `primary` | Interface existente |
+| `mode` | Modo de bonding planejado |
+| VLAN | Configuração nas duas portas |
+| Gateway | Associação ao bond |
+| DNS | Endereços acessíveis |
+| MTU | Consistência da infraestrutura |
+
+O primeiro passo é recuperar a configuração original utilizada e verificar novamente sua interpretação pelo NMState.
+
+```bash
+nmstatectl gc ~/nmstate/master-0.yaml
+```
+
+Posteriormente, compare a configuração declarada com o hardware e o estado da rede observados no servidor.
+
+---
+
+## 25.6. Cenário 6 — Masters foram provisionados, mas os workers não avançam
+
+Esse é um cenário particularmente interessante para compreender a arquitetura Bare Metal.
+
+Imagine que:
+
+- A Bootstrap VM foi removida.
+- A API está disponível.
+- Os três masters estão operacionais.
+- Os workers ainda apresentam falhas de provisionamento.
+
+Nesse momento, precisamos considerar que o gerenciamento do hardware pode já ter sido transferido para os componentes do cluster.
+
+A investigação deve passar a incluir:
+
+- Bare Metal Operator.
+- Ironic executado na infraestrutura do cluster.
+- Recursos `BareMetalHost`.
+- Comunicação dos control plane nodes com os BMCs.
+- Acesso dos BMCs aos serviços de Virtual Media.
+- Informações de hardware dos workers.
+
+A conectividade bem-sucedida durante o bootstrap não comprova automaticamente que os fluxos necessários após o pivot estejam disponíveis.
+
+---
+
+# 26. Etapa 18 — Validação inicial do Management Cluster
+
+Após a conclusão do processo e a disponibilização das credenciais administrativas, utilize o `kubeconfig` produzido pela instalação.
+
+Considerando o diretório adotado no laboratório:
+
+```bash
+export KUBECONFIG=~/clusterconfigs/auth/kubeconfig
+```
+
+Os comandos seguintes são verificações gerais da plataforma OpenShift 4.22.
+
+## 26.1. Validar os nodes
+
+```bash
+oc get nodes
+```
+
+Resultado esperado, de forma ilustrativa:
+
+```text
+NAME                                STATUS   ROLES
+master-0.mgmt-01.example.com        Ready    control-plane,master
+master-1.mgmt-01.example.com        Ready    control-plane,master
+master-2.mgmt-01.example.com        Ready    control-plane,master
+worker-0.mgmt-01.example.com        Ready    worker
+worker-1.mgmt-01.example.com        Ready    worker
+worker-2.mgmt-01.example.com        Ready    worker
+```
+
+Esperamos encontrar os seis servidores físicos registrados e operacionais.
+
+## 26.2. Validar a versão do cluster
+
+```bash
+oc get clusterversion
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME      VERSION   AVAILABLE   PROGRESSING
+version   4.22.z    True        False
+```
+
+O valor `4.22.z` representa a atualização específica instalada dentro da linha 4.22.
+
+## 26.3. Validar os Cluster Operators
+
+```bash
+oc get clusteroperator
+```
+
+Uma condição saudável, após a estabilização, deverá ser avaliada considerando os seguintes campos:
+
+| Campo | Estado esperado |
+|---|---|
+| AVAILABLE | `True` |
+| PROGRESSING | `False` |
+| DEGRADED | `False` |
+
+Exemplo simplificado:
+
+```text
+NAME                                AVAILABLE   PROGRESSING   DEGRADED
+authentication                      True        False         False
+baremetal                           True        False         False
+dns                                 True        False         False
+etcd                                True        False         False
+ingress                             True        False         False
+kube-apiserver                      True        False         False
+machine-api                         True        False         False
+machine-config                      True        False         False
+network                             True        False         False
+```
+
+Em comparação com a sua experiência no VMware, vale dedicar atenção especial aos componentes relacionados à administração dos servidores físicos.
+
+## 26.4. Consultar os pods
+
+```bash
+oc get pods -A
+```
+
+Essa verificação ajuda a identificar componentes com problemas de inicialização e fornece uma visão geral da plataforma recém-instalada.
+
+---
+
+# 27. O que muda após a instalação em relação à administração de rede?
+
+Existe uma observação importante na documentação oficial referente ao `networkConfig`.
+
+Após o deployment do cluster, não é possível utilizar alterações em `networkConfig` do `install-config.yaml` para modificar as interfaces dos servidores já instalados.
+
+A documentação orienta utilizar o **Kubernetes NMState Operator** para alterações de rede posteriores à implantação.
+
+| Momento | Mecanismo |
+|---|---|
+| Antes da instalação | `install-config.yaml` |
+| Durante o provisionamento | `hosts[].networkConfig` |
+| Após a instalação | Kubernetes NMState Operator |
+
+Isso será especialmente importante quando avançarmos para o OpenShift Virtualization.
+
+Precisaremos tratar configurações como:
+
+- Interfaces adicionais.
+- Bonds.
+- VLANs.
+- Bridges.
+- Redes destinadas às máquinas virtuais.
+- Redes de armazenamento.
+- Redes utilizadas em operações de migração.
+
+Portanto, preserve a configuração NMState validada durante o processo de instalação.
+
+Ela será uma referência importante para a evolução da infraestrutura.
+
+---
+
+# 28. Critérios de aceite antes de avançar para o OpenShift Virtualization
+
+O fato de o instalador concluir a instalação não significa que a infraestrutura já tenha passado por todas as validações necessárias para hospedar máquinas virtuais em produção.
+
+Para o nosso projeto, adotaremos os seguintes critérios operacionais de aceite.
+
+## 28.1. Plataforma OpenShift
+
+- [ ] Instalação concluída.
+- [ ] API disponível.
+- [ ] Console disponível.
+- [ ] Autenticação operacional.
+- [ ] Seis nodes registrados.
+- [ ] Todos os nodes em `Ready`.
+- [ ] Cluster Operators estabilizados.
+- [ ] Versão do cluster confirmada.
+
+## 28.2. Infraestrutura Bare Metal
+
+- [ ] Servidores físicos corretamente identificados.
+- [ ] Discos de sistema operacional conferidos.
+- [ ] BMCs acessíveis pela infraestrutura definitiva.
+- [ ] Gerenciamento Bare Metal operacional.
+- [ ] Pivot concluído.
+- [ ] Bootstrap VM removida pelo instalador.
+- [ ] Correspondência entre inventário físico e nodes confirmada.
+
+## 28.3. Rede
+
+- [ ] Endereços IP correspondentes ao planejamento.
+- [ ] DNS direto e reverso funcional.
+- [ ] Configuração de bonds confirmada.
+- [ ] Interfaces físicas identificadas.
+- [ ] Redundância de rede testada em janela controlada.
+- [ ] MTU consistente.
+- [ ] API VIP operacional.
+- [ ] Ingress VIP operacional.
+- [ ] Sincronização NTP funcional.
+
+## 28.4. Segurança e documentação
+
+- [ ] Credenciais administrativas protegidas.
+- [ ] Pull Secret protegido.
+- [ ] Chaves privadas protegidas.
+- [ ] Backup da configuração original disponível.
+- [ ] Artefatos de instalação preservados.
+- [ ] Inventário de hardware atualizado.
+- [ ] Versão e digest da release registrados.
+
+Esses critérios constituem uma proposta de aceite operacional para o laboratório e para a preparação da nossa arquitetura de produção.
+
+A validação específica da capacidade de virtualização será aprofundada na Fase 3.
+
+---
+
+# 29. Resumo arquitetural da aula
+
+A transformação completa do ambiente pode ser representada pelo diagrama abaixo.
+
+```mermaid
+flowchart TB
+
+    subgraph ET1["1 — Preparação"]
+        RHEL[RHEL 9.8]
+        LIB[Libvirt e KVM]
+        BR[Bridge baremetal]
+        INST[Instalador 4.22]
+
+        RHEL --> LIB
+        RHEL --> BR
+        RHEL --> INST
+    end
+
+    subgraph ET2["2 — Bootstrap"]
+        BOOT[Bootstrap VM]
+        IRONIC[Ironic]
+        RED[Redfish Virtual Media]
+
+        BOOT --> IRONIC
+        IRONIC --> RED
+    end
+
+    subgraph ET3["3 — Provisionamento"]
+        IPA[Ironic Python Agent]
+        DISK[Instalação do RHCOS]
+        BOND[Configuração de bonds e IPs]
+        CP[Control Plane]
+
+        IPA --> DISK
+        IPA --> BOND
+        DISK --> CP
+        BOND --> CP
+    end
+
+    subgraph ET4["4 — Pivot"]
+        BMO[Bare Metal Operator]
+        REMOVE[Remoção do bootstrap]
+        WORK[Provisionamento dos workers]
+
+        BMO --> WORK
+        BMO --> REMOVE
+    end
+
+    subgraph ET5["5 — Management Cluster"]
+        MASTER[3 Control Plane Nodes]
+        WORKERS[3 Worker Nodes]
+        OCP[OpenShift 4.22 operacional]
+
+        MASTER --> OCP
+        WORKERS --> OCP
+    end
+
+    INST --> BOOT
+    LIB --> BOOT
+    BR --> BOOT
+
+    RED --> IPA
+    CP --> BMO
+
+    WORK --> WORKERS
+    CP --> MASTER
+```
+
+O conhecimento central desta aula é compreender que a instalação IPI Bare Metal possui uma infraestrutura temporária de gerenciamento, executada no provisioner, que posteriormente transfere suas responsabilidades para o próprio cluster.
+
+Essa característica influencia diretamente o planejamento de rede, firewall, segurança, troubleshooting e expansão de capacidade.
+
+Para um ambiente que hospedará múltiplos Hosted Clusters, a confiabilidade dessa camada física será uma das principais condições para a disponibilidade da arquitetura completa.
+
+---
+
+# Referências oficiais consultadas
+
+**Red Hat OpenShift Container Platform 4.22**
+
+### Requisitos e arquitetura de instalação
+
+- [Node requirements](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-node_requirements_verify_bare_metal_ipi_prerequisites)
+- [Installation overview](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites)
+- [Install a bare metal IPI cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-install_a_bare_metal_ipi_cluster_intro_install_a_bare_metal_ipi_cluster)
+
+### Preparação do provisioner
+
+- [Installations RHEL on the provisioner node](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installing_rhel_on_the_provisioner_node_install_a_bare_metal_ipi_cluster)
+- [Preparing the provisioner node for OpenShift Container Platform installation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-preparing_the_provisioner_node_for_openshift_install_install_a_bare_metal_ipi_cluster)
+- [Checking NTP server synchronization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-checking_ntp_sync_install_a_bare_metal_ipi_cluster)
+- [Configuring networking](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster)
+
+### Redfish Virtual Media e conectividade
+
+- [Redfish virtual media for Dell iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac)
+- [Port access for the out-of-band management IP address](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_out_of_band_verify_bare_metal_ipi_prerequisites)
+- [Deploying with no provisioning network](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-modifying_install_config_for_no_provisioning_network_install_a_bare_metal_ipi_cluster)
+
+### Configuração de instalação, IPs estáticos e bonds
+
+- [Configuring the install-config.yaml file](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_the_install_config_file_install_a_bare_metal_ipi_cluster)
+- [Additional installation configuration parameters](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster)
+- [Configuring host network interfaces](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+- [Configuring host network interfaces for dual-port NIC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_dual_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+
+### Obtenção do instalador e deployment
+
+- [Retrieving the OpenShift Container Platform installer](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-retrieving_the_openshift_installer_install_a_bare_metal_ipi_cluster)
+- [Extracting the OpenShift Container Platform installer](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-extracting_the_openshift_installer_install_a_bare_metal_ipi_cluster)
+- [Deploying the cluster via the OpenShift Container Platform installer](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-deploying_the_cluster_via_the_openshift_installer_install_a_bare_metal_ipi_cluster)
+
+### Troubleshooting e validação
+
+- [Troubleshooting bootstrap VM issues](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_troubleshoot_bare_metal_ipi_installation)
+- [Bootstrap VM cannot boot up the cluster nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_cannot_boot_troubleshoot_bare_metal_ipi_installation)
+- [Verifying cluster status — comandos gerais de validação do OpenShift 4.22, apresentados na seção de instalação OpenStack](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_osp_verifying_cluster_status_install_on_openstack_ipi)
+
+---
+
