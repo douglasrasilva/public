@@ -6175,3 +6175,2351 @@ Essa separação será uma das principais ferramentas de diagnóstico ao longo d
 | Matriz de suporte e latência | [Support matrix for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/discover-hcp_support_matrix) |
 
 ---
+
+# Fase 1 — Arquitetura e fundamentos do HCP
+
+## Aula 5 — Domínios de falha e impactos da indisponibilidade do Management Cluster
+
+**Versões de referência**
+
+- Red Hat OpenShift Container Platform 4.22.
+- Red Hat OpenShift Virtualization 4.22.
+
+---
+
+# 1. Introdução
+
+Uma das principais preocupações ao adotar Hosted Control Planes em produção é o impacto da centralização de componentes de infraestrutura em um Management Cluster compartilhado.
+
+Considere uma infraestrutura que hospeda:
+
+- 1 Management Cluster.
+- 1 instalação do OpenShift Virtualization.
+- 1 instalação do Multicluster Engine.
+- 10 Hosted Clusters.
+- 100 máquinas virtuais workers.
+- Centenas de aplicações.
+
+Diversos componentes dessa arquitetura compartilham recursos computacionais, armazenamento, rede e serviços administrativos.
+
+Isso levanta algumas questões fundamentais:
+
+- O que acontece quando a API do Management Cluster fica indisponível?
+- Os Hosted Clusters continuam funcionando?
+- As máquinas virtuais permanecem ligadas?
+- Os Hosted Control Planes continuam operacionais?
+- As aplicações continuam atendendo aos usuários?
+- O que acontece quando um servidor físico perde energia?
+- Existe recuperação automática das VMs em outro servidor?
+- O que acontece se perdermos o quorum do etcd do Management Cluster?
+- Qual é o impacto de uma indisponibilidade completa do datacenter?
+
+Para responder corretamente, precisamos distinguir os diferentes **domínios de falha**, identificar as dependências entre os componentes e compreender os mecanismos de recuperação disponíveis em cada camada.
+
+---
+
+# 2. O conceito de domínio de falha
+
+Um domínio de falha representa um conjunto de recursos que pode ser afetado simultaneamente por um mesmo evento.
+
+Por exemplo:
+
+| Domínio de falha | Evento possível |
+|---|---|
+| Processo | Falha de um componente |
+| Pod | Encerramento ou CrashLoopBackOff |
+| Máquina virtual | Travamento do sistema operacional |
+| Servidor físico | Falha de hardware |
+| Rack | Perda de alimentação elétrica |
+| Switch | Perda de conectividade |
+| Storage | Indisponibilidade de volumes |
+| Availability Zone | Falha de uma zona de infraestrutura |
+| Management Cluster | Perda de serviços de gerenciamento |
+| Datacenter | Indisponibilidade completa do site |
+
+Um mesmo servidor físico pode participar de vários desses domínios simultaneamente.
+
+Por exemplo, um servidor pode:
+
+- Executar componentes do Management Cluster.
+- Hospedar pods de control planes de diferentes Hosted Clusters.
+- Executar máquinas virtuais workers.
+- Participar de uma solução de armazenamento hiperconvergente.
+- Compartilhar switches e alimentação elétrica com outros servidores.
+
+Uma falha nesse servidor pode, portanto, produzir impactos em diversas camadas.
+
+---
+
+# 3. Arquitetura de referência para análise de falhas
+
+Utilizaremos o seguinte ambiente hipotético durante esta aula.
+
+## 3.1. Infraestrutura física
+
+| Servidor | Função principal |
+|---|---|
+| `bm-master-01` | Control plane do Management Cluster |
+| `bm-master-02` | Control plane do Management Cluster |
+| `bm-master-03` | Control plane do Management Cluster |
+| `bm-worker-01` | Virtualização e Hosted Control Planes |
+| `bm-worker-02` | Virtualização e Hosted Control Planes |
+| `bm-worker-03` | Virtualização e Hosted Control Planes |
+| `bm-worker-04` | Virtualização e Hosted Control Planes |
+| `bm-worker-05` | Virtualização e Hosted Control Planes |
+| `bm-worker-06` | Virtualização e Hosted Control Planes |
+
+## 3.2. Hosted Clusters
+
+| Hosted Cluster | Workers | Finalidade |
+|---|---:|---|
+| `hcp-prod-01` | 6 | Produção |
+| `hcp-prod-02` | 6 | Produção |
+| `hcp-hml-01` | 3 | Homologação |
+| `hcp-dev-01` | 3 | Desenvolvimento |
+
+Total de 18 máquinas virtuais workers.
+
+O dimensionamento é exclusivamente didático.
+
+## 3.3. Distribuição ilustrativa
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        subgraph MCPC["Control Plane do Management Cluster"]
+            M1["Master 01<br/>API e etcd"]
+            M2["Master 02<br/>API e etcd"]
+            M3["Master 03<br/>API e etcd"]
+        end
+
+        subgraph COMPUTE["Infraestrutura de computação"]
+
+            subgraph H1["BM Worker 01"]
+                CP1["Componentes HCP A"]
+                VM1["VM A1"]
+                VM2["VM B1"]
+            end
+
+            subgraph H2["BM Worker 02"]
+                CP2["Componentes HCP B"]
+                VM3["VM A2"]
+                VM4["VM B2"]
+            end
+
+            subgraph H3["BM Worker 03"]
+                CP3["Componentes HCP A"]
+                VM5["VM A3"]
+                VM6["VM C1"]
+            end
+
+            subgraph H4["BM Worker 04"]
+                CP4["Componentes HCP C"]
+                VM7["VM B3"]
+                VM8["VM D1"]
+            end
+
+        end
+
+        MCPC --> COMPUTE
+
+    end
+
+    STORAGE["Infraestrutura de armazenamento"]
+    NETWORK["Infraestrutura de rede"]
+
+    STORAGE --> MGMT
+    NETWORK --> MGMT
+
+    style MCPC fill:#e3f2fd,stroke:#1565c0,color:#111
+    style COMPUTE fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+O diagrama apresenta somente parte dos servidores e das VMs para facilitar a visualização.
+
+O aspecto fundamental é perceber que a infraestrutura física responsável por executar o Management Cluster também executa os componentes essenciais dos Hosted Clusters.
+
+---
+
+# 4. O que a Red Hat estabelece sobre falhas do Management Cluster?
+
+A documentação do OpenShift 4.22 possui uma seção específica denominada **Impact of the failed management cluster component**.
+
+Nela, a Red Hat apresenta uma matriz de impacto baseada na separação entre control plane e data plane.
+
+## 4.1. Matriz oficial de disponibilidade
+
+| Componente do Management Cluster que falhou | API do Hosted Control Plane | Data plane do Hosted Cluster |
+|---|---|---|
+| Worker node | Disponível | Disponível |
+| Availability Zone | Disponível | Disponível |
+| Control plane do Management Cluster | Disponível | Disponível |
+| Control plane e workers do Management Cluster | Indisponível | Disponível |
+
+A própria documentação ressalta que essa tabela não contempla todos os cenários possíveis de falha.
+
+📖 [Impact of the failed management cluster component — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-hcp_mgmt_component_loss_impact_2)
+
+## 4.2. Como interpretar essa matriz no cenário KubeVirt?
+
+Este é um dos pontos mais importantes de toda a arquitetura.
+
+A matriz de HCP descreve o comportamento geral decorrente da separação entre control plane e data plane.
+
+Entretanto, Hosted Control Planes pode ser utilizado com diferentes plataformas de infraestrutura, incluindo cenários nos quais os workers estão fisicamente separados do Management Cluster.
+
+No nosso ambiente, os workers são máquinas virtuais executadas pelo próprio OpenShift Virtualization instalado no Management Cluster.
+
+Consequentemente, precisamos considerar duas dimensões de disponibilidade:
+
+1. A separação lógica entre control plane e data plane.
+2. A dependência física das VMs em relação aos servidores do Management Cluster.
+
+```mermaid
+flowchart TB
+
+    subgraph LOGICAL["Separação lógica"]
+
+        CP["Hosted Control Plane"]
+
+        DP["Data Plane"]
+
+        CP <-->|"Comunicação"| DP
+
+    end
+
+    subgraph PHYSICAL["Dependência física compartilhada"]
+
+        HOST["Servidores Bare Metal"]
+
+        PODS["Pods do Hosted Control Plane"]
+
+        VMS["VMs dos workers"]
+
+        HOST --> PODS
+        HOST --> VMS
+
+    end
+
+    CP -.-> PODS
+    DP -.-> VMS
+```
+
+> **Atenção:** a indicação de data plane disponível na matriz geral de HCP não constitui garantia de que máquinas virtuais KubeVirt continuarão executando após a perda física de todos os servidores que as hospedam.
+
+Essa distinção será utilizada em todos os cenários seguintes.
+
+---
+
+# 5. Os diferentes níveis de disponibilidade
+
+Ao analisar uma indisponibilidade, precisamos evitar tratar o ambiente inteiro como uma entidade binária que está funcionando ou parada.
+
+Podemos separar pelo menos seis dimensões.
+
+| Dimensão | Pergunta operacional |
+|---|---|
+| Disponibilidade do Management Cluster | Consigo administrar a infraestrutura? |
+| Disponibilidade do HyperShift | Os Hosted Clusters estão sendo reconciliados? |
+| Disponibilidade do Hosted Control Plane | Consigo acessar a API do Hosted Cluster? |
+| Disponibilidade da virtualização | As VMs continuam executando? |
+| Disponibilidade do data plane | Os workers continuam operacionais? |
+| Disponibilidade da aplicação | O usuário consegue utilizar o serviço? |
+
+Essas dimensões podem apresentar estados diferentes simultaneamente.
+
+Por exemplo:
+
+```text
+Management Cluster API:       Indisponível
+Hosted Cluster API:           Disponível
+VMs workers:                  Executando
+Aplicações:                   Disponíveis
+Criação de novos NodePools:   Comprometida
+```
+
+Ou:
+
+```text
+Management Cluster API:       Disponível
+Hosted Cluster API:           Disponível
+VMs workers:                  Executando
+Aplicações:                   Indisponíveis
+Storage das aplicações:       Indisponível
+```
+
+Essa separação será essencial para definir corretamente a causa raiz e o impacto de um incidente.
+
+---
+
+# 6. Cenário 1 — Falha de um master do Management Cluster
+
+Considere um Management Cluster com três servidores de control plane.
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        subgraph ETCD["Control Plane e etcd"]
+
+            M1["Master 01<br/>Falha"]
+
+            M2["Master 02<br/>Operacional"]
+
+            M3["Master 03<br/>Operacional"]
+
+        end
+
+        API["API Management Cluster"]
+
+        M2 --> API
+        M3 --> API
+
+        API --> HCP["Hosted Control Planes"]
+
+        API --> VIRT["OpenShift Virtualization"]
+
+    end
+
+    style M1 fill:#ffcdd2,stroke:#c62828,color:#111
+    style M2 fill:#c8e6c9,stroke:#2e7d32,color:#111
+    style M3 fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+## 6.1. Impacto no etcd
+
+O etcd utiliza quorum baseado na maioria dos membros.
+
+A documentação 4.22 estabelece:
+
+| Quantidade de membros | Quorum necessário | Falhas simultâneas toleradas para manter quorum |
+|---:|---:|---:|
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+
+Em um ambiente de três membros, a perda de um deles ainda permite manter quorum com os dois membros restantes, desde que estejam saudáveis e conectados entre si.
+
+📖 [Restoring etcd quorum for high availability clusters — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-dr_restoring_etcd_quorum_ha)
+
+## 6.2. Impacto esperado nas demais camadas
+
+Considerando que os demais componentes estejam saudáveis e que a falha esteja restrita a um master:
+
+| Componente | Impacto esperado |
+|---|---|
+| Management API | Pode permanecer disponível |
+| etcd do Management Cluster | Mantém quorum |
+| HyperShift Operator | Pode continuar operacional |
+| Hosted Control Planes | Sem impacto direto esperado |
+| Workers KubeVirt | Sem impacto direto esperado |
+| Aplicações | Sem impacto direto esperado |
+| Redundância do Management Cluster | Reduzida |
+
+A preocupação operacional passa a ser a perda de margem para uma segunda falha.
+
+## 6.3. Investigação inicial
+
+No Management Cluster:
+
+```bash
+oc --context=mgmt-01 get nodes
+```
+
+```bash
+oc --context=mgmt-01 get clusteroperators
+```
+
+```bash
+oc --context=mgmt-01 get pods \
+  -n openshift-etcd \
+  -o wide
+```
+
+```bash
+oc --context=mgmt-01 get pods \
+  -n openshift-kube-apiserver \
+  -o wide
+```
+
+O objetivo é determinar:
+
+- Qual servidor falhou.
+- Quais membros permanecem operacionais.
+- Se a API continua acessível.
+- Se existem Operators degradados.
+- Se houve impacto adicional em componentes hospedados.
+
+> **Cuidados em produção:** a documentação alerta que determinadas intervenções simultâneas em mais de uma máquina de control plane podem causar perda de quorum e perda de dados.
+
+📖 [Recovering a degraded etcd Operator — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-cpmso_ts_mhc_etcd_degraded)
+
+---
+
+# 7. Cenário 2 — Perda do quorum do Management Cluster
+
+Agora considere uma falha simultânea de dois dos três masters.
+
+```mermaid
+flowchart TB
+
+    subgraph MGMTCP["Control Plane do Management Cluster"]
+
+        M1["Master 01<br/>Indisponível"]
+
+        M2["Master 02<br/>Indisponível"]
+
+        M3["Master 03<br/>Operacional"]
+
+        M3 --> Q["1 de 3 membros disponíveis"]
+
+        Q --> LOSS["Quorum perdido"]
+
+    end
+
+    LOSS --> API["API administrativa comprometida"]
+
+    API -.-> OPER["Reconciliação dos Operators comprometida"]
+
+    API -.-> SCHED["Novas operações de scheduling comprometidas"]
+
+    style M1 fill:#ffcdd2,stroke:#c62828,color:#111
+    style M2 fill:#ffcdd2,stroke:#c62828,color:#111
+    style LOSS fill:#ef9a9a,stroke:#b71c1c,color:#111
+```
+
+A perda de quorum compromete o funcionamento da API do OpenShift e as operações que dependem de leitura e escrita consistentes no etcd.
+
+A documentação de recuperação de quorum identifica a restauração do acesso de leitura e escrita à API como resultado do procedimento de recuperação.
+
+## 7.1. O que acontece com os Hosted Clusters?
+
+A matriz oficial de HCP 4.22 indica que a falha do control plane do Management Cluster pode preservar:
+
+- A disponibilidade da API dos Hosted Control Planes.
+- A disponibilidade do data plane dos Hosted Clusters.
+
+Para interpretar esse comportamento, considere que o Hosted Cluster possui componentes próprios de API e estado.
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        subgraph MGTCP["Control Plane administrativo indisponível"]
+
+            MAPI["API Management Cluster"]
+
+            METCD["etcd Management Cluster"]
+
+        end
+
+        subgraph WORKERS["Servidores físicos ainda operacionais"]
+
+            subgraph HCPA["Hosted Control Plane A"]
+
+                APIA["API Server A"]
+
+                ETCDA["etcd A"]
+
+                APIA <--> ETCDA
+
+            end
+
+            subgraph HCPB["Hosted Control Plane B"]
+
+                APIB["API Server B"]
+
+                ETCDB["etcd B"]
+
+                APIB <--> ETCDB
+
+            end
+
+            VMA["VMs Workers A"]
+
+            VMB["VMs Workers B"]
+
+            APIA <--> VMA
+
+            APIB <--> VMB
+
+        end
+
+    end
+
+    style MGTCP fill:#ffcdd2,stroke:#c62828,color:#111
+    style WORKERS fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+O cenário pressupõe que:
+
+- Os servidores que executam os pods dos Hosted Control Planes continuam funcionando.
+- Os respectivos volumes de etcd permanecem acessíveis.
+- A infraestrutura de rede permanece operacional.
+- Os endpoints de publicação permanecem funcionais.
+- As máquinas virtuais continuam executando em seus hosts físicos.
+
+## 7.2. Quais operações ficam comprometidas?
+
+Mesmo que os Hosted Clusters permaneçam disponíveis, parte da capacidade administrativa depende da API do Management Cluster.
+
+Como análise operacional das dependências:
+
+| Operação | Impacto esperado durante a perda da API administrativa |
+|---|---|
+| Consultar `HostedCluster` | Comprometida |
+| Consultar `HostedControlPlane` | Comprometida |
+| Alterar `NodePool` | Comprometida |
+| Criar Hosted Cluster | Comprometida |
+| Criar novas VMs pela API | Comprometida |
+| Administrar VMs via console do Management Cluster | Comprometida |
+| Realizar atualização pelo HyperShift | Comprometida |
+| Acessar API de um Hosted Cluster ainda operacional | Possível |
+| Consultar pods de um Hosted Cluster operacional | Possível |
+| Utilizar aplicações existentes | Possível, conforme dependências |
+
+## 7.3. O Hosted Cluster pode continuar aceitando novas aplicações?
+
+Se o Hosted Control Plane, seu etcd, seus componentes de scheduling e seus workers continuarem operacionais, operações internas do Hosted Cluster podem permanecer disponíveis.
+
+Entretanto, existe uma distinção importante entre:
+
+- Criar um pod utilizando capacidade já existente.
+- Criar uma nova VM para aumentar a capacidade do Hosted Cluster.
+
+A segunda operação depende da infraestrutura administrativa do Management Cluster.
+
+Da mesma forma, um novo workload que precise provisionar armazenamento por meio de componentes dependentes do Management Cluster poderá enfrentar problemas adicionais.
+
+A documentação geral de HA não garante individualmente o funcionamento de todas essas operações durante uma indisponibilidade prolongada.
+
+> **A conclusão para produção é que a continuidade das aplicações existentes pode coexistir com a perda da capacidade de expansão e recuperação da infraestrutura.**
+
+---
+
+# 8. Cenário 3 — Indisponibilidade do HyperShift Operator
+
+Considere agora que:
+
+- A API do Management Cluster está saudável.
+- O etcd está operacional.
+- O OpenShift Virtualization está funcional.
+- Os Hosted Control Planes estão executando.
+- O HyperShift Operator apresenta falha.
+
+```mermaid
+flowchart TB
+
+    MCE["Multicluster Engine"]
+
+    HO["HyperShift Operator<br/>Indisponível"]
+
+    MCE --> HO
+
+    subgraph A["Hosted Cluster A"]
+
+        CPOA["Control Plane Operator A"]
+
+        CPA["Control Plane A"]
+
+        WKA["Workers A"]
+
+        CPOA --> CPA
+        CPA --> WKA
+
+    end
+
+    subgraph B["Hosted Cluster B"]
+
+        CPOB["Control Plane Operator B"]
+
+        CPB["Control Plane B"]
+
+        WKB["Workers B"]
+
+        CPOB --> CPB
+        CPB --> WKB
+
+    end
+
+    HO -.-> A
+    HO -.-> B
+
+    style HO fill:#ffcdd2,stroke:#c62828,color:#111
+    style A fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style B fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+Como vimos na Aula 2, o HyperShift Operator gerencia o ciclo de vida dos Hosted Clusters.
+
+O Control Plane Operator participa da operação dos componentes de cada control plane hospedado.
+
+Essa separação permite identificar diferentes escopos de impacto.
+
+## 8.1. Impactos potenciais
+
+| Funcionalidade | Impacto potencial |
+|---|---|
+| Reconciliação de HostedCluster | Comprometida |
+| Criação de Hosted Clusters | Comprometida |
+| Alterações de configuração | Podem não ser reconciliadas |
+| Alterações de versão | Podem ficar pendentes |
+| Provisionamento de workers | Pode ser comprometido |
+| VMs existentes | Não há evidência de desligamento automático causado apenas pela falha do HO |
+| Control planes existentes | Podem permanecer executando |
+| Aplicações existentes | Podem continuar operacionais |
+
+Essa tabela representa uma análise da separação de responsabilidades dos Operators. A documentação consultada não estabelece garantias específicas para todos os modos de falha do processo do HyperShift Operator.
+
+## 8.2. Investigação inicial
+
+```bash
+oc --context=mgmt-01 get deployments -A \
+  | grep -i hypershift
+```
+
+```bash
+oc --context=mgmt-01 get pods -A \
+  | grep -i hypershift
+```
+
+```bash
+oc --context=mgmt-01 get hostedclusters -A
+```
+
+```bash
+oc --context=mgmt-01 get nodepools -A
+```
+
+Depois de identificar o Deployment correspondente:
+
+```bash
+oc --context=mgmt-01 logs \
+  -n <namespace> \
+  deployment/<deployment> \
+  --all-containers=true \
+  --tail=200
+```
+
+O objetivo é correlacionar a saúde do Operator com o estado da reconciliação dos diferentes Hosted Clusters.
+
+📖 [Versioning for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2)
+
+---
+
+# 9. Cenário 4 — Falha de um servidor físico que executa VMs
+
+Este é um dos cenários mais importantes para quem está migrando de VMware para OpenShift Virtualization.
+
+Considere três servidores físicos.
+
+```mermaid
+flowchart TB
+
+    subgraph BM1["Servidor físico BM-01"]
+
+        A1["Worker A1"]
+
+        B1["Worker B1"]
+
+        C1["Worker C1"]
+
+    end
+
+    subgraph BM2["Servidor físico BM-02"]
+
+        A2["Worker A2"]
+
+        B2["Worker B2"]
+
+        C2["Worker C2"]
+
+    end
+
+    subgraph BM3["Servidor físico BM-03"]
+
+        A3["Worker A3"]
+
+        B3["Worker B3"]
+
+        C3["Worker C3"]
+
+    end
+
+    FAILURE["Falha elétrica"] --> BM1
+
+    style BM1 fill:#ffcdd2,stroke:#c62828,color:#111
+    style FAILURE fill:#c62828,stroke:#c62828,color:#fff
+```
+
+O servidor `BM-01` perde energia abruptamente.
+
+Nesse cenário, as máquinas virtuais que estavam sendo executadas nele perdem sua capacidade de execução naquele servidor.
+
+Consequentemente:
+
+| Hosted Cluster | Impacto inicial |
+|---|---|
+| Cluster A | Perda do worker A1 |
+| Cluster B | Perda do worker B1 |
+| Cluster C | Perda do worker C1 |
+
+Uma única falha física afeta três clusters diferentes.
+
+---
+
+## 9.1. As VMs serão reiniciadas automaticamente em outro servidor?
+
+**Por padrão, não.**
+
+Essa é uma informação explícita da documentação do Red Hat OpenShift Virtualization 4.22.
+
+A Red Hat estabelece que, por padrão, as máquinas virtuais não são automaticamente recuperadas em outros nodes disponíveis quando um node falha.
+
+Para reduzir a indisponibilidade e permitir recuperação automática, a documentação recomenda:
+
+1. Configurar uma estratégia de execução apropriada para as VMs.
+2. Instalar e configurar o Node Health Check Operator.
+3. Configurar um mecanismo de remediação.
+4. Garantir capacidade suficiente nos demais nodes.
+
+Sem os mecanismos de monitoramento e remediação, as VMs podem permanecer indisponíveis até que o servidor original seja recuperado.
+
+📖 [Node health monitoring for protection of virtual machines — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_recommended_node_practices)
+
+---
+
+## 9.2. Comparação com VMware HA
+
+Para quem possui experiência com VMware, essa é uma diferença operacional relevante.
+
+| Funcionalidade | VMware | OpenShift Virtualization |
+|---|---|---|
+| Monitoramento de hosts | Infraestrutura VMware HA | Node Health Check Operator |
+| Recuperação após falha física | Conforme configuração do vSphere HA | Requer política e remediação apropriadas |
+| Migração planejada | vMotion | Live Migration |
+| Isolamento de host com falha | Mecanismos de HA da infraestrutura | Remediation e fencing |
+| Reinicialização de VMs | Conforme políticas VMware | RunStrategy e mecanismos de recuperação |
+| Capacidade de recuperação | Capacidade disponível nos hosts | Capacidade disponível nos nodes |
+
+A comparação é funcional. Os mecanismos de implementação e as garantias de disponibilidade são diferentes.
+
+> **Instalar o OpenShift Virtualization e criar VMs não significa que a infraestrutura já possui uma solução completa de recuperação automática equivalente à configuração de HA que você utilizava no VMware.**
+
+---
+
+# 10. Node Health Check e mecanismos de remediação
+
+Para compreender a recuperação de uma VM após falha física, precisamos introduzir três componentes.
+
+- Node Health Check Operator — NHC.
+- Self Node Remediation — SNR.
+- Fence Agents Remediation — FAR.
+
+## 10.1. Arquitetura de recuperação
+
+```mermaid
+flowchart TB
+
+    NODE["Servidor físico"]
+
+    FAILURE["Falha ou perda de conectividade"]
+
+    HEALTH["Node Health Check Operator"]
+
+    POLICY["Condições e duração da falha"]
+
+    REM["Remediation Operator"]
+
+    SNR["Self Node Remediation"]
+
+    FAR["Fence Agents Remediation"]
+
+    RECOVERY["Recuperação das VMs em capacidade disponível"]
+
+    FAILURE --> NODE
+
+    NODE -.-> HEALTH
+
+    HEALTH --> POLICY
+
+    POLICY --> REM
+
+    REM --> SNR
+
+    REM --> FAR
+
+    SNR --> RECOVERY
+
+    FAR --> RECOVERY
+
+    style FAILURE fill:#ffcdd2,stroke:#c62828,color:#111
+    style RECOVERY fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+O diagrama representa as alternativas de remediação. A escolha depende das características da infraestrutura.
+
+---
+
+## 10.2. Node Health Check Operator
+
+O NHC monitora alterações no estado dos nodes e permite acionar ações de remediação automática.
+
+A documentação esclarece que as ações são iniciadas depois que as condições monitoradas permanecem no estado configurado durante o período definido em:
+
+```yaml
+spec:
+  unhealthyConditions:
+    - duration: <duracao-configurada>
+```
+
+Esse é um fragmento estrutural, sem os demais campos necessários para aplicação.
+
+O tempo de detecção depende da configuração das condições monitoradas.
+
+Consequentemente, o tempo de recuperação de uma VM inclui mais fatores além do tempo necessário para inicializar seu sistema operacional.
+
+---
+
+## 10.3. Self Node Remediation — SNR
+
+O SNR é recomendado para cenários nos quais:
+
+- O node não possui uma interface de gerenciamento.
+- A interface de gerenciamento pode ficar inacessível.
+- Não existe dependência de um BMC para executar o mecanismo de remediação.
+
+Existe uma restrição importante na documentação 4.22.
+
+> **A Red Hat orienta não utilizar Self Node Remediation com armazenamento hiperconvergente.**
+
+A justificativa é que a indisponibilidade da API pode provocar ações de remediação que afetem negativamente os domínios de proteção do armazenamento hiperconvergente.
+
+Esse detalhe será extremamente importante se adotarmos uma arquitetura com armazenamento hiperconvergente nos mesmos servidores responsáveis pela virtualização.
+
+---
+
+## 10.4. Fence Agents Remediation — FAR
+
+O FAR utiliza a infraestrutura de gerenciamento do servidor, como o BMC, para realizar a remediação.
+
+A documentação o identifica como a opção de recuperação mais rápida entre os mecanismos recomendados para esse contexto.
+
+Seu funcionamento exige que a interface de gerenciamento esteja acessível pela rede de pods Kubernetes.
+
+```mermaid
+flowchart LR
+
+    NHC["Node Health Check"]
+
+    FAR["Fence Agents Remediation"]
+
+    NET["Rede de gerenciamento"]
+
+    BMC["BMC do servidor"]
+
+    HOST["Servidor físico"]
+
+    NHC --> FAR
+
+    FAR --> NET
+
+    NET --> BMC
+
+    BMC --> HOST
+```
+
+Essa arquitetura tem uma consequência direta para o planejamento da rede bare metal.
+
+A rede de gerenciamento dos servidores precisa ser considerada também no desenho dos mecanismos de recuperação.
+
+A existência de um BMC acessível pelo notebook do administrador não comprova que a rede dos pods responsáveis pela remediação consiga alcançá-lo.
+
+### Requisito para armazenamento hiperconvergente
+
+A documentação estabelece que, para configurações hiperconvergentes, deve ser utilizado o FAR.
+
+Também orienta configurar o parâmetro `minHealthy` do Node Health Check com o número total de nodes menos um, dentro do contexto de proteção descrito.
+
+Por exemplo, considerando um conjunto monitorado de seis nodes:
+
+```text
+Total de nodes: 6
+minHealthy:     5
+```
+
+A finalidade é evitar remediações simultâneas de múltiplos workers dentro do mesmo domínio relevante de armazenamento e replicação.
+
+📖 [Node remediation strategies for OpenShift Virtualization — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_node_remediation_strategies)
+
+---
+
+# 11. RunStrategy das máquinas virtuais
+
+Outro elemento necessário para compreender a recuperação de VMs é a configuração `runStrategy`.
+
+A documentação do OpenShift Virtualization 4.22 recomenda a estratégia:
+
+```yaml
+spec:
+  runStrategy: Always
+```
+
+Essa configuração permite que a VM seja recuperada em outros nodes disponíveis dentro do modelo de recuperação documentado.
+
+Entretanto, a estratégia de execução precisa estar acompanhada dos mecanismos de monitoramento, remediação e capacidade disponível.
+
+## 11.1. Como inspecionar as VMs existentes
+
+No Management Cluster:
+
+```bash
+oc --context=mgmt-01 get virtualmachines -A
+```
+
+Para visualizar as estratégias registradas:
+
+```bash
+oc --context=mgmt-01 get virtualmachines -A \
+  -o custom-columns='NAMESPACE:.metadata.namespace,VM:.metadata.name,RUNSTRATEGY:.spec.runStrategy'
+```
+
+Exemplo ilustrativo:
+
+```text
+NAMESPACE        VM                 RUNSTRATEGY
+clusters-prod    prod-worker-01     Always
+clusters-prod    prod-worker-02     Always
+clusters-hml     hml-worker-01      Always
+```
+
+Para inspecionar uma máquina específica:
+
+```bash
+oc --context=mgmt-01 get virtualmachine <nome-vm> \
+  -n <namespace> \
+  -o yaml
+```
+
+> **Atenção para VMs gerenciadas pelo HyperShift:** a recomendação de `runStrategy: Always` vem da documentação geral de virtualização. Não devemos editar diretamente as VMs dos NodePools sem confirmar como essa configuração é controlada pelo mecanismo de provisionamento do HyperShift e quais alterações são suportadas.
+
+As referências desta aula não estabelecem o valor padrão de `runStrategy` para todas as VMs criadas pelos NodePools KubeVirt.
+
+---
+
+# 12. Falha inesperada versus manutenção planejada
+
+Uma das distinções mais importantes na operação da plataforma é a diferença entre migração e recuperação.
+
+## 12.1. Manutenção planejada
+
+O servidor físico continua operacional.
+
+É possível transferir a execução de uma VM para outro node antes de desligar o servidor.
+
+```mermaid
+sequenceDiagram
+
+    participant ADM as Administrador
+    participant SRC as Servidor físico de origem
+    participant VM as VM Worker
+    participant DST as Servidor físico de destino
+
+    ADM->>SRC: Inicia manutenção planejada
+
+    SRC->>DST: Inicia Live Migration
+
+    VM->>DST: Transferência da execução
+
+    DST-->>ADM: VM operacional no destino
+
+    ADM->>SRC: Prossegue com manutenção
+```
+
+## 12.2. Falha inesperada
+
+O servidor deixa de executar a VM abruptamente.
+
+```mermaid
+sequenceDiagram
+
+    participant SRC as Servidor físico de origem
+    participant NHC as Node Health Check
+    participant REM as Remediation Operator
+    participant DST as Servidor físico de destino
+    participant HC as Hosted Cluster
+
+    SRC--xNHC: Falha física
+
+    NHC->>NHC: Detecta condição de falha
+
+    NHC->>REM: Solicita remediação
+
+    REM->>SRC: Executa mecanismo de isolamento
+
+    REM-->>DST: Possibilita recuperação
+
+    DST->>DST: Inicialização da VM
+
+    DST->>HC: Worker retorna à operação
+```
+
+O segundo diagrama descreve uma sequência funcional simplificada. A recuperação efetiva depende da estratégia configurada, do acesso ao armazenamento e dos componentes disponíveis.
+
+## 12.3. Comparação
+
+| Característica | Live Migration | Recuperação após falha |
+|---|---|---|
+| Servidor de origem operacional | Necessário | Pode estar indisponível |
+| Preservação da execução da VM | Objetivo da migração | Não deve ser presumida |
+| Inicialização do sistema operacional | Normalmente evitada | Pode ser necessária |
+| Dependência de detecção de falha | Não | Sim |
+| Dependência de remediação | Não no fluxo normal de migração | Pode ser necessária |
+| Interrupção dos workloads | Pode ser evitada | Pode ocorrer |
+| Necessidade de capacidade alternativa | Sim | Sim |
+
+Uma VM cujo host perdeu energia não pode ser live migrated a partir daquele host.
+
+Essa diferença precisa orientar tanto os procedimentos de manutenção quanto o planejamento de disaster recovery.
+
+---
+
+# 13. Live Migration dos workers KubeVirt
+
+A documentação específica de HCP sobre OpenShift Virtualization 4.22 estabelece que as VMs dos Hosted Clusters podem ser automaticamente migradas durante atualizações e manutenções do Management Cluster.
+
+O objetivo é preservar a disponibilidade dos workloads.
+
+## 13.1. Requisitos de armazenamento
+
+A documentação informa que a Live Migration é habilitada por padrão quando as VMs utilizam armazenamento `ReadWriteMany` — RWX — para:
+
+- O volume raiz da máquina virtual.
+- As StorageClasses mapeadas ao provider `kubevirt-csi`.
+
+Esse requisito possui impacto direto no planejamento de armazenamento da plataforma.
+
+```mermaid
+flowchart TB
+
+    subgraph SRC["Servidor físico de origem"]
+
+        VM1["VM Worker em execução"]
+
+    end
+
+    subgraph DST["Servidor físico de destino"]
+
+        VM2["Execução após migração"]
+
+    end
+
+    STORAGE["Armazenamento compartilhado RWX"]
+
+    VM1 --> STORAGE
+    VM2 --> STORAGE
+
+    VM1 -.->|"Live Migration"| VM2
+
+    style STORAGE fill:#e3f2fd,stroke:#1565c0,color:#111
+```
+
+A documentação de pré-requisitos também estabelece a utilização de OVN-Kubernetes para suporte à Live Migration dos nodes nessa arquitetura.
+
+## 13.2. Como verificar se um NodePool suporta Live Migration
+
+A Red Hat disponibiliza uma condição específica no recurso NodePool:
+
+```text
+KubeVirtNodesLiveMigratable
+```
+
+Essa condição permite verificar se as VMs daquele conjunto podem ser migradas.
+
+```bash
+oc --context=mgmt-01 get nodepool general \
+  -n clusters \
+  -o jsonpath='{range .status.conditions[?(@.type=="KubeVirtNodesLiveMigratable")]}{.status}{"\n"}{.reason}{"\n"}{.message}{"\n"}{end}'
+```
+
+Exemplo de resultado indicando problema:
+
+```text
+False
+DisksNotLiveMigratable
+3 of 3 machines are not live migratable
+```
+
+A documentação registra exemplos nos quais as máquinas não podem ser migradas porque os PVCs utilizados pelos discos não são compartilhados.
+
+Para visualizar todas as condições:
+
+```bash
+oc --context=mgmt-01 get nodepool general \
+  -n clusters \
+  -o yaml
+```
+
+## 13.3. Por que isso deve ser verificado antes de um upgrade?
+
+Imagine que você possui:
+
+- 10 Hosted Clusters.
+- 30 NodePools.
+- 120 máquinas virtuais.
+
+Se um conjunto de workers não permitir Live Migration, a manutenção do servidor físico poderá ter consequências diferentes para aquele grupo.
+
+Por isso, a análise de migrabilidade deve ser realizada antes de:
+
+- Atualizações do Management Cluster.
+- Atualizações do OpenShift Virtualization.
+- Manutenções de firmware.
+- Substituições de hardware.
+- Reinicializações de servidores.
+- Operações de manutenção de rede e armazenamento.
+
+📖 [Live migration for compute nodes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_live_migration)
+
+📖 [Prerequisites to deploy hosted control planes on OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)
+
+---
+
+# 14. Cenário 5 — Falha de um servidor que hospeda control planes e VMs
+
+Esse cenário demonstra a importância de considerar o posicionamento de workloads do Management Cluster.
+
+Considere um servidor físico hospedando simultaneamente:
+
+- Um componente do Hosted Control Plane A.
+- Um membro de etcd do Hosted Cluster B.
+- Dois workers virtuais do Hosted Cluster A.
+- Um worker virtual do Hosted Cluster C.
+
+```mermaid
+flowchart TB
+
+    FAILURE["Falha física"]
+
+    subgraph BM["Servidor BM-04"]
+
+        APIA["Componente do API Server A"]
+
+        ETCDB["Membro etcd B"]
+
+        VMA1["Worker VM A1"]
+
+        VMA2["Worker VM A2"]
+
+        VMC1["Worker VM C1"]
+
+    end
+
+    FAILURE --> BM
+
+    APIA -.-> A["Hosted Cluster A"]
+
+    VMA1 -.-> A
+
+    VMA2 -.-> A
+
+    ETCDB -.-> B["Hosted Cluster B"]
+
+    VMC1 -.-> C["Hosted Cluster C"]
+
+    style BM fill:#ffebee,stroke:#c62828,color:#111
+```
+
+O evento físico possui impactos diferentes em cada cluster.
+
+| Hosted Cluster | Impacto inicial |
+|---|---|
+| Cluster A | Perda de capacidade de controle e computação |
+| Cluster B | Redução da redundância do etcd |
+| Cluster C | Perda de um worker |
+
+A severidade dependerá de fatores como:
+
+- Quantidade de réplicas dos componentes.
+- Distribuição de componentes entre hosts.
+- Disponibilidade dos volumes.
+- Capacidade computacional remanescente.
+- Redundância das aplicações.
+- Existência de remediação automática.
+
+Esse exemplo mostra como uma falha pode atingir simultaneamente os dois lados de um mesmo Hosted Cluster.
+
+---
+
+# 15. Cenário 6 — Indisponibilidade do control plane de um Hosted Cluster
+
+Agora considere que o Management Cluster continua saudável, mas o Hosted Control Plane de produção apresenta uma falha.
+
+```mermaid
+flowchart TB
+
+    MGMT["Management Cluster operacional"]
+
+    subgraph A["Hosted Cluster A"]
+
+        CPA["Control Plane A<br/>Indisponível"]
+
+        VMA["VMs Workers A<br/>Executando"]
+
+        APPA["Aplicações A"]
+
+        VMA --> APPA
+
+    end
+
+    subgraph B["Hosted Cluster B"]
+
+        CPB["Control Plane B<br/>Operacional"]
+
+        VMB["VMs Workers B"]
+
+        APPB["Aplicações B"]
+
+        CPB --> VMB
+        VMB --> APPB
+
+    end
+
+    MGMT --> A
+    MGMT --> B
+
+    style CPA fill:#ffcdd2,stroke:#c62828,color:#111
+    style CPB fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+A falha pode estar relacionada a:
+
+- API Server.
+- etcd.
+- Infraestrutura de publicação.
+- Control Plane Operator.
+- Armazenamento.
+- Rede.
+- Componentes de conectividade.
+
+## 15.1. Impactos potenciais
+
+| Funcionalidade | Impacto |
+|---|---|
+| `oc get nodes` no cluster afetado | Comprometido se a API estiver indisponível |
+| `oc get pods` | Comprometido |
+| `oc logs` | Comprometido |
+| `oc exec` | Comprometido |
+| Alterações de Deployments | Comprometidas |
+| Novas decisões de scheduling | Comprometidas |
+| Workers virtuais existentes | Podem continuar executando |
+| Aplicações existentes | Podem continuar atendendo |
+| Demais Hosted Clusters | Podem permanecer operacionais |
+
+A disponibilidade das aplicações dependerá da continuidade dos workers e das demais dependências.
+
+## 15.2. O maior risco durante esse incidente
+
+Uma aplicação pode continuar respondendo inicialmente e perder disponibilidade posteriormente.
+
+Considere:
+
+```text
+10:00 — Control plane fica indisponível.
+10:05 — Aplicação continua respondendo.
+10:15 — Um worker apresenta falha.
+10:16 — Capacidade de recuperação de workloads está comprometida.
+10:20 — Aplicação perde parte significativa das réplicas.
+```
+
+Essa linha do tempo é um exemplo hipotético.
+
+Ela representa o risco de uma segunda falha durante um período em que os mecanismos de gerenciamento e reconciliação estão prejudicados.
+
+---
+
+# 16. Cenário 7 — Perda do armazenamento compartilhado
+
+O armazenamento pode ser um dos maiores domínios de falha compartilhados da plataforma.
+
+Como vimos anteriormente, a documentação de HCP sobre OpenShift Virtualization estabelece que, na ausência de configuração avançada, a StorageClass padrão é utilizada para:
+
+- Imagens das máquinas virtuais KubeVirt.
+- Mapeamento do KubeVirt CSI.
+- Volumes de etcd dos Hosted Control Planes.
+
+```mermaid
+flowchart TB
+
+    STORAGE["Backend de armazenamento compartilhado"]
+
+    SC["StorageClass padrão"]
+
+    STORAGE --> SC
+
+    SC --> ETCD["Volumes etcd<br/>Hosted Clusters"]
+
+    SC --> VM["Discos das VMs Workers"]
+
+    SC --> CSI["KubeVirt CSI"]
+
+    CSI --> PVC["PVCs das aplicações"]
+
+    ETCD --> CP["Disponibilidade das APIs"]
+
+    VM --> NODE["Disponibilidade dos workers"]
+
+    PVC --> APPS["Disponibilidade das aplicações"]
+
+    style STORAGE fill:#ffebee,stroke:#c62828,color:#111
+```
+
+📖 [Storage for hosted control planes on OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2)
+
+## 16.1. Impacto potencial por consumidor
+
+| Consumidor | Consequência potencial da perda de storage |
+|---|---|
+| etcd dos Hosted Clusters | Comprometimento das APIs e do estado dos clusters |
+| Disco raiz das VMs | Problemas de execução, inicialização ou recuperação |
+| PVCs das aplicações | Indisponibilidade ou falhas de acesso aos dados |
+| Provisionamento de novas VMs | Falha na disponibilização de volumes |
+| Live Migration | Comprometimento da mobilidade das VMs |
+
+O comportamento exato durante uma falha de I/O depende da solução de armazenamento, do CSI e da configuração dos volumes.
+
+Não existe uma resposta universal que permita afirmar que todas as VMs serão imediatamente desligadas ou permanecerão operacionais após a perda do backend.
+
+## 16.2. Falha compartilhada de storage externo
+
+Mesmo que os servidores físicos estejam distribuídos entre vários racks, todos os workloads podem depender do mesmo storage externo.
+
+Nesse caso, a distribuição física de computação não elimina o risco de indisponibilidade compartilhada do armazenamento.
+
+## 16.3. Falha de storage hiperconvergente
+
+Quando os mesmos servidores fornecem computação e armazenamento, uma falha física pode remover simultaneamente:
+
+- CPU.
+- Memória.
+- Máquinas virtuais.
+- Componentes de control planes.
+- Capacidade de armazenamento.
+- Parte da redundância dos dados.
+
+Esse é um dos motivos pelos quais a documentação estabelece cuidados específicos para a remediação automática em ambientes hiperconvergentes.
+
+> **Para o planejamento de produção, a escolha do mecanismo de remediação deve considerar a arquitetura física do armazenamento desde o início.**
+
+---
+
+# 17. Cenário 8 — Falha de conectividade de rede
+
+Uma falha de rede pode produzir sintomas semelhantes aos de uma falha física.
+
+Imagine um servidor que continua ligado e executando suas VMs, mas perde a conectividade com parte da infraestrutura.
+
+```mermaid
+flowchart LR
+
+    subgraph MGMT["Management Cluster"]
+
+        API["API Management Cluster"]
+
+        HCP["Hosted Control Planes"]
+
+        NHC["Node Health Check"]
+
+    end
+
+    PARTITION["Partição de rede"]
+
+    subgraph HOST["Servidor físico isolado"]
+
+        VM1["Worker A1"]
+
+        VM2["Worker B1"]
+
+        VM3["Worker C1"]
+
+    end
+
+    MGMT --- PARTITION
+
+    PARTITION -.- HOST
+
+    style PARTITION fill:#ffcdd2,stroke:#c62828,color:#111
+```
+
+## 17.1. O servidor pode continuar executando as VMs?
+
+A perda de conectividade não demonstra, por si só, que o servidor perdeu energia ou deixou de executar processos.
+
+Essa diferença é fundamental para a segurança das operações de recuperação.
+
+| Situação | Servidor pode continuar executando VMs? |
+|---|---|
+| Perda completa de energia | Não |
+| Falha total do hardware | Não, dependendo da falha |
+| Falha de uma interface de rede | Sim |
+| Falha de switch | Sim |
+| Perda de acesso à API | Sim |
+| Partição de rede | Sim |
+
+## 17.2. Risco de recuperação simultânea
+
+Considere uma VM que permanece em execução em um servidor isolado.
+
+Se uma recuperação inadequada permitir o início de outra instância utilizando os mesmos recursos persistentes, existe o risco de condições concorrentes de acesso aos dados.
+
+A preocupação operacional é assegurar que o servidor anterior esteja adequadamente isolado antes de recuperar workloads que dependem de exclusividade de execução ou armazenamento.
+
+É justamente nesse contexto que os mecanismos de fencing e remediação assumem importância.
+
+## 17.3. Falha do Konnectivity
+
+Relembrando a aula anterior, existe uma condição específica para investigar a capacidade do control plane de alcançar o data plane:
+
+```text
+DataPlaneConnectionAvailable
+```
+
+A indisponibilidade dessa comunicação pode afetar operações administrativas mesmo quando os workers continuam executando suas aplicações.
+
+| Operação | Comportamento possível |
+|---|---|
+| `oc get pods` | Funciona |
+| `oc get nodes` | Funciona |
+| `oc logs` | Falha |
+| `oc exec` | Falha |
+| `oc port-forward` | Falha |
+| Tráfego da aplicação | Pode permanecer operacional |
+
+A documentação orienta verificar os agents, o servidor Konnectivity, as NetworkPolicies e as regras de firewall.
+
+📖 [Troubleshooting connectivity from the control plane to the data plane — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_ts_connect_data_plane)
+
+---
+
+# 18. Cenário 9 — Perda de um rack ou Availability Zone
+
+A matriz de disponibilidade de HCP indica que a perda de uma Availability Zone pode preservar a disponibilidade do control plane e do data plane.
+
+Para interpretar essa capacidade no ambiente bare metal, precisamos analisar como os recursos estão distribuídos fisicamente.
+
+## 18.1. Distribuição inadequada
+
+Considere três masters localizados no mesmo rack.
+
+```mermaid
+flowchart TB
+
+    subgraph R1["Rack 01"]
+
+        M1["Master 01"]
+
+        M2["Master 02"]
+
+        M3["Master 03"]
+
+        W1["Worker físico 01"]
+
+    end
+
+    subgraph R2["Rack 02"]
+
+        W2["Worker físico 02"]
+
+        W3["Worker físico 03"]
+
+    end
+
+    subgraph R3["Rack 03"]
+
+        W4["Worker físico 04"]
+
+        W5["Worker físico 05"]
+
+    end
+
+    FAILURE["Falha elétrica do Rack 01"] --> R1
+
+    style R1 fill:#ffcdd2,stroke:#c62828,color:#111
+```
+
+Embora existam três masters, todos pertencem ao mesmo domínio de falha elétrica.
+
+A perda do rack representa a perda simultânea dos três.
+
+## 18.2. Distribuição mais resiliente
+
+```mermaid
+flowchart TB
+
+    subgraph R1["Rack 01"]
+
+        M1["Master 01"]
+
+        W1["Worker físico 01"]
+
+        W2["Worker físico 02"]
+
+        A1["Worker virtual A1"]
+
+    end
+
+    subgraph R2["Rack 02"]
+
+        M2["Master 02"]
+
+        W3["Worker físico 03"]
+
+        W4["Worker físico 04"]
+
+        A2["Worker virtual A2"]
+
+    end
+
+    subgraph R3["Rack 03"]
+
+        M3["Master 03"]
+
+        W5["Worker físico 05"]
+
+        W6["Worker físico 06"]
+
+        A3["Worker virtual A3"]
+
+    end
+
+    style R1 fill:#e3f2fd,stroke:#1565c0,color:#111
+    style R2 fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style R3 fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+Esse desenho ilustrativo distribui os masters e os workers virtuais entre três racks.
+
+Para que essa distribuição realmente produza os benefícios desejados, também precisamos avaliar:
+
+- Alimentação elétrica independente.
+- Redundância de switches.
+- Caminhos de acesso ao storage.
+- Independência dos domínios de replicação.
+- Distribuição dos componentes de control plane.
+- Capacidade restante após a perda de um rack.
+
+Um rack pode ser utilizado como referência para representar um domínio físico de falha. Isso não significa automaticamente que ele esteja configurado como uma Availability Zone reconhecida pelos componentes da plataforma.
+
+## 18.3. Distribuição das VMs dos NodePools
+
+A documentação do OpenShift 4.22 alerta explicitamente que VMs de um mesmo NodePool podem ser posicionadas no mesmo node físico.
+
+Ela apresenta a utilização de:
+
+- `topologySpreadConstraint`.
+- Kube Descheduler Operator.
+- Perfil `SoftTopologyAndDuplicates`.
+- Perfil `KubeVirtRelieveAndMigrate`.
+
+Esses mecanismos ajudam a manter uma distribuição mais adequada das VMs entre os nodes.
+
+📖 [Spreading node pool VMs by using topologySpreadConstraint — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_topology_spread_constraint)
+
+---
+
+# 19. Os três níveis de alta disponibilidade das aplicações
+
+Nesta arquitetura, a disponibilidade de uma aplicação deve ser analisada em três níveis simultaneamente.
+
+## 19.1. Primeiro nível — Aplicação
+
+A aplicação possui três réplicas distribuídas entre diferentes workers.
+
+```mermaid
+flowchart LR
+
+    APP["Deployment<br/>3 réplicas"]
+
+    APP --> P1["Pod 01"]
+
+    APP --> P2["Pod 02"]
+
+    APP --> P3["Pod 03"]
+
+    P1 --> W1["Worker VM 01"]
+
+    P2 --> W2["Worker VM 02"]
+
+    P3 --> W3["Worker VM 03"]
+```
+
+## 19.2. Segundo nível — Virtualização
+
+Os workers virtuais precisam estar distribuídos entre servidores físicos distintos.
+
+```mermaid
+flowchart LR
+
+    W1["Worker VM 01"] --> BM1["Bare Metal 01"]
+
+    W2["Worker VM 02"] --> BM2["Bare Metal 02"]
+
+    W3["Worker VM 03"] --> BM3["Bare Metal 03"]
+```
+
+## 19.3. Terceiro nível — Infraestrutura física
+
+Os servidores precisam estar distribuídos de forma coerente com os domínios físicos de falha.
+
+```mermaid
+flowchart LR
+
+    BM1["Bare Metal 01"] --> R1["Rack 01"]
+
+    BM2["Bare Metal 02"] --> R2["Rack 02"]
+
+    BM3["Bare Metal 03"] --> R3["Rack 03"]
+```
+
+## 19.4. Visão consolidada
+
+| Réplica | Worker virtual | Servidor físico | Rack |
+|---|---|---|---|
+| Pod 01 | VM 01 | BM 01 | Rack 01 |
+| Pod 02 | VM 02 | BM 02 | Rack 02 |
+| Pod 03 | VM 03 | BM 03 | Rack 03 |
+
+Essa distribuição reduz a concentração das réplicas em um mesmo domínio físico.
+
+Entretanto, se todas utilizarem um serviço de armazenamento indisponível ou uma infraestrutura de rede comum sem redundância, ainda haverá pontos compartilhados de falha.
+
+**A disponibilidade de uma aplicação precisa ser avaliada desde o pod até suas dependências físicas e persistentes.**
+
+---
+
+# 20. Cenário 10 — Indisponibilidade completa do Management Cluster
+
+Agora chegamos ao cenário mais crítico.
+
+Precisamos distinguir diferentes significados de indisponibilidade completa.
+
+## 20.1. Situação A — Perda completa do control plane administrativo
+
+Os três masters estão indisponíveis, mas os servidores físicos de computação continuam operacionais.
+
+```mermaid
+flowchart TB
+
+    subgraph CONTROL["Control Plane Management Cluster"]
+
+        M1["Master 01 OFF"]
+
+        M2["Master 02 OFF"]
+
+        M3["Master 03 OFF"]
+
+    end
+
+    subgraph COMPUTE["Infraestrutura de computação operacional"]
+
+        HCP["Hosted Control Planes"]
+
+        VM["Workers KubeVirt"]
+
+        APP["Aplicações"]
+
+        HCP <--> VM
+        VM --> APP
+
+    end
+
+    style CONTROL fill:#ffcdd2,stroke:#c62828,color:#111
+    style COMPUTE fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+Neste cenário, a matriz de HCP contempla a possibilidade de continuidade dos Hosted Control Planes e do data plane.
+
+A continuidade depende dos componentes e da infraestrutura que ainda estão executando.
+
+O risco aumenta conforme o tempo de indisponibilidade, principalmente se forem necessárias novas operações de gerenciamento ou recuperação.
+
+---
+
+## 20.2. Situação B — Perda dos servidores que hospedam os control planes, com workers externos
+
+Esta é uma possibilidade em arquiteturas HCP que utilizam infraestrutura de computação externa.
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster indisponível"]
+
+        MCP["Control Plane do Management Cluster"]
+
+        HCP["Hosted Control Planes"]
+
+    end
+
+    subgraph EXT["Infraestrutura de computação externa"]
+
+        W1["Worker 01"]
+
+        W2["Worker 02"]
+
+        W3["Worker 03"]
+
+        APP["Aplicações"]
+
+        W1 --> APP
+        W2 --> APP
+        W3 --> APP
+
+    end
+
+    style MGMT fill:#ffcdd2,stroke:#c62828,color:#111
+    style EXT fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+Nessa topologia, existe uma independência física maior entre os ambientes.
+
+Ela ajuda a compreender por que a matriz genérica da Red Hat contempla um data plane ainda disponível mesmo quando o control plane e os workers do Management Cluster estão indisponíveis.
+
+---
+
+## 20.3. Situação C — Perda física de todos os servidores do Management Cluster com KubeVirt local
+
+Essa é a situação correspondente à perda completa da infraestrutura que estamos planejando.
+
+```mermaid
+flowchart TB
+
+    FAILURE["Perda total da infraestrutura física"]
+
+    subgraph MGMT["Management Cluster"]
+
+        MCP["Control Plane administrativo"]
+
+        HO["HyperShift"]
+
+        HCP["Hosted Control Planes"]
+
+        VIRT["OpenShift Virtualization"]
+
+        VM["Máquinas virtuais workers"]
+
+        APPS["Aplicações"]
+
+        VIRT --> VM
+        VM --> APPS
+
+    end
+
+    FAILURE --> MGMT
+
+    style MGMT fill:#ffebee,stroke:#c62828,color:#111
+    style FAILURE fill:#c62828,stroke:#c62828,color:#fff
+```
+
+Se todos os servidores físicos que executam as VMs estão desligados ou destruídos:
+
+| Componente | Situação |
+|---|---|
+| API do Management Cluster | Indisponível |
+| etcd do Management Cluster | Indisponível |
+| HyperShift Operator | Indisponível |
+| Hosted Control Planes locais | Indisponíveis |
+| OpenShift Virtualization local | Indisponível |
+| VMs workers locais | Sem capacidade de execução |
+| Aplicações executadas nessas VMs | Indisponíveis |
+| Recuperação | Dependente da restauração da infraestrutura ou de um ambiente alternativo |
+
+Essa conclusão decorre diretamente da dependência física das cargas virtuais em relação aos hosts.
+
+O desacoplamento lógico dos control planes não fornece, sozinho, recuperação contra a perda física de toda a infraestrutura compartilhada.
+
+---
+
+# 21. Planejamento de capacidade para recuperação de falhas
+
+A documentação de OpenShift Virtualization recomenda que haja capacidade disponível para receber as VMs dos nodes afetados.
+
+Precisamos transformar essa orientação em um planejamento quantitativo.
+
+## 21.1. Exemplo com seis servidores físicos
+
+Considere:
+
+| Recurso por servidor | Capacidade |
+|---|---:|
+| CPU física | 64 cores |
+| Memória RAM | 512 GiB |
+| Quantidade de servidores | 6 |
+
+Capacidade física total:
+
+| Recurso | Total |
+|---|---:|
+| CPU | 384 cores |
+| Memória | 3.072 GiB |
+
+Após a perda de um servidor:
+
+| Recurso | Capacidade remanescente |
+|---|---:|
+| CPU | 320 cores |
+| Memória | 2.560 GiB |
+
+Após a perda de dois servidores:
+
+| Recurso | Capacidade remanescente |
+|---|---:|
+| CPU | 256 cores |
+| Memória | 2.048 GiB |
+
+## 21.2. Modelo N+1
+
+Se desejamos suportar a perda de um servidor entre seis servidores idênticos, o limite matemático inicial de ocupação antes da falha é:
+
+\[
+\frac{6-1}{6}\times100 = 83{,}33\%
+\]
+
+## 21.3. Modelo N+2
+
+Para suportar a perda de dois servidores:
+
+\[
+\frac{6-2}{6}\times100 = 66{,}67\%
+\]
+
+| Servidores | Tolerância planejada | Limite teórico de ocupação |
+|---:|---|---:|
+| 3 | N+1 | 66,67% |
+| 4 | N+1 | 75% |
+| 6 | N+1 | 83,33% |
+| 6 | N+2 | 66,67% |
+| 8 | N+1 | 87,50% |
+| 8 | N+2 | 75% |
+
+Esses percentuais são cálculos de capacidade bruta para servidores idênticos. Não representam limites recomendados oficialmente pela Red Hat.
+
+Em um planejamento real, precisamos descontar ou considerar:
+
+- Recursos reservados pelo sistema operacional.
+- Recursos utilizados pelo Management Cluster.
+- Consumo dos Hosted Control Planes.
+- Overhead de virtualização.
+- Capacidade necessária para Live Migration.
+- Fragmentação de CPU e memória.
+- Restrições de afinidade.
+- Restrições NUMA.
+- Dispositivos dedicados.
+- Overcommit.
+- Recursos indisponíveis por falha de storage.
+
+### Exemplo de fragmentação
+
+Imagine que existem três servidores com memória disponível:
+
+| Servidor | Memória livre |
+|---|---:|
+| BM-01 | 40 GiB |
+| BM-02 | 40 GiB |
+| BM-03 | 40 GiB |
+| **Total** | **120 GiB** |
+
+Precisamos recuperar uma VM que exige 64 GiB de memória disponível em um único servidor.
+
+Embora exista capacidade agregada suficiente, nenhum servidor possui individualmente a memória necessária.
+
+Por isso, a análise de recuperação deve considerar também o tamanho e as restrições de cada VM.
+
+---
+
+# 22. Como calcular o tempo de recuperação de um worker?
+
+A documentação de remediação informa que o tempo de recuperação depende, entre outros fatores, da quantidade de VMs nos nodes que falharam.
+
+Podemos utilizar o seguinte modelo conceitual de planejamento:
+
+\[
+T_{recuperação} \approx
+T_{detecção} +
+T_{remediação} +
+T_{provisionamento} +
+T_{boot} +
+T_{Ready}
+\]
+
+| Componente | Significado |
+|---|---|
+| \(T_{detecção}\) | Tempo para identificar a falha do node |
+| \(T_{remediação}\) | Tempo necessário para executar a estratégia de recuperação |
+| \(T_{provisionamento}\) | Tempo para disponibilizar a infraestrutura virtual no destino |
+| \(T_{boot}\) | Tempo de inicialização do sistema operacional |
+| \(T_{Ready}\) | Tempo para o worker voltar a reportar disponibilidade |
+
+A fórmula é um modelo didático. Algumas dessas etapas podem ocorrer parcialmente em paralelo.
+
+## 22.1. Exemplo hipotético
+
+| Etapa | Tempo |
+|---|---:|
+| Detecção | 3 minutos |
+| Remediação | 2 minutos |
+| Disponibilização da VM | 1 minuto |
+| Inicialização | 2 minutos |
+| Worker Ready | 1 minuto |
+| **Total estimado** | **9 minutos** |
+
+Esses tempos não são valores padrão do produto nem um SLA da Red Hat.
+
+Em um laboratório, será importante medir o comportamento real da infraestrutura sob diferentes condições de carga e quantidade de VMs afetadas.
+
+A recuperação do worker também não corresponde necessariamente à recuperação completa da aplicação.
+
+Dependendo do workload, ainda poderão existir processos de montagem de volumes, inicialização de containers, recuperação de bancos de dados e verificação de readiness.
+
+---
+
+# 23. Matriz consolidada de impacto
+
+A tabela abaixo reúne os principais cenários estudados.
+
+Ela combina a matriz oficial de HCP com análises operacionais específicas da dependência física de KubeVirt.
+
+**Legenda**
+
+- 🟢 Disponibilidade esperada nas condições consideradas.
+- 🟡 Possibilidade de degradação ou dependência da configuração.
+- 🔴 Indisponibilidade esperada do componente diretamente afetado.
+
+| Evento | Management API | Hosted API | Workers KubeVirt | Aplicações |
+|---|---|---|---|---|
+| Perda de um master entre três | 🟢 | 🟢 | 🟢 | 🟢 |
+| Perda de quorum do Management Cluster | 🔴 | 🟡 | 🟡 | 🟡 |
+| Falha isolada do HyperShift Operator | 🟢 | 🟡 | 🟢 | 🟢 |
+| Falha isolada do CPO de um cluster | 🟢 | 🟡 | 🟢 | 🟡 |
+| Falha física de um servidor de virtualização | 🟢 | 🟡 | 🟡 | 🟡 |
+| Falha de uma VM worker | 🟢 | 🟢 | 🟡 | 🟡 |
+| Falha do Konnectivity | 🟢 | 🟢 | 🟡 | 🟡 |
+| Indisponibilidade do Ignition | 🟢 | 🟢 | 🟡 | 🟡 |
+| Perda do etcd de um Hosted Cluster | 🟢 | 🔴 | 🟡 | 🟡 |
+| Perda de um rack | 🟡 | 🟡 | 🟡 | 🟡 |
+| Perda do storage compartilhado | 🟡 | 🟡 | 🟡 | 🟡 |
+| Perda de todos os hosts de virtualização | 🟡 | 🟡 | 🔴 | 🔴 |
+| Perda física completa do site local | 🔴 | 🔴 | 🔴 | 🔴 |
+
+As classificações pressupõem que os componentes não diretamente afetados estejam saudáveis. Topologias compactas, compartilhamento de storage e concentração de componentes podem modificar significativamente esses resultados.
+
+---
+
+# 24. Procedimento inicial de troubleshooting de falhas generalizadas
+
+Imagine que você esteja de plantão e receba o seguinte chamado:
+
+> Diversas aplicações de diferentes Hosted Clusters estão indisponíveis ao mesmo tempo.
+
+A primeira necessidade é determinar a extensão da falha.
+
+## 24.1. Etapa 1 — Verificar a infraestrutura administrativa
+
+```bash
+oc --context=mgmt-01 get nodes -o wide
+```
+
+```bash
+oc --context=mgmt-01 get clusteroperators
+```
+
+```bash
+oc --context=mgmt-01 get hostedclusters -A
+```
+
+```bash
+oc --context=mgmt-01 get hostedcontrolplanes -A
+```
+
+Verifique se a própria API administrativa está respondendo.
+
+Se ela estiver indisponível, prossiga com a avaliação independente dos Hosted Clusters e dos mecanismos externos de monitoramento disponíveis.
+
+---
+
+## 24.2. Etapa 2 — Identificar falhas físicas compartilhadas
+
+```bash
+oc --context=mgmt-01 get nodes
+```
+
+```bash
+oc --context=mgmt-01 get pods -A -o wide \
+  | grep virt-launcher
+```
+
+```bash
+oc --context=mgmt-01 get vmi -A -o wide
+```
+
+Procure correlações entre as VMs afetadas e os servidores físicos.
+
+Perguntas importantes:
+
+- As VMs afetadas estavam no mesmo servidor?
+- Os servidores pertencem ao mesmo rack?
+- Compartilham a mesma infraestrutura de rede?
+- Utilizam o mesmo backend de armazenamento?
+- Existe alguma manutenção em andamento?
+
+---
+
+## 24.3. Etapa 3 — Verificar os componentes de virtualização
+
+```bash
+oc --context=mgmt-01 get pods -A -o wide \
+  | grep -E 'virt-controller|virt-handler|virt-operator'
+```
+
+```bash
+oc --context=mgmt-01 get vm -A
+```
+
+```bash
+oc --context=mgmt-01 get vmi -A
+```
+
+Procure identificar diferenças entre:
+
+- Configuração da VM.
+- Existência da instância.
+- Estado do pod de execução.
+- Disponibilidade do host físico.
+
+---
+
+## 24.4. Etapa 4 — Verificar cada Hosted Cluster
+
+```bash
+oc --context=hcp-prod-01 get nodes -o wide
+```
+
+```bash
+oc --context=hcp-prod-02 get nodes -o wide
+```
+
+```bash
+oc --context=hcp-hml-01 get nodes -o wide
+```
+
+```bash
+oc --context=hcp-dev-01 get nodes -o wide
+```
+
+A finalidade é determinar quais clusters continuam acessíveis e qual capacidade computacional permanece disponível.
+
+Uma tabela de incidentes pode ser organizada da seguinte maneira:
+
+| Cluster | API | Workers esperados | Workers Ready | Situação |
+|---|---|---:|---:|---|
+| Produção 01 | OK | 6 | 5 | Degradado |
+| Produção 02 | OK | 6 | 5 | Degradado |
+| Homologação | OK | 3 | 2 | Degradado |
+| Desenvolvimento | OK | 3 | 3 | Normal |
+
+Esse padrão pode indicar uma falha física compartilhada entre três Hosted Clusters.
+
+---
+
+## 24.5. Etapa 5 — Verificar impacto nas aplicações
+
+Nos Hosted Clusters acessíveis:
+
+```bash
+oc --context=hcp-prod-01 get pods -A -o wide
+```
+
+```bash
+oc --context=hcp-prod-01 get deployments -A
+```
+
+```bash
+oc --context=hcp-prod-01 get statefulsets -A
+```
+
+```bash
+oc --context=hcp-prod-01 get pvc -A
+```
+
+Correlacione os resultados com:
+
+- Monitoramento externo das aplicações.
+- Disponibilidade dos endpoints.
+- Distribuição das réplicas.
+- Estado dos volumes persistentes.
+- Eventos recentes.
+
+O estado `Ready` dos workers é apenas uma das informações necessárias para determinar a disponibilidade real de um serviço.
+
+---
+
+# 25. Árvore de decisão para incidentes multicluster
+
+```mermaid
+flowchart TD
+
+    START["Incidente em um ou vários Hosted Clusters"]
+
+    START --> MGMT{"Management API disponível?"}
+
+    MGMT -->|Não| EXT["Verificar APIs dos Hosted Clusters independentemente"]
+
+    EXT --> GUEST{"Hosted APIs disponíveis?"}
+
+    GUEST -->|Sim| ADMIN["Investigar control plane administrativo"]
+
+    GUEST -->|Não| SHARED["Investigar infraestrutura física e dependências compartilhadas"]
+
+    MGMT -->|Sim| NODES{"Nodes físicos saudáveis?"}
+
+    NODES -->|Não| HOST["Investigar hosts, BMC, rede e remediação"]
+
+    NODES -->|Sim| HCP{"Hosted Control Planes disponíveis?"}
+
+    HCP -->|Não| CP["Investigar pods, etcd, storage e endpoints"]
+
+    HCP -->|Sim| VM{"VMs workers operacionais?"}
+
+    VM -->|Não| VIRT["Investigar KubeVirt, scheduling e armazenamento"]
+
+    VM -->|Sim| READY{"Workers Ready?"}
+
+    READY -->|Não| NETWORK["Investigar sistema operacional e conectividade"]
+
+    READY -->|Sim| APPS{"Aplicações disponíveis?"}
+
+    APPS -->|Não| DATA["Investigar Ingress, serviços, storage e workloads"]
+
+    APPS -->|Sim| OBS["Avaliar degradação e capacidade de recuperação"]
+
+    style START fill:#e3f2fd,stroke:#1565c0,color:#111
+    style SHARED fill:#ffebee,stroke:#c62828,color:#111
+    style HOST fill:#ffebee,stroke:#c62828,color:#111
+    style OBS fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+---
+
+# 26. Backup e recuperação após desastre
+
+Embora esse assunto seja aprofundado na Fase 7, precisamos compreender desde agora o que deve ser protegido.
+
+## 26.1. Backup do Management Cluster
+
+O Management Cluster possui seu próprio estado administrativo.
+
+Uma perda de quorum ou uma corrupção grave do estado pode exigir procedimentos específicos de recuperação do etcd.
+
+A documentação do OpenShift 4.22 apresenta mecanismos de:
+
+- Recuperação de quorum.
+- Restauração para um estado anterior.
+- Recuperação de membros degradados.
+
+A restauração de um snapshot anterior é considerada uma operação destrutiva e desestabilizadora, indicada como último recurso conforme o cenário.
+
+Não devemos executar uma restauração de etcd apenas porque um endpoint da API deixou de responder.
+
+O diagnóstico precisa distinguir uma falha de rede, de balanceamento, de API Server e de quorum.
+
+📖 [About restoring to an earlier cluster state — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-dr_restoring_cluster_state_about)
+
+---
+
+## 26.2. Backup dos Hosted Clusters sobre OpenShift Virtualization
+
+A documentação específica de HCP sobre OpenShift Virtualization apresenta informações muito importantes.
+
+O backup de um Hosted Cluster pode ser realizado enquanto ele permanece em execução.
+
+O conteúdo documentado inclui:
+
+- Componentes do Hosted Control Plane.
+- etcd do Hosted Cluster.
+- Dados de workloads armazenados em PVCs provisionados pelo KubeVirt CSI, nas condições de infraestrutura local descritas.
+
+Existe uma particularidade especialmente relevante:
+
+**O backup documentado do Hosted Cluster não inclui as VMs KubeVirt utilizadas como compute nodes.**
+
+A documentação estabelece que essas VMs são automaticamente recriadas após a conclusão do processo de restore.
+
+```mermaid
+flowchart TB
+
+    subgraph SOURCE["Hosted Cluster de origem"]
+
+        HCP["Hosted Control Plane"]
+
+        ETCD["etcd do Hosted Cluster"]
+
+        PVC["PVCs elegíveis dos workloads"]
+
+        VM["VMs Workers"]
+
+    end
+
+    BACKUP["Backup do Hosted Cluster"]
+
+    HCP --> BACKUP
+    ETCD --> BACKUP
+    PVC --> BACKUP
+
+    VM -.->|"VMs não incluídas"| EXCLUDED["Infraestrutura recriável"]
+
+    BACKUP --> RESTORE["Processo de restore"]
+
+    RESTORE --> RCP["Control Plane restaurado"]
+
+    RESTORE --> RDATA["Dados restaurados"]
+
+    RESTORE --> RVM["VMs workers recriadas"]
+
+    style BACKUP fill:#e3f2fd,stroke:#1565c0,color:#111
+    style RVM fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+Essa característica altera significativamente o planejamento de recuperação em comparação com uma estratégia tradicional baseada exclusivamente em backup integral de máquinas virtuais.
+
+O processo de recuperação precisa proteger corretamente o estado do cluster e os dados persistentes das aplicações, além de garantir que a infraestrutura necessária à recriação dos workers esteja disponível.
+
+📖 [Backing up a hosted cluster on OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-backup_hosted_cluster_virt)
+
+---
+
+## 26.3. O backup do Management Cluster é suficiente para proteger todos os Hosted Clusters?
+
+Não devemos assumir essa equivalência.
+
+A arquitetura possui diferentes conjuntos de dados e procedimentos de proteção.
+
+| Elemento | Necessidade de proteção |
+|---|---|
+| Estado do Management Cluster | Recuperação administrativa do cluster principal |
+| Configurações de HostedCluster | Reconstrução e gerenciamento dos clusters |
+| Configurações de NodePool | Recriação da capacidade de computação |
+| etcd de cada Hosted Cluster | Estado individual de cada cluster |
+| PVCs das aplicações | Dados persistentes |
+| Configurações de rede | Recuperação da conectividade |
+| Configurações de storage | Recuperação do acesso aos volumes |
+| Credenciais e certificados | Recuperação segura dos serviços |
+| Infraestrutura de backup | Disponibilidade dos dados após um desastre |
+
+As referências de backup do Hosted Cluster distinguem explicitamente o estado do control plane, os dados persistentes elegíveis e as VMs recriáveis.
+
+Esse é o ponto de partida para a construção de uma estratégia de disaster recovery completa.
+
+---
+
+# 27. Exercícios de validação para um futuro laboratório
+
+Para adquirir autonomia operacional, será importante validar empiricamente os comportamentos estudados.
+
+Os exercícios abaixo representam um plano de testes para um ambiente isolado, com procedimentos de recuperação previamente preparados.
+
+| Teste | Objetivo |
+|---|---|
+| Indisponibilidade de um master | Verificar manutenção de quorum |
+| Manutenção de um worker físico | Observar Live Migration |
+| Falha inesperada de um servidor | Medir recuperação das VMs |
+| Falha isolada do HyperShift Operator | Observar impacto na reconciliação |
+| Indisponibilidade de um Hosted Control Plane | Avaliar continuidade das aplicações |
+| Interrupção controlada da conectividade Konnectivity | Identificar impacto administrativo |
+| Indisponibilidade do Ignition | Avaliar novos provisionamentos |
+| Falha de um domínio físico | Avaliar distribuição e redundância |
+| Recuperação de Hosted Cluster | Validar restauração do estado |
+| Recuperação de aplicação com PVC | Validar consistência dos dados |
+
+Para cada teste, deveremos medir:
+
+- Tempo de detecção.
+- Tempo de indisponibilidade.
+- Tempo de remediação.
+- Tempo de recuperação dos workers.
+- Tempo de recuperação das aplicações.
+- Perda de capacidade.
+- Impacto em outros Hosted Clusters.
+- Necessidade de intervenção manual.
+- Integridade dos dados após a recuperação.
+
+Testes de perda de quorum, fencing, storage e energia exigem planejamento específico e devem ser realizados em um ambiente de laboratório preparado para recuperação.
+
+---
+
+# 28. Conclusões arquiteturais
+
+A arquitetura de Hosted Control Planes sobre OpenShift Virtualization introduz uma separação entre os mecanismos de gerenciamento dos clusters e a execução das cargas de trabalho.
+
+Essa separação fornece resiliência diante de determinadas falhas administrativas.
+
+Ao mesmo tempo, a hospedagem dos workers como VMs no próprio Management Cluster cria dependências físicas compartilhadas que precisam ser planejadas cuidadosamente.
+
+Os principais princípios para o desenho de uma plataforma de produção são:
+
+1. **A indisponibilidade da API do Management Cluster não implica automaticamente a indisponibilidade dos Hosted Clusters.**
+
+2. **A continuidade das aplicações existentes não garante a capacidade de expansão ou recuperação de workloads.**
+
+3. **As VMs KubeVirt dependem fisicamente dos servidores que as executam.**
+
+4. **A recuperação automática de VMs após falha de host exige mecanismos de monitoramento, remediação e capacidade disponível.**
+
+5. **Live Migration e recuperação após falha física possuem procedimentos e requisitos diferentes.**
+
+6. **A utilização de armazenamento hiperconvergente influencia diretamente a escolha do mecanismo de fencing.**
+
+7. **A distribuição das réplicas de aplicações deve ser correlacionada com a distribuição das VMs, dos servidores e dos domínios físicos de falha.**
+
+8. **O armazenamento pode representar uma dependência compartilhada entre control planes, workers e aplicações.**
+
+9. **O planejamento de capacidade deve contemplar a infraestrutura que permanecerá disponível após uma falha.**
+
+10. **A recuperação de Hosted Clusters exige uma estratégia de proteção específica para seu estado e seus dados persistentes.**
+
+O objetivo final é construir uma plataforma na qual a perda de um componente individual seja tratada como uma degradação controlada e na qual os impactos de falhas maiores sejam conhecidos, mensuráveis e recuperáveis.
+
+---
+
+# 29. Referências oficiais consultadas
+
+## Red Hat OpenShift Container Platform 4.22
+
+| Assunto | Documentação oficial |
+|---|---|
+| Impacto da falha de componentes do Management Cluster | [Impact of the failed management cluster component](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-hcp_mgmt_component_loss_impact_2) |
+| Alta disponibilidade e recuperação de Hosted Control Planes | [High availability and disaster recovery for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-high_availability_for_hosted_control_planes_about) |
+| Recuperação de quorum do etcd | [Restoring etcd quorum for high availability clusters](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-dr_restoring_etcd_quorum_ha) |
+| Recuperação de etcd degradado | [Recovering a degraded etcd Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-cpmso_ts_mhc_etcd_degraded) |
+| Restauração do estado do cluster | [About restoring to an earlier cluster state](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-dr_restoring_cluster_state_about) |
+| HyperShift Operator e Control Plane Operator | [Versioning for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2) |
+| Pré-requisitos de HCP sobre KubeVirt | [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs) |
+| Live Migration dos workers | [Live migration for compute nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_live_migration) |
+| Distribuição das VMs dos NodePools | [Spreading node pool VMs by using topologySpreadConstraint](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_topology_spread_constraint) |
+| Armazenamento dos Hosted Clusters | [Storage for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2) |
+| Conectividade entre control plane e data plane | [Troubleshooting connectivity from the control plane to the data plane](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_ts_connect_data_plane) |
+| Backup de Hosted Clusters KubeVirt | [Backing up a hosted cluster on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-backup_hosted_cluster_virt) |
+
+## Red Hat OpenShift Virtualization 4.22
+
+| Assunto | Documentação oficial |
+|---|---|
+| Recuperação automática e proteção de VMs | [Node health monitoring for protection of virtual machines](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_recommended_node_practices) |
+| Self Node Remediation e Fence Agents Remediation | [Node remediation strategies for OpenShift Virtualization](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_node_remediation_strategies) |
+| Componentes da infraestrutura de virtualização | [OpenShift Virtualization Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator) |
+| Ciclo de vida das instâncias virtuais | [Virtual machine instances](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_vmis) |
+
+
+---
