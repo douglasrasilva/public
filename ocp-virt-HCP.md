@@ -17308,3 +17308,3087 @@ Da mesma maneira, uma instalação concluída com sucesso não comprova que a in
 | Conectividade BMC para fencing e mecanismos de recuperação | [Node remediation strategies for OpenShift Virtualization](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_node_remediation_strategies) |
 
 ---
+
+# Fase 2 — Bare Metal e instalação do Management Cluster
+
+## Aula 4 — DNS, DHCP, API VIP, Ingress VIP e Load Balancing no IPI Bare Metal
+
+**Versão de referência — Red Hat OpenShift Container Platform 4.22**
+
+---
+
+# 1. Introdução
+
+Na aula anterior, estudamos a arquitetura de rede necessária para instalar um Management Cluster OpenShift diretamente sobre servidores físicos, incluindo:
+
+- Baremetal Network.
+- Provisioning Network.
+- Rede de gerenciamento BMC.
+- VLANs.
+- Bonds.
+- Bridges.
+- NMState.
+- MTU.
+
+Agora precisamos compreender como os servidores físicos recebem seus endereços IP, como o cluster estabelece suas identidades DNS e como os clientes e componentes internos conseguem acessar os serviços do OpenShift de maneira estável e altamente disponível.
+
+Essas dependências precisam funcionar durante todo o ciclo de vida do cluster, inclusive antes de o OpenShift estar completamente instalado.
+
+Para quem possui experiência com IPI sobre VMware, boa parte dos conceitos de DNS e balanceamento já será familiar. Entretanto, a instalação IPI Bare Metal apresenta particularidades importantes relacionadas ao gerenciamento dos endereços virtuais, DHCP de provisionamento, Bootstrap VM e identificação das interfaces físicas.
+
+Nesta aula, vamos responder às seguintes questões:
+
+- Quais registros DNS precisam existir antes da instalação?
+- Como o RHCOS determina o hostname de cada servidor?
+- Precisamos obrigatoriamente de DHCP?
+- Qual é a diferença entre o DHCP corporativo e o DHCP do Ironic?
+- Como são definidos o API VIP e o Ingress VIP?
+- Quem disponibiliza esses endereços durante a instalação?
+- É necessário instalar um balanceador externo?
+- Como configurar um balanceador externo quando necessário?
+- Por que a porta `22623` é tão importante?
+- O que muda quando a Bootstrap VM é removida?
+- Como diagnosticar uma instalação interrompida por problemas de DNS ou balanceamento?
+- Como essas decisões influenciarão os futuros Hosted Clusters?
+
+---
+
+# 2. Arquitetura de referência
+
+Vamos utilizar o ambiente definido nas aulas anteriores.
+
+## 2.1. Identificação do Management Cluster
+
+| Parâmetro | Valor |
+|---|---|
+| Nome do cluster | `mgmt-01` |
+| Base domain | `example.com` |
+| Domínio completo | `mgmt-01.example.com` |
+| Plataforma | Bare Metal IPI |
+| Versão | OpenShift 4.22 |
+| Network plugin | OVN-Kubernetes |
+| Masters | 3 |
+| Infra nodes | 3 |
+| Workers de virtualização | 6 |
+
+## 2.2. Plano de endereçamento
+
+| Componente | Endereço |
+|---|---|
+| Baremetal Network | `192.168.10.0/24` |
+| Gateway | `192.168.10.1` |
+| DNS primário | `192.168.10.2` |
+| DNS secundário | `192.168.10.3` |
+| API VIP | `192.168.10.5` |
+| Ingress VIP | `192.168.10.6` |
+| Provisioner | `192.168.10.7` |
+| Bootstrap VM na rede operacional | `192.168.10.8` |
+| Masters | `192.168.10.11–13` |
+| Infra nodes | `192.168.10.21–23` |
+| Workers de virtualização | `192.168.10.31–36` |
+| Provisioning Network | `172.22.0.0/24` |
+| Bootstrap Provisioning IP | `172.22.0.2` |
+| Cluster Provisioning IP | `172.22.0.3` |
+
+Todos os endereços são ilustrativos.
+
+## 2.3. Visão geral
+
+```mermaid
+flowchart TB
+
+    ADMIN["Administradores<br/>oc / kubectl"]
+
+    USERS["Usuários das aplicações"]
+
+    DNS["DNS corporativo"]
+
+    DHCP["DHCP corporativo"]
+
+    subgraph BM["Baremetal Network — 192.168.10.0/24"]
+
+        API["API VIP<br/>192.168.10.5"]
+
+        INGRESS["Ingress VIP<br/>192.168.10.6"]
+
+        subgraph CP["Control Plane"]
+
+            M1["Master 01<br/>192.168.10.11"]
+
+            M2["Master 02<br/>192.168.10.12"]
+
+            M3["Master 03<br/>192.168.10.13"]
+
+        end
+
+        subgraph INFRA["Infraestrutura de Ingress"]
+
+            R1["Router 01"]
+
+            R2["Router 02"]
+
+            R3["Router 03"]
+
+        end
+
+        subgraph WORKERS["Workers físicos"]
+
+            W1["Virt Worker 01"]
+
+            W2["Virt Worker 02"]
+
+            W3["Virt Worker 03"]
+
+        end
+
+    end
+
+    ADMIN --> DNS
+
+    USERS --> DNS
+
+    ADMIN -->|"TCP 6443"| API
+
+    USERS -->|"TCP 443 e 80"| INGRESS
+
+    API --> M1
+    API --> M2
+    API --> M3
+
+    INGRESS --> R1
+    INGRESS --> R2
+    INGRESS --> R3
+
+    DHCP --> CP
+    DHCP --> INFRA
+    DHCP --> WORKERS
+
+    style API fill:#bbdefb,stroke:#1565c0,color:#111
+    style INGRESS fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+O diagrama representa o fluxo lógico dos serviços.
+
+Na arquitetura ilustrada, os Ingress Controllers foram planejados para nodes de infraestrutura. Por padrão, a documentação de instalação considera os routers executando nos workers.
+
+---
+
+# 3. Os quatro serviços fundamentais para a instalação
+
+Antes de iniciar o instalador, devemos compreender as responsabilidades de quatro elementos principais.
+
+| Componente | Responsabilidade |
+|---|---|
+| DNS | Resolver nomes e permitir identificação de endpoints |
+| DHCP | Fornecer endereçamento e informações de configuração aos servidores |
+| API VIP | Disponibilizar um endereço estável para os serviços administrativos |
+| Ingress VIP | Disponibilizar um endereço estável para acesso às aplicações |
+
+O Load Balancer atua na disponibilização e distribuição das conexões destinadas aos serviços correspondentes.
+
+É importante separar essas funções durante o troubleshooting.
+
+Considere o seguinte cenário:
+
+```text
+DNS responde corretamente:           Sim
+API VIP pertence à sub-rede:        Sim
+Conexão TCP 6443 funciona:           Não
+```
+
+O funcionamento do DNS permite identificar o endereço esperado, mas não comprova que o serviço naquele endereço esteja operacional.
+
+Outro exemplo:
+
+```text
+Servidor recebeu endereço DHCP:      Sim
+Servidor recebeu hostname correto:   Não
+Registro DNS reverso existe:         Não
+```
+
+A conectividade IP pode existir enquanto o processo de identificação do servidor ainda apresenta problemas.
+
+---
+
+# 4. Arquitetura DNS do OpenShift Bare Metal
+
+## 4.1. Formação do domínio do cluster
+
+O domínio do cluster é construído a partir de dois parâmetros do `install-config.yaml`.
+
+```yaml
+apiVersion: v1
+
+baseDomain: example.com
+
+metadata:
+  name: mgmt-01
+```
+
+O resultado será:
+
+```text
+mgmt-01.example.com
+```
+
+A partir desse domínio, são formados os endpoints administrativos e os endpoints das aplicações.
+
+```mermaid
+flowchart TB
+
+    BASE["example.com"]
+
+    CLUSTER["mgmt-01.example.com"]
+
+    API["api.mgmt-01.example.com"]
+
+    APIINT["api-int.mgmt-01.example.com"]
+
+    APPS["*.apps.mgmt-01.example.com"]
+
+    NODES["Nomes dos servidores"]
+
+    CONSOLE["console-openshift-console.apps.mgmt-01.example.com"]
+
+    OAUTH["oauth-openshift.apps.mgmt-01.example.com"]
+
+    APP["pagamentos.apps.mgmt-01.example.com"]
+
+    BASE --> CLUSTER
+
+    CLUSTER --> API
+    CLUSTER --> APIINT
+    CLUSTER --> APPS
+    CLUSTER --> NODES
+
+    APPS --> CONSOLE
+    APPS --> OAUTH
+    APPS --> APP
+```
+
+A presença de um nome no diagrama não significa que todos os registros precisem ser cadastrados manualmente no DNS corporativo.
+
+Essa distinção é especialmente importante no IPI Bare Metal.
+
+---
+
+# 5. Quais registros DNS são obrigatórios antes da instalação?
+
+A documentação específica de pré-requisitos do IPI Bare Metal 4.22 apresenta dois componentes principais que exigem resolução DNS:
+
+1. Kubernetes API.
+2. Wildcard Ingress das aplicações.
+
+## 5.1. Registros principais
+
+| Componente | Registro | Tipo | Destino |
+|---|---|---|---|
+| API Kubernetes | `api.mgmt-01.example.com` | A | `192.168.10.5` |
+| API Kubernetes IPv6 | `api.mgmt-01.example.com` | AAAA | Endereço IPv6, quando aplicável |
+| Wildcard de aplicações | `*.apps.mgmt-01.example.com` | A | `192.168.10.6` |
+| Wildcard de aplicações IPv6 | `*.apps.mgmt-01.example.com` | AAAA | Endereço IPv6, quando aplicável |
+| Resolução reversa da API | `192.168.10.5` | PTR | `api.mgmt-01.example.com` |
+
+A documentação estabelece que os registros da API e do wildcard de aplicações precisam ser resolvidos:
+
+- Pelos clientes externos ao cluster.
+- Por todos os nodes do cluster.
+
+Para a API, a documentação identifica explicitamente a necessidade de resolução direta e reversa.
+
+📖 [DNS requirements — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_dns_verify_bare_metal_ipi_prerequisites)
+
+---
+
+## 5.2. Exemplo de zona DNS direta
+
+Considere uma zona DNS corporativa:
+
+```text
+example.com
+```
+
+Os registros poderiam ser representados de maneira semelhante à seguinte configuração de zona BIND.
+
+```dns
+$ORIGIN example.com.
+$TTL 300
+
+; API do Management Cluster
+api.mgmt-01              IN A    192.168.10.5
+
+; Wildcard das aplicações
+*.apps.mgmt-01           IN A    192.168.10.6
+
+; Provisioner
+provisioner.mgmt-01      IN A    192.168.10.7
+
+; Masters
+master-01.mgmt-01        IN A    192.168.10.11
+master-02.mgmt-01        IN A    192.168.10.12
+master-03.mgmt-01        IN A    192.168.10.13
+
+; Infra nodes
+infra-01.mgmt-01         IN A    192.168.10.21
+infra-02.mgmt-01         IN A    192.168.10.22
+infra-03.mgmt-01         IN A    192.168.10.23
+
+; Workers de virtualização
+virt-01.mgmt-01          IN A    192.168.10.31
+virt-02.mgmt-01          IN A    192.168.10.32
+virt-03.mgmt-01          IN A    192.168.10.33
+virt-04.mgmt-01          IN A    192.168.10.34
+virt-05.mgmt-01          IN A    192.168.10.35
+virt-06.mgmt-01          IN A    192.168.10.36
+```
+
+Esse é um exemplo de planejamento DNS para um ambiente IPv4 com inventário explícito dos servidores.
+
+O arquivo contém somente registros ilustrativos e não representa uma configuração completa de um servidor BIND.
+
+O TTL de 300 segundos é uma escolha operacional para o exemplo, sem constituir um requisito da Red Hat.
+
+---
+
+# 6. Resolução DNS reversa e registros PTR
+
+A resolução reversa merece atenção especial em instalações bare metal.
+
+Ela permite identificar um hostname a partir de um endereço IP.
+
+Exemplo:
+
+```text
+192.168.10.11
+      ↓
+master-01.mgmt-01.example.com
+```
+
+## 6.1. Exemplo de zona reversa
+
+Para a rede:
+
+```text
+192.168.10.0/24
+```
+
+A zona reversa correspondente será:
+
+```text
+10.168.192.in-addr.arpa.
+```
+
+Exemplo:
+
+```dns
+$ORIGIN 10.168.192.in-addr.arpa.
+$TTL 300
+
+5    IN PTR api.mgmt-01.example.com.
+
+7    IN PTR provisioner.mgmt-01.example.com.
+
+11   IN PTR master-01.mgmt-01.example.com.
+12   IN PTR master-02.mgmt-01.example.com.
+13   IN PTR master-03.mgmt-01.example.com.
+
+21   IN PTR infra-01.mgmt-01.example.com.
+22   IN PTR infra-02.mgmt-01.example.com.
+23   IN PTR infra-03.mgmt-01.example.com.
+
+31   IN PTR virt-01.mgmt-01.example.com.
+32   IN PTR virt-02.mgmt-01.example.com.
+33   IN PTR virt-03.mgmt-01.example.com.
+34   IN PTR virt-04.mgmt-01.example.com.
+35   IN PTR virt-05.mgmt-01.example.com.
+36   IN PTR virt-06.mgmt-01.example.com.
+```
+
+## 6.2. Por que o PTR é importante para o RHCOS?
+
+A documentação do OpenShift 4.22 estabelece que o NetworkManager configura o hostname das máquinas RHCOS.
+
+O método padrão e recomendado é receber o hostname via DHCP.
+
+Quando essa informação não é fornecida pelo DHCP, o processo pode depender de uma consulta de resolução reversa.
+
+```mermaid
+flowchart TD
+
+    BOOT["Inicialização do RHCOS"]
+
+    NM["NetworkManager"]
+
+    DHCP{"DHCP forneceu hostname?"}
+
+    NAME["Hostname disponível"]
+
+    PTR["Consulta DNS reversa"]
+
+    RESOLVE{"PTR válido?"}
+
+    DEFAULT["Possibilidade de hostname temporário ou inadequado"]
+
+    BOOT --> NM
+
+    NM --> DHCP
+
+    DHCP -->|Sim| NAME
+
+    DHCP -->|Não| PTR
+
+    PTR --> RESOLVE
+
+    RESOLVE -->|Sim| NAME
+
+    RESOLVE -->|Não| DEFAULT
+
+    style NAME fill:#c8e6c9,stroke:#2e7d32,color:#111
+    style DEFAULT fill:#ffcdd2,stroke:#c62828,color:#111
+```
+
+A documentação alerta que a resolução reversa ocorre depois da inicialização da rede e pode levar tempo.
+
+Nesse intervalo, outros serviços podem inicializar e identificar um hostname provisório, como `localhost`.
+
+Essa é uma das razões pelas quais a Red Hat recomenda utilizar o DHCP para fornecer os hostnames.
+
+📖 [Setting the cluster node hostnames through DHCP — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_setting_cluster_node_hostnames_dhcp_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 6.3. Requisitos para instalações com IP estático
+
+Quando utilizamos o `networkConfig` do NMState para definir endereços estáticos, a documentação estabelece a necessidade de um registro PTR com hostname válido para cada node.
+
+Portanto, em uma instalação totalmente estática, devemos planejar explicitamente a resolução reversa dos servidores.
+
+| Modelo de endereçamento | Estratégia de hostname |
+|---|---|
+| DHCP com hostname fornecido | Método recomendado pela documentação |
+| DHCP sem hostname | Pode depender de DNS reverso |
+| IP estático com NMState | Configurar PTR válido para cada node |
+| DHCP com reserva fixa e PTR | Permite uma estratégia de identificação consistente |
+
+📖 [Configuring host network interfaces — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 7. API versus API-INT
+
+Esse é um ponto que costuma gerar dúvidas entre profissionais que alternam entre instalações IPI e UPI.
+
+## 7.1. Endpoint API
+
+O endpoint:
+
+```text
+api.mgmt-01.example.com
+```
+
+É utilizado para acessar a API Kubernetes do Management Cluster.
+
+Exemplo:
+
+```bash
+oc login https://api.mgmt-01.example.com:6443
+```
+
+O DNS direciona o cliente ao endereço virtual reservado para a API.
+
+```text
+api.mgmt-01.example.com
+          │
+          ▼
+    192.168.10.5
+          │
+          ▼
+       TCP 6443
+```
+
+## 7.2. Endpoint API-INT
+
+O nome utilizado para a API interna segue o padrão:
+
+```text
+api-int.mgmt-01.example.com
+```
+
+Esse endpoint está relacionado à comunicação interna da infraestrutura do cluster.
+
+A particularidade relevante para o nosso procedimento é que a tabela de registros DNS obrigatórios do IPI Bare Metal 4.22 apresenta explicitamente:
+
+- `api.<cluster>.<baseDomain>`.
+- `*.apps.<cluster>.<baseDomain>`.
+
+Ela não inclui `api-int` como um registro externo que o administrador obrigatoriamente deva criar nessa tabela.
+
+Isso é importante para evitar reproduzir indiscriminadamente os procedimentos de DNS utilizados em instalações UPI.
+
+### Comparação operacional
+
+| Registro | Cadastro externo exigido pela tabela específica de IPI Bare Metal |
+|---|---|
+| `api.mgmt-01.example.com` | Sim |
+| `*.apps.mgmt-01.example.com` | Sim |
+| PTR do API VIP | Sim |
+| `api-int.mgmt-01.example.com` | Não listado como requisito externo nessa tabela |
+| Registros diretos individuais de todos os nodes | Podem ser gerados com informações de associação ao cluster |
+| PTR dos nodes com IP estático | Necessário |
+
+> **Cuidado:** a ausência de `api-int` na tabela de requisitos externos não significa que o endpoint interno seja dispensável. A estratégia de resolução precisa respeitar o método de instalação e o modelo de balanceamento escolhido.
+
+A documentação utilizada nesta aula não detalhou integralmente o mecanismo interno de criação e resolução de `api-int` em todas as combinações possíveis de balanceamento IPI bare metal.
+
+---
+
+# 8. Como funciona o wildcard DNS das aplicações?
+
+O OpenShift utiliza um domínio de aplicações que permite publicar diferentes Routes sem criar um registro corporativo individual para cada hostname.
+
+Para nosso cluster:
+
+```text
+*.apps.mgmt-01.example.com
+```
+
+Esse wildcard aponta para:
+
+```text
+192.168.10.6
+```
+
+## 8.1. Exemplos de resolução
+
+| Hostname | IP retornado |
+|---|---|
+| `console-openshift-console.apps.mgmt-01.example.com` | `192.168.10.6` |
+| `oauth-openshift.apps.mgmt-01.example.com` | `192.168.10.6` |
+| `grafana.apps.mgmt-01.example.com` | `192.168.10.6` |
+| `pagamentos.apps.mgmt-01.example.com` | `192.168.10.6` |
+| `estoque.apps.mgmt-01.example.com` | `192.168.10.6` |
+
+Observe que todas essas aplicações podem resolver para o mesmo endereço.
+
+A diferenciação do destino ocorre posteriormente na camada de Ingress.
+
+```mermaid
+flowchart TB
+
+    USER["Usuário"]
+
+    DNS["DNS corporativo"]
+
+    VIP["Ingress VIP<br/>192.168.10.6"]
+
+    ROUTER["OpenShift Ingress Controller"]
+
+    APP1["Console OpenShift"]
+
+    APP2["OAuth"]
+
+    APP3["Aplicação pagamentos"]
+
+    APP4["Aplicação estoque"]
+
+    USER --> DNS
+
+    DNS --> VIP
+
+    VIP --> ROUTER
+
+    ROUTER --> APP1
+    ROUTER --> APP2
+    ROUTER --> APP3
+    ROUTER --> APP4
+
+    style VIP fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+O plano de endereçamento precisa reservar um IP estável para esse endpoint, mesmo quando os routers forem reinicializados ou movimentados entre servidores.
+
+---
+
+## 8.2. O wildcard precisa existir antes da instalação?
+
+Sim. A documentação estabelece o wildcard como um dos requisitos de resolução DNS do IPI Bare Metal.
+
+Existe ainda uma particularidade do instalador.
+
+Se `ingressVIPs` não estiver informado explicitamente na configuração, o instalador pode utilizar a resolução de:
+
+```text
+test.apps.mgmt-01.example.com
+```
+
+Para determinar o endereço do Ingress.
+
+Por esse motivo, uma validação útil durante a preparação é:
+
+```bash
+dig +short test.apps.mgmt-01.example.com
+```
+
+Resultado esperado:
+
+```text
+192.168.10.6
+```
+
+📖 [Additional installation configuration parameters — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 9. DNS corporativo e DNS interno do OpenShift
+
+Existem duas perspectivas de DNS que precisam ser consideradas.
+
+## 9.1. DNS externo ao cluster
+
+É a infraestrutura DNS administrada fora do OpenShift.
+
+Ela será responsável pela resolução dos nomes necessários durante a instalação e para o acesso dos clientes.
+
+Exemplos:
+
+```text
+api.mgmt-01.example.com
+*.apps.mgmt-01.example.com
+master-01.mgmt-01.example.com
+virt-01.mgmt-01.example.com
+```
+
+## 9.2. DNS administrado pelo cluster
+
+A documentação informa que o OpenShift possui funcionalidades capazes de utilizar informações de associação dos nodes ao cluster para gerar registros A e AAAA.
+
+Depois que os nodes são registrados na API, o cluster consegue distribuir informações dos nodes sem utilizar CoreDNS-mDNS.
+
+Isso reduz o tráfego associado à resolução multicast.
+
+```mermaid
+flowchart TB
+
+    subgraph OCP["Management Cluster"]
+
+        NODE["Nodes registrados"]
+
+        API["Kubernetes API"]
+
+        INTERNAL["Infraestrutura DNS do cluster"]
+
+        POD["Pod"]
+
+        NODE --> API
+
+        API --> INTERNAL
+
+        POD --> INTERNAL
+
+    end
+
+    UPSTREAM["Servidores DNS upstream"]
+
+    INTERNAL <-->|"UDP e TCP"| UPSTREAM
+
+    CLIENT["Clientes externos"] --> UPSTREAM
+```
+
+## 9.3. DNS precisa funcionar em TCP e UDP
+
+A documentação estabelece explicitamente que o CoreDNS precisa conseguir estabelecer comunicação TCP e UDP com os servidores DNS upstream.
+
+Portanto, a matriz de firewall deve considerar:
+
+| Origem | Destino | Porta | Protocolo |
+|---|---|---:|---|
+| Nodes OpenShift | DNS upstream | 53 | UDP |
+| Nodes OpenShift | DNS upstream | 53 | TCP |
+| Provisioner | DNS corporativo | 53 | UDP/TCP |
+| Ambiente de bootstrap | DNS corporativo | 53 | UDP/TCP |
+
+As duas últimas linhas representam a aplicação dessa necessidade de resolução ao ambiente de instalação conectado.
+
+Uma configuração que permita exclusivamente consultas UDP pode produzir falhas difíceis de identificar.
+
+### Validação
+
+```bash
+dig @192.168.10.2 api.mgmt-01.example.com
+```
+
+```bash
+dig +tcp @192.168.10.2 api.mgmt-01.example.com
+```
+
+Os dois comandos devem conseguir obter a resposta correta.
+
+---
+
+# 10. Arquitetura DHCP no IPI Bare Metal
+
+Esse é um dos pontos mais importantes para compreender o comportamento do instalador.
+
+Podemos possuir dois ambientes DHCP completamente distintos:
+
+1. DHCP da baremetal network.
+2. DHCP da provisioning network.
+
+Eles apresentam responsabilidades e ciclos de vida diferentes.
+
+```mermaid
+flowchart TB
+
+    subgraph CORPORATE["Baremetal Network"]
+
+        DHCP1["DHCP corporativo"]
+
+        MIP["IP operacional do Master"]
+
+        WIP["IP operacional do Worker"]
+
+        PROVIP["IP do Provisioner"]
+
+        DHCP1 --> MIP
+        DHCP1 --> WIP
+        DHCP1 --> PROVIP
+
+    end
+
+    subgraph PROVISIONING["Provisioning Network"]
+
+        DHCP2["Ironic dnsmasq"]
+
+        PXE1["NIC PXE Master"]
+
+        PXE2["NIC PXE Worker"]
+
+        DHCP2 --> PXE1
+        DHCP2 --> PXE2
+
+    end
+
+    subgraph HOST["Mesmo servidor físico"]
+
+        NIC1["Interface de provisionamento"]
+
+        NIC2["Interface operacional"]
+
+    end
+
+    PXE1 --> NIC1
+
+    MIP --> NIC2
+
+    style CORPORATE fill:#e3f2fd,stroke:#1565c0,color:#111
+    style PROVISIONING fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+---
+
+# 11. DHCP da Baremetal Network
+
+Na instalação que utiliza DHCP para a rede operacional, a documentação orienta reservar endereços individuais para os servidores do cluster.
+
+Isso permite que cada node mantenha um endereço estável.
+
+## 11.1. Exemplo de inventário DHCP
+
+| Hostname | MAC operacional | Endereço reservado |
+|---|---|---|
+| `provisioner.mgmt-01.example.com` | `00:11:22:33:10:07` | `192.168.10.7` |
+| `master-01.mgmt-01.example.com` | `00:11:22:33:10:11` | `192.168.10.11` |
+| `master-02.mgmt-01.example.com` | `00:11:22:33:10:12` | `192.168.10.12` |
+| `master-03.mgmt-01.example.com` | `00:11:22:33:10:13` | `192.168.10.13` |
+| `infra-01.mgmt-01.example.com` | `00:11:22:33:10:21` | `192.168.10.21` |
+| `virt-01.mgmt-01.example.com` | `00:11:22:33:10:31` | `192.168.10.31` |
+
+A estrutura exata da configuração depende do servidor DHCP utilizado pela organização.
+
+O ponto principal é garantir que o endereço entregue permaneça consistente com o inventário físico e com os registros DNS.
+
+## 11.2. Informações que devem ser planejadas
+
+Para cada node, precisamos definir:
+
+- Endereço IP.
+- Prefixo ou máscara.
+- Gateway.
+- Servidores DNS.
+- Hostname.
+- Identificador utilizado pela reserva DHCP.
+- Tempo de concessão conforme a política administrativa.
+
+Em servidores com bonds, é particularmente importante identificar qual endereço MAC ou identificador de cliente DHCP será efetivamente utilizado pela configuração operacional.
+
+O endereço MAC da interface de provisionamento pode ser diferente daquele utilizado para obter o endereço da baremetal network.
+
+---
+
+## 11.3. Exemplo conceitual de reserva
+
+Uma definição de reserva DHCP poderia representar as seguintes informações:
+
+```text
+Hostname:
+master-01.mgmt-01.example.com
+
+Endereço reservado:
+192.168.10.11
+
+Identificação da interface:
+00:11:22:33:10:11
+
+Gateway:
+192.168.10.1
+
+DNS:
+192.168.10.2
+192.168.10.3
+```
+
+O objetivo é que cada inicialização do servidor produza uma identidade consistente.
+
+Essa é uma preocupação especialmente importante quando os endereços dos nodes são utilizados como destinos de um balanceador administrado externamente.
+
+A documentação também destaca que a interface de armazenamento deve possuir reserva DHCP ou endereço estático.
+
+📖 [Reserving IP addresses for nodes with the DHCP server — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_reserving_ip_addresses_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 12. DHCP da Provisioning Network
+
+A responsabilidade desse DHCP é permitir a inicialização do servidor físico no ambiente de provisionamento.
+
+No modelo `Managed`, o instalador disponibiliza o componente `ironic-dnsmasq` com DHCP habilitado.
+
+```yaml
+platform:
+  baremetal:
+    provisioningNetwork: Managed
+
+    provisioningNetworkCIDR: 172.22.0.0/24
+
+    provisioningDHCPRange: "172.22.0.10,172.22.0.100"
+
+    bootstrapProvisioningIP: 172.22.0.2
+
+    clusterProvisioningIP: 172.22.0.3
+```
+
+## 12.1. Como um mesmo servidor pode possuir dois endereços DHCP?
+
+Considere o seguinte servidor físico:
+
+```mermaid
+flowchart TB
+
+    subgraph SERVER["Servidor Master 01"]
+
+        BMC["BMC<br/>192.168.100.11"]
+
+        PNIC["eno1<br/>172.22.0.15"]
+
+        MNIC["bond0<br/>192.168.10.11"]
+
+        OS["RHCOS"]
+
+        PNIC --> OS
+
+        MNIC --> OS
+
+    end
+
+    DHCP1["Ironic dnsmasq"] --> PNIC
+
+    DHCP2["DHCP corporativo"] --> MNIC
+
+    OOB["Rede de gerenciamento"] --> BMC
+```
+
+| Interface | IP | Finalidade |
+|---|---|---|
+| BMC | `192.168.100.11` | Gerenciamento físico |
+| `eno1` | `172.22.0.15` | Provisionamento |
+| `bond0` | `192.168.10.11` | Operação do node |
+
+O endereço da interface de provisionamento atende ao processo de instalação.
+
+O endereço da rede baremetal representa a conectividade operacional do node.
+
+---
+
+## 12.2. Comparação dos dois ambientes DHCP
+
+| Característica | DHCP Baremetal | DHCP Provisioning Managed |
+|---|---|---|
+| Gerenciamento | Infraestrutura externa | Ironic |
+| Rede | Roteável | Isolada |
+| Endereço permanente dos nodes | Sim, por meio de reservas | Não é sua finalidade principal |
+| Participação no PXE | Conforme arquitetura | Sim |
+| Fornecimento de informações de boot | Conforme configuração | Sim |
+| Hostname operacional | Recomendado | Não substitui o planejamento da identidade operacional |
+| Outro DHCP na mesma rede | Conforme arquitetura corporativa | Não permitido no modelo Managed |
+
+A documentação estabelece que, caso exista um servidor DHCP administrado externamente na provisioning network, o parâmetro deve ser configurado como:
+
+```yaml
+provisioningNetwork: Unmanaged
+```
+
+📖 [Dynamic Host Configuration Protocol (DHCP) requirements — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_dhcp_reqs_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 13. É possível instalar o OpenShift sem DHCP?
+
+Sim. A arquitetura documentada permite uma implantação totalmente estática utilizando Virtual Media e configuração de rede por NMState.
+
+Essa escolha precisa considerar separadamente a existência da provisioning network e o endereçamento da baremetal network.
+
+## 13.1. Comparação dos modelos
+
+| Modelo | DHCP Baremetal | DHCP Provisioning | Método de boot |
+|---|---|---|---|
+| IPI com Managed | Reservas DHCP ou configuração estática dos hosts | Gerenciado pelo Ironic | PXE ou estratégia compatível |
+| IPI com Unmanaged | Conforme configuração operacional | Administrado externamente | PXE ou Virtual Media |
+| IPI com Disabled e DHCP | DHCP corporativo | Não existe rede dedicada | Virtual Media |
+| IPI totalmente estático | Não | Não | Virtual Media |
+
+## 13.2. Exemplo de configuração estática de um host
+
+```yaml
+platform:
+  baremetal:
+
+    provisioningNetwork: Disabled
+
+    apiVIPs:
+      - 192.168.10.5
+
+    ingressVIPs:
+      - 192.168.10.6
+
+    hosts:
+      - name: master-01
+        role: master
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+
+        bootMACAddress: "00:11:22:33:10:11"
+
+        networkConfig:
+
+          interfaces:
+            - name: eno1
+              type: ethernet
+              state: up
+
+              ipv4:
+                enabled: true
+                dhcp: false
+
+                address:
+                  - ip: 192.168.10.11
+                    prefix-length: 24
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: eno1
+                table-id: 254
+```
+
+Esse fragmento demonstra a configuração de um host. Uma instalação totalmente estática ainda precisa contemplar as configurações completas do bootstrap, dos serviços de provisionamento e dos demais servidores.
+
+## 13.3. Qual modelo eu utilizaria em produção?
+
+Para uma infraestrutura corporativa nova, avaliaria as duas alternativas:
+
+### DHCP com reservas fixas
+
+Vantagens:
+
+- Centralização do inventário de endereços.
+- Distribuição automatizada dos hostnames.
+- Menor quantidade de configurações individuais no NMState.
+- Facilidade de atualização centralizada dos parâmetros de rede.
+
+Cuidados:
+
+- Disponibilidade do serviço DHCP.
+- Consistência das reservas.
+- Identificação correta da interface que realiza a solicitação.
+- Dependências durante inicializações e renovações.
+
+### Endereçamento estático com NMState
+
+Vantagens:
+
+- Configuração declarativa e explícita dos endereços.
+- Independência do DHCP para o endereçamento operacional.
+- Facilidade de versionamento das definições.
+- Integração com uma estratégia de instalação automatizada.
+
+Cuidados:
+
+- Registros PTR válidos.
+- Configuração individual de cada host.
+- Correspondência entre nomes e interfaces.
+- Validação do YAML.
+- Compatibilidade com o método de inicialização utilizado.
+
+Para nosso futuro laboratório, a instalação com endereçamento estático e Redfish Virtual Media é particularmente interessante por permitir estudar detalhadamente as dependências de rede do ambiente físico.
+
+---
+
+# 14. API VIP — Virtual IP da API Kubernetes
+
+## 14.1. O que é um VIP?
+
+Um Virtual IP é um endereço utilizado como ponto estável de acesso a um serviço.
+
+Considere três masters:
+
+```text
+Master 01: 192.168.10.11
+Master 02: 192.168.10.12
+Master 03: 192.168.10.13
+```
+
+Se os usuários precisassem acessar individualmente cada master, teríamos três possíveis destinos administrativos.
+
+O API VIP fornece um endereço único:
+
+```text
+192.168.10.5
+```
+
+O DNS fornece o nome correspondente:
+
+```text
+api.mgmt-01.example.com
+```
+
+```mermaid
+flowchart TB
+
+    USER["Administrador"]
+
+    DNS["api.mgmt-01.example.com"]
+
+    VIP["API VIP<br/>192.168.10.5:6443"]
+
+    LB["Mecanismo de balanceamento da API"]
+
+    M1["Master 01<br/>192.168.10.11:6443"]
+
+    M2["Master 02<br/>192.168.10.12:6443"]
+
+    M3["Master 03<br/>192.168.10.13:6443"]
+
+    USER --> DNS
+
+    DNS --> VIP
+
+    VIP --> LB
+
+    LB --> M1
+    LB --> M2
+    LB --> M3
+
+    style VIP fill:#bbdefb,stroke:#1565c0,color:#111
+```
+
+O VIP fornece uma identidade de rede estável, enquanto o mecanismo de balanceamento seleciona os destinos que atenderão às conexões.
+
+---
+
+## 14.2. Configuração no install-config.yaml
+
+```yaml
+platform:
+  baremetal:
+
+    apiVIPs:
+      - 192.168.10.5
+```
+
+Observe que o parâmetro recebe um endereço IP.
+
+A documentação orienta utilizar o endereço virtual em vez do FQDN nesse campo.
+
+Exemplo correto:
+
+```yaml
+apiVIPs:
+  - 192.168.10.5
+```
+
+Exemplo incompatível com essa orientação:
+
+```yaml
+apiVIPs:
+  - api.mgmt-01.example.com
+```
+
+O endereço precisa ser reservado dentro da rede definida por `machineNetwork`, considerando o modelo convencional de configuração dos VIPs do IPI.
+
+Caso o valor não seja fornecido, a documentação informa que o instalador pode utilizar o DNS para determinar o endereço correspondente a:
+
+```text
+api.mgmt-01.example.com
+```
+
+Para facilitar a auditoria da configuração, minha preferência seria declarar explicitamente os VIPs no arquivo e manter os registros DNS coerentes com esses valores.
+
+📖 [Additional installation configuration parameters — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 14.3. Quais serviços utilizam o endpoint administrativo?
+
+No modelo de balanceamento documentado, existem dois serviços importantes associados à infraestrutura de API.
+
+| Porta | Serviço | Consumidor |
+|---:|---|---|
+| 6443/TCP | OpenShift/Kubernetes API | Administradores e componentes do cluster |
+| 22623/TCP | Machine Config API | Nodes do OpenShift durante a obtenção de configurações |
+
+Essa distinção é importante porque um servidor pode alcançar a API Kubernetes e ainda assim apresentar problemas durante sua inicialização por não alcançar o serviço de configuração.
+
+---
+
+# 15. Machine Config Server e a porta 22623
+
+Essa é uma das dependências mais importantes durante o bootstrap dos servidores OpenShift.
+
+## 15.1. Finalidade
+
+A documentação identifica a porta `22623/TCP` como utilizada pelo serviço que pode disponibilizar configurações Ignition necessárias à inicialização dos nodes.
+
+O endereço funcional normalmente associado à comunicação interna utiliza o domínio da API interna do cluster.
+
+A infraestrutura de balanceamento deve permitir que os nodes alcancem esse serviço durante as etapas necessárias da instalação.
+
+```mermaid
+flowchart TB
+
+    M1["Novo servidor Master"]
+
+    W1["Novo servidor Worker"]
+
+    ENDPOINT["Endpoint interno de configuração"]
+
+    LB["Balanceamento TCP 22623"]
+
+    BOOT["Bootstrap<br/>Machine Config Service"]
+
+    CP1["Master 01<br/>22623"]
+
+    CP2["Master 02<br/>22623"]
+
+    CP3["Master 03<br/>22623"]
+
+    M1 --> ENDPOINT
+    W1 --> ENDPOINT
+
+    ENDPOINT --> LB
+
+    LB --> BOOT
+    LB --> CP1
+    LB --> CP2
+    LB --> CP3
+
+    style BOOT fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+O conjunto de destinos varia conforme a fase da instalação e o modelo de balanceamento utilizado.
+
+---
+
+## 15.2. Diferença entre 6443 e 22623
+
+| Característica | 6443 | 22623 |
+|---|---|---|
+| Serviço | Kubernetes API | Machine Config API |
+| Administração por `oc` | Sim | Não |
+| Comunicação dos componentes Kubernetes | Sim | Função específica de configuração |
+| Disponibilização de configurações Ignition | Não é a finalidade do serviço | Sim |
+| Acesso por usuários externos autorizados | Sim | Não deve ser disponibilizado a esses usuários |
+| Acesso pelos nodes do OpenShift | Sim | Sim |
+
+A documentação é explícita ao estabelecer que, em um balanceador administrado pelo usuário, a porta de frontend `22623` deve ser acessível somente pelos nodes OpenShift.
+
+> **Alerta de segurança:** não publique a porta `22623` indiscriminadamente para usuários externos ou para a internet. Sua finalidade é atender à infraestrutura de configuração dos nodes.
+
+---
+
+## 15.3. Cenário típico de falha
+
+Imagine:
+
+```text
+DNS da API:             OK
+Acesso TCP 6443:        OK
+Acesso TCP 22623:       FALHA
+BMC:                    OK
+Instalação do RHCOS:    OK
+Ingresso do worker:     FALHA
+```
+
+Essa combinação é possível porque a máquina já foi provisionada fisicamente, mas ainda depende das configurações necessárias à sua inicialização como node OpenShift.
+
+É importante distinguir:
+
+1. A entrega da imagem Live pelo Ironic.
+2. A instalação do RHCOS no disco.
+3. A obtenção das configurações de inicialização.
+4. A comunicação posterior com a API Kubernetes.
+
+Cada estágio possui requisitos próprios de conectividade.
+
+---
+
+# 16. Ingress VIP — Endereço virtual das aplicações
+
+## 16.1. Finalidade
+
+O Ingress VIP fornece um endereço estável para os serviços publicados pelo Ingress Controller do OpenShift.
+
+No exemplo:
+
+```text
+Ingress VIP: 192.168.10.6
+```
+
+Registro DNS:
+
+```text
+*.apps.mgmt-01.example.com
+```
+
+Configuração:
+
+```yaml
+platform:
+  baremetal:
+
+    ingressVIPs:
+      - 192.168.10.6
+```
+
+## 16.2. Fluxo de acesso
+
+Considere o acesso à console:
+
+```text
+https://console-openshift-console.apps.mgmt-01.example.com
+```
+
+```mermaid
+sequenceDiagram
+
+    autonumber
+
+    participant U as Navegador
+
+    participant D as DNS
+
+    participant VIP as Ingress VIP
+
+    participant LB as Load Balancer
+
+    participant R as OpenShift Router
+
+    participant APP as Backend da Console
+
+    U->>D: Resolve hostname da console
+
+    D-->>U: 192.168.10.6
+
+    U->>VIP: Conexão TCP 443
+
+    VIP->>LB: Encaminhamento
+
+    LB->>R: Seleção de router disponível
+
+    R->>R: Identifica Route correspondente
+
+    R->>APP: Encaminha requisição
+
+    APP-->>U: Resposta da aplicação pelo caminho estabelecido
+```
+
+## 16.3. Onde estão os routers?
+
+Por padrão, a documentação identifica os workers como os nodes que executam os pods do Ingress Controller.
+
+Em uma arquitetura com servidores de infraestrutura dedicados, podemos planejar o posicionamento dos routers nesses servidores.
+
+Exemplo:
+
+| Node | IP | Função |
+|---|---|---|
+| Infra 01 | `192.168.10.21` | Ingress |
+| Infra 02 | `192.168.10.22` | Ingress |
+| Infra 03 | `192.168.10.23` | Ingress |
+
+Essa movimentação exige que o balanceador esteja configurado de forma compatível com os hosts realmente elegíveis para executar os routers.
+
+A documentação alerta que uma mudança de posicionamento para um node ausente dos destinos do balanceador administrado pelo usuário pode causar indisponibilidade.
+
+> **O backend do Ingress deve acompanhar o posicionamento real dos Ingress Controllers.**
+
+📖 [Services for a user-managed load balancer — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-nw_osp_services_external_load_balancer_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 17. API VIP versus Ingress VIP
+
+Embora ambos representem endereços virtuais, possuem consumidores e responsabilidades diferentes.
+
+| Característica | API VIP | Ingress VIP |
+|---|---|---|
+| Endereço do exemplo | `192.168.10.5` | `192.168.10.6` |
+| DNS principal | `api.mgmt-01.example.com` | `*.apps.mgmt-01.example.com` |
+| Porta principal | 6443 | 443 e 80 |
+| Serviço adicional relevante | Machine Config API 22623 | Health check dos routers em 1936 |
+| Backend permanente | Control plane nodes | Nodes com Ingress Controller |
+| Administração por `oc` | Sim | Não é o destino principal da API |
+| Console web | Depende da API para funcionamento | Publicada pelo Ingress |
+| Aplicações | Administração de seus objetos | Acesso aos serviços publicados |
+
+## 17.1. Por que uma falha em um VIP não implica necessariamente falha no outro?
+
+Considere:
+
+```text
+API VIP:     Operacional
+Ingress VIP: Indisponível
+```
+
+Podemos observar:
+
+```bash
+oc get nodes
+```
+
+Funcionando normalmente, enquanto a console web e as aplicações publicadas por Routes estão indisponíveis.
+
+Agora considere:
+
+```text
+API VIP:     Indisponível
+Ingress VIP: Operacional
+```
+
+Algumas aplicações existentes podem continuar atendendo requisições, enquanto as operações administrativas pela API apresentam falhas.
+
+Isso depende da continuidade dos routers, dos backends e das demais dependências das aplicações.
+
+---
+
+# 18. Balanceamento padrão do IPI Bare Metal
+
+Uma das principais vantagens do modelo IPI é a possibilidade de utilizar o mecanismo de balanceamento padrão disponibilizado pela plataforma.
+
+A documentação também oferece a possibilidade de substituí-lo, total ou parcialmente, por um balanceador administrado pelo usuário.
+
+## 18.1. Precisamos obrigatoriamente de um F5 ou HAProxy externo?
+
+**Não.**
+
+A existência de um balanceador externo previamente configurado não é uma exigência universal do modelo IPI Bare Metal.
+
+O procedimento permite utilizar a solução de balanceamento padrão e configurar os endereços virtuais correspondentes.
+
+```yaml
+platform:
+  baremetal:
+
+    apiVIPs:
+      - 192.168.10.5
+
+    ingressVIPs:
+      - 192.168.10.6
+```
+
+A responsabilidade do administrador inclui:
+
+- Reservar os endereços apropriados.
+- Configurar o DNS.
+- Garantir conectividade adequada.
+- Evitar conflitos de IP.
+- Garantir que a infraestrutura física permita o funcionamento dos serviços.
+
+## 18.2. VIP e Load Balancer são a mesma coisa?
+
+Não.
+
+São conceitos relacionados, mas possuem funções diferentes.
+
+```mermaid
+flowchart LR
+
+    DNS["Nome DNS"]
+
+    VIP["Endereço virtual"]
+
+    LB["Mecanismo de distribuição"]
+
+    B1["Backend 01"]
+
+    B2["Backend 02"]
+
+    B3["Backend 03"]
+
+    DNS --> VIP
+
+    VIP --> LB
+
+    LB --> B1
+    LB --> B2
+    LB --> B3
+```
+
+| Elemento | Função |
+|---|---|
+| DNS | Identificar o endereço de destino |
+| VIP | Disponibilizar um endereço estável |
+| Load Balancer | Distribuir conexões |
+| Health Check | Determinar quais destinos podem receber conexões |
+| Backend | Executar o serviço solicitado |
+
+Em uma investigação de indisponibilidade, precisamos verificar separadamente a resolução do endereço, a entrega do tráfego ao VIP e a disponibilidade dos backends.
+
+## 18.3. Limite da descrição dos mecanismos internos
+
+As referências específicas de instalação 4.22 utilizadas nesta aula confirmam o balanceador padrão, os parâmetros de VIP e a alternativa de balanceamento administrado pelo usuário.
+
+Entretanto, não apresentaram detalhamento suficiente para estabelecer, em todas as configurações IPI Bare Metal 4.22:
+
+- O processo interno exato de eleição do proprietário de cada VIP.
+- A implementação específica de Keepalived e VRRP.
+- A localização exata de cada instância interna de HAProxy.
+- Os intervalos utilizados para o failover dos VIPs.
+- A sequência de anúncios ARP durante cada transição.
+
+Por esse motivo, os diagramas desta aula representam a arquitetura funcional do balanceamento. Os detalhes internos desses mecanismos precisam de validação documental específica antes de serem utilizados como procedimento de troubleshooting ou configuração de firewall.
+
+---
+
+# 19. Balanceamento administrado externamente — User-managed Load Balancer
+
+Em ambientes corporativos, é comum já existir uma infraestrutura centralizada de balanceamento.
+
+Por exemplo:
+
+- Appliances F5.
+- Infraestrutura dedicada de HAProxy.
+- Appliances virtuais ou físicos utilizados pela organização.
+
+A documentação do OpenShift 4.22 estabelece suporte à utilização de balanceadores administrados pelo usuário para os seguintes serviços:
+
+- Ingress Controller.
+- OpenShift API.
+- OpenShift MachineConfig API.
+
+É possível escolher um serviço ou todos eles, conforme a arquitetura.
+
+A configuração externa somente do Ingress Controller é apresentada como uma alternativa comum.
+
+📖 [Services for a user-managed load balancer — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-nw_osp_services_external_load_balancer_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 19.1. Arquitetura com balanceador externo
+
+```mermaid
+flowchart TB
+
+    ADMIN["Administradores"]
+
+    NODES["Nodes OpenShift"]
+
+    USERS["Usuários"]
+
+    subgraph LB["Infraestrutura de Load Balancing"]
+
+        FRONTAPI["192.168.10.5<br/>TCP 6443"]
+
+        FRONTMCS["192.168.10.5<br/>TCP 22623"]
+
+        FRONTAPP["192.168.10.6<br/>TCP 80 e 443"]
+
+    end
+
+    subgraph MASTER["Control Plane Nodes"]
+
+        M1["Master 01"]
+
+        M2["Master 02"]
+
+        M3["Master 03"]
+
+    end
+
+    subgraph INFRA["Nodes com Ingress Controller"]
+
+        I1["Infra 01"]
+
+        I2["Infra 02"]
+
+        I3["Infra 03"]
+
+    end
+
+    ADMIN --> FRONTAPI
+
+    NODES --> FRONTAPI
+
+    NODES --> FRONTMCS
+
+    USERS --> FRONTAPP
+
+    FRONTAPI --> MASTER
+
+    FRONTMCS --> MASTER
+
+    FRONTAPP --> INFRA
+
+    style LB fill:#e3f2fd,stroke:#1565c0,color:#111
+    style MASTER fill:#fff3e0,stroke:#ef6c00,color:#111
+    style INFRA fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+## 19.2. Requisitos de conectividade
+
+A documentação de reserva de IPs para bare metal estabelece que os serviços de balanceamento externo e os control plane nodes devem utilizar a mesma rede de camada 2 e a mesma VLAN quando VLANs forem utilizadas para essa comunicação.
+
+Essa condição precisa ser considerada especialmente na integração com balanceadores corporativos que atendem vários segmentos de rede.
+
+O desenho da interface de backend do balanceador precisa respeitar essa exigência.
+
+Além disso:
+
+- Os IPs dos control plane nodes utilizados como backends devem permanecer estáveis.
+- Os nodes de Ingress precisam estar corretamente definidos.
+- Os serviços devem ser monitorados individualmente.
+- A configuração do fabricante precisa ser compatível com o comportamento esperado pela instalação.
+
+📖 [Reserving IP addresses for nodes with the DHCP server — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_reserving_ip_addresses_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 20. Matriz de configuração dos balanceadores
+
+Esta é uma das tabelas mais importantes para utilizar em uma reunião com a equipe de redes.
+
+Os valores de frontend são exemplos aplicados ao nosso projeto.
+
+| Serviço | Frontend | Porta | Backend | Porta de backend |
+|---|---|---:|---|---:|
+| API OpenShift | `192.168.10.5` | 6443 | Masters | 6443 |
+| Machine Config API | `192.168.10.5` | 22623 | Masters | 22623 |
+| Ingress HTTP | `192.168.10.6` | 80 | Nodes com routers | 80 |
+| Ingress HTTPS | `192.168.10.6` | 443 | Nodes com routers | 443 |
+
+Durante o bootstrap, também devem ser consideradas as dependências temporárias relacionadas à Bootstrap VM, conforme o fluxo de balanceamento utilizado.
+
+## 20.1. Pool de API
+
+```text
+Virtual Server:
+192.168.10.5:6443
+
+Pool:
+192.168.10.11:6443
+192.168.10.12:6443
+192.168.10.13:6443
+```
+
+## 20.2. Pool de Machine Config API
+
+```text
+Virtual Server:
+192.168.10.5:22623
+
+Pool:
+192.168.10.11:22623
+192.168.10.12:22623
+192.168.10.13:22623
+```
+
+## 20.3. Pool de Ingress HTTP
+
+```text
+Virtual Server:
+192.168.10.6:80
+
+Pool:
+192.168.10.21:80
+192.168.10.22:80
+192.168.10.23:80
+```
+
+## 20.4. Pool de Ingress HTTPS
+
+```text
+Virtual Server:
+192.168.10.6:443
+
+Pool:
+192.168.10.21:443
+192.168.10.22:443
+192.168.10.23:443
+```
+
+Os exemplos de Ingress consideram que os routers já estão posicionados nos servidores de infraestrutura.
+
+Se estiverem executando nos workers, os endereços dos backends deverão representar esses workers.
+
+---
+
+# 21. Health Checks do balanceador
+
+Um balanceador de produção precisa conseguir identificar se o serviço de destino está em condições de receber novas conexões.
+
+Verificar somente se uma porta TCP está aberta pode fornecer uma visão insuficiente sobre a disponibilidade do serviço.
+
+A documentação de configuração do balanceador externo fornece exemplos específicos de health checks para os componentes do OpenShift.
+
+## 21.1. Matriz de health checks documentada
+
+| Serviço | Protocolo | Porta | Endpoint | Intervalo | Timeout | Rise | Fall |
+|---|---|---:|---|---:|---:|---:|---:|
+| Kubernetes API | HTTPS | 6443 | `/readyz` | 10 s | 10 s | 2 | 2 |
+| Machine Config API | HTTPS | 22623 | `/healthz` | 10 s | 10 s | 2 | 2 |
+| Ingress Controller | HTTP | 1936 | `/healthz/ready` | 10 s | 5 s | 2 | 2 |
+
+Esses valores são exemplos fornecidos pela documentação e devem ser adaptados às funcionalidades e à sintaxe do balanceador utilizado.
+
+📖 [Configuring a user-managed load balancer — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-nw_osp_configuring_external_load_balancer_ipi_install_installation_workflow)
+
+---
+
+## 21.2. Health check do Kubernetes API Server
+
+Exemplo:
+
+```text
+https://192.168.10.11:6443/readyz
+```
+
+O objetivo é identificar se a instância do API Server está pronta para atender às requisições consideradas pelo mecanismo de readiness.
+
+Consulta de diagnóstico:
+
+```bash
+curl -k https://192.168.10.11:6443/readyz
+```
+
+Exemplo de resposta saudável:
+
+```text
+ok
+```
+
+Para uma investigação administrativa por meio do próprio cluster:
+
+```bash
+oc get --raw='/readyz?verbose'
+```
+
+A consulta permite observar os resultados disponibilizados pelo endpoint de readiness.
+
+A opção `-k` dos exemplos de `curl` ignora a validação do certificado TLS e deve ser utilizada somente para diagnóstico controlado. A validação de produção deve considerar a cadeia de confiança adequada.
+
+---
+
+## 21.3. Health check do Machine Config Server
+
+Exemplo:
+
+```text
+https://192.168.10.11:22623/healthz
+```
+
+Consulta de diagnóstico realizada a partir de uma origem autorizada:
+
+```bash
+curl -k -o /dev/null \
+  -s \
+  -w '%{http_code}\n' \
+  https://192.168.10.11:22623/healthz
+```
+
+Resultado esperado para um backend saudável:
+
+```text
+200
+```
+
+Observe que estamos verificando a saúde do serviço.
+
+Não precisamos solicitar o conteúdo de configuração Ignition de um node para validar esse endpoint.
+
+---
+
+## 21.4. Health check do Ingress Controller
+
+Exemplo:
+
+```text
+http://192.168.10.21:1936/healthz/ready
+```
+
+Consulta:
+
+```bash
+curl -o /dev/null \
+  -s \
+  -w '%{http_code}\n' \
+  http://192.168.10.21:1936/healthz/ready
+```
+
+Resultado esperado:
+
+```text
+200
+```
+
+A porta `1936` é utilizada pelo health check do router no exemplo documentado.
+
+O tráfego dos usuários continua sendo encaminhado para as portas `80` e `443`.
+
+```mermaid
+flowchart LR
+
+    LB["Load Balancer"]
+
+    ROUTER["Ingress Controller"]
+
+    USER["Usuário"]
+
+    USER -->|"HTTPS 443"| LB
+
+    LB -->|"Tráfego HTTP 80 ou HTTPS 443"| ROUTER
+
+    LB -.->|"Health Check HTTP 1936"| ROUTER
+```
+
+Não há necessidade de disponibilizar esse endpoint de verificação ao público geral.
+
+---
+
+## 21.5. Como interpretar Rise e Fall?
+
+Considere:
+
+```text
+Intervalo: 10 segundos
+Rise: 2
+Fall: 2
+```
+
+Conceitualmente:
+
+- Duas verificações malsucedidas consecutivas podem retirar um destino da rotação.
+- Duas verificações bem-sucedidas consecutivas podem permitir seu retorno.
+
+O tempo efetivo dependerá do momento da falha, do timeout, do algoritmo do balanceador e de como ele implementa essas verificações.
+
+Não devemos transformar o intervalo multiplicado pelo número de verificações em uma garantia universal de tempo de recuperação.
+
+---
+
+# 22. Exemplo de configuração de HAProxy externo
+
+A documentação utiliza exemplos de HAProxy em modo TCP para demonstrar a configuração de balanceamento.
+
+A seguir, apresentaremos uma adaptação para nosso ambiente.
+
+> **Importante:** este exemplo representa os serviços e destinos permanentes do cluster. Não é uma configuração integral pronta para implantação. O fluxo de instalação deve contemplar também os destinos temporários, a disponibilidade dos próprios balanceadores e a seleção correta do modo de balanceamento no IPI.
+
+## 22.1. Balanceamento da API
+
+```haproxy
+listen mgmt-01-api-6443
+    bind 192.168.10.5:6443
+    mode tcp
+    balance roundrobin
+
+    option httpchk
+    http-check connect ssl
+    http-check send meth GET uri /readyz
+    http-check expect status 200
+
+    server master-01 192.168.10.11:6443 check inter 10s rise 2 fall 2
+    server master-02 192.168.10.12:6443 check inter 10s rise 2 fall 2
+    server master-03 192.168.10.13:6443 check inter 10s rise 2 fall 2
+```
+
+### Significado dos parâmetros
+
+| Parâmetro | Finalidade |
+|---|---|
+| `bind` | Endereço e porta de frontend |
+| `mode tcp` | Encaminhamento no nível de transporte |
+| `balance roundrobin` | Distribuição de conexões entre destinos elegíveis |
+| `option httpchk` | Habilita verificações HTTP |
+| `http-check connect ssl` | Utiliza TLS na conexão de verificação |
+| `/readyz` | Endpoint de readiness da API |
+| `expect status 200` | Considera a resposta HTTP 200 como saudável |
+| `rise 2` | Verificações necessárias para retorno |
+| `fall 2` | Verificações necessárias para retirada |
+
+A configuração definitiva deve incluir o tratamento adequado de timeout, certificados, confiança TLS, logging e demais parâmetros exigidos pela versão do HAProxy utilizada.
+
+---
+
+## 22.2. Balanceamento do Machine Config Server
+
+```haproxy
+listen mgmt-01-machine-config-22623
+    bind 192.168.10.5:22623
+    mode tcp
+    balance roundrobin
+
+    option httpchk
+    http-check connect ssl
+    http-check send meth GET uri /healthz
+    http-check expect status 200
+
+    server master-01 192.168.10.11:22623 check inter 10s rise 2 fall 2
+    server master-02 192.168.10.12:22623 check inter 10s rise 2 fall 2
+    server master-03 192.168.10.13:22623 check inter 10s rise 2 fall 2
+```
+
+O acesso ao frontend desse serviço precisa permanecer restrito aos nodes autorizados do OpenShift, conforme os requisitos de segurança documentados.
+
+---
+
+## 22.3. Balanceamento do Ingress HTTPS
+
+```haproxy
+listen mgmt-01-ingress-443
+    bind 192.168.10.6:443
+    mode tcp
+    balance roundrobin
+
+    option httpchk
+    http-check connect
+    http-check send meth GET uri /healthz/ready
+    http-check expect status 200
+
+    server infra-01 192.168.10.21:443 check port 1936 inter 10s rise 2 fall 2
+    server infra-02 192.168.10.22:443 check port 1936 inter 10s rise 2 fall 2
+    server infra-03 192.168.10.23:443 check port 1936 inter 10s rise 2 fall 2
+```
+
+Observe a diferença entre:
+
+```text
+Porta do serviço:      443
+Porta de health check: 1936
+```
+
+O balanceador utiliza o endpoint de readiness do Ingress Controller para decidir se o destino está disponível.
+
+---
+
+## 22.4. Balanceamento do Ingress HTTP
+
+```haproxy
+listen mgmt-01-ingress-80
+    bind 192.168.10.6:80
+    mode tcp
+    balance roundrobin
+
+    option httpchk
+    http-check connect
+    http-check send meth GET uri /healthz/ready
+    http-check expect status 200
+
+    server infra-01 192.168.10.21:80 check port 1936 inter 10s rise 2 fall 2
+    server infra-02 192.168.10.22:80 check port 1936 inter 10s rise 2 fall 2
+    server infra-03 192.168.10.23:80 check port 1936 inter 10s rise 2 fall 2
+```
+
+Esses exemplos são adaptações didáticas das funções apresentadas pela documentação oficial. Não foram executados ou validados em uma instância específica do HAProxy.
+
+A Red Hat ressalta que as configurações de balanceamento dependem do fabricante e que os exemplos devem ser utilizados como orientação.
+
+---
+
+# 23. O balanceamento durante o bootstrap
+
+Essa é uma das etapas mais importantes da instalação.
+
+Durante o início do deployment, os servidores de control plane ainda não possuem todos os seus componentes permanentemente operacionais.
+
+A infraestrutura temporária da Bootstrap VM participa da formação do cluster.
+
+A documentação de configuração do balanceador administrado pelo usuário apresenta exemplos com a inclusão do bootstrap nos serviços das portas `6443` e `22623`.
+
+## 23.1. Fase inicial
+
+```mermaid
+flowchart TB
+
+    API["Frontend API<br/>6443"]
+
+    MCS["Frontend Machine Config<br/>22623"]
+
+    BOOT["Bootstrap VM<br/>192.168.10.8"]
+
+    M1["Master 01<br/>192.168.10.11"]
+
+    M2["Master 02<br/>192.168.10.12"]
+
+    M3["Master 03<br/>192.168.10.13"]
+
+    API --> BOOT
+    API --> M1
+    API --> M2
+    API --> M3
+
+    MCS --> BOOT
+    MCS --> M1
+    MCS --> M2
+    MCS --> M3
+
+    style BOOT fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+Um exemplo de backend temporário para API seria:
+
+```haproxy
+server bootstrap 192.168.10.8:6443 check inter 10s rise 2 fall 2
+```
+
+E para Machine Config API:
+
+```haproxy
+server bootstrap 192.168.10.8:22623 check inter 10s rise 2 fall 2
+```
+
+Essas entradas representam o modelo externo durante a fase em que o bootstrap participa do serviço. Devem ser compatibilizadas com o procedimento efetivo de instalação escolhido.
+
+## 23.2. Fase de transição
+
+À medida que os masters são configurados, seus componentes passam a disponibilizar os serviços permanentes.
+
+```mermaid
+sequenceDiagram
+
+    autonumber
+
+    participant INST as Instalador
+
+    participant BOOT as Bootstrap VM
+
+    participant LB as Load Balancer
+
+    participant M1 as Master 01
+
+    participant M2 as Master 02
+
+    participant M3 as Master 03
+
+    INST->>BOOT: Inicialização do ambiente temporário
+
+    LB->>BOOT: Verificação dos serviços disponíveis
+
+    BOOT->>M1: Configuração inicial
+
+    BOOT->>M2: Configuração inicial
+
+    BOOT->>M3: Configuração inicial
+
+    M1-->>LB: Serviços operacionais
+
+    M2-->>LB: Serviços operacionais
+
+    M3-->>LB: Serviços operacionais
+
+    INST->>INST: Transferência do gerenciamento
+
+    INST->>BOOT: Remoção da Bootstrap VM
+
+    LB->>M1: Tráfego permanente
+
+    LB->>M2: Tráfego permanente
+
+    LB->>M3: Tráfego permanente
+```
+
+## 23.3. Fase permanente
+
+Depois que o bootstrap é concluído e a VM temporária é removida, o ambiente permanente precisa atender às requisições sem depender daquele endereço.
+
+```mermaid
+flowchart TB
+
+    API["API VIP<br/>6443"]
+
+    MCS["Machine Config API<br/>22623"]
+
+    M1["Master 01"]
+
+    M2["Master 02"]
+
+    M3["Master 03"]
+
+    API --> M1
+    API --> M2
+    API --> M3
+
+    MCS --> M1
+    MCS --> M2
+    MCS --> M3
+```
+
+Em uma configuração de balanceamento externo com backends mantidos manualmente, a entrada temporária de bootstrap deverá ser tratada conforme o procedimento de transição, evitando mantê-la como destino permanente.
+
+---
+
+# 24. Diferença entre o balanceador padrão e o balanceador externo
+
+## 24.1. Modelo padrão da plataforma
+
+```mermaid
+flowchart TB
+
+    DNS["DNS externo"]
+
+    subgraph CLUSTER["OpenShift IPI Bare Metal"]
+
+        API["API VIP"]
+
+        INGRESS["Ingress VIP"]
+
+        INTERNAL["Balanceamento administrado pela plataforma"]
+
+        CP["Control Plane"]
+
+        ROUTERS["Ingress Controllers"]
+
+        API --> INTERNAL
+        INGRESS --> INTERNAL
+
+        INTERNAL --> CP
+        INTERNAL --> ROUTERS
+
+    end
+
+    DNS --> API
+    DNS --> INGRESS
+```
+
+### Vantagens
+
+- Menor dependência inicial de equipamentos externos.
+- Integração com o fluxo de implantação da plataforma.
+- Menor quantidade de pools externos mantidos pela equipe.
+- Simplificação do laboratório.
+
+### Cuidados
+
+- Disponibilidade da infraestrutura que hospeda os VIPs.
+- Rede de camada 2 compatível com o mecanismo utilizado.
+- Ausência de conflitos de endereçamento.
+- Conhecimento dos mecanismos internos para troubleshooting.
+
+---
+
+## 24.2. Modelo com balanceamento externo
+
+```mermaid
+flowchart TB
+
+    DNS["DNS externo"]
+
+    subgraph LB["Infraestrutura corporativa"]
+
+        API["Virtual Server API"]
+
+        MCS["Virtual Server Machine Config"]
+
+        APPS["Virtual Server Ingress"]
+
+    end
+
+    subgraph OCP["OpenShift"]
+
+        MASTERS["Control Plane Nodes"]
+
+        ROUTERS["Ingress Controller Nodes"]
+
+    end
+
+    DNS --> LB
+
+    API --> MASTERS
+
+    MCS --> MASTERS
+
+    APPS --> ROUTERS
+```
+
+### Vantagens
+
+- Integração com infraestrutura corporativa existente.
+- Monitoramento centralizado dos serviços de balanceamento.
+- Controle detalhado dos health checks.
+- Possibilidade de políticas administrativas padronizadas.
+- Integração com processos existentes de rede e segurança.
+
+### Cuidados
+
+- Dependência da disponibilidade dos próprios balanceadores.
+- Necessidade de manter os pools atualizados.
+- Coordenação durante bootstrap e operações posteriores.
+- Configuração correta das portas e controles de acesso.
+- Validação de mudanças no posicionamento dos routers.
+- Coordenação com a equipe responsável pelos appliances.
+
+## 24.3. Comparação
+
+| Característica | Balanceamento padrão | Balanceamento externo |
+|---|---|---|
+| Administração | Plataforma OpenShift | Equipe responsável pelo LB |
+| Infraestrutura adicional | Conforme desenho padrão | Necessária |
+| Configuração dos backends | Administrada pela plataforma conforme seu mecanismo | Responsabilidade externa |
+| Health checks | Conforme implementação da plataforma | Configuráveis no equipamento |
+| Integração com F5 corporativo | Não necessária | Possível |
+| Dependência da equipe de redes | Menor para administração de pools | Maior |
+| Possibilidade de substituir somente Ingress | Não se aplica | Sim |
+| Possibilidade de substituir API e Machine Config | Não se aplica | Sim |
+
+### Qual modelo utilizaria no nosso laboratório?
+
+Minha escolha inicial seria o balanceamento padrão do IPI Bare Metal.
+
+Isso permitirá estudar o comportamento nativo do cluster antes de introduzir dependências adicionais.
+
+Para produção, avaliaria a integração com um balanceador externo caso a organização já possua uma infraestrutura altamente disponível, monitorada e administrada por uma equipe especializada.
+
+Também consideraria um desenho híbrido, mantendo o mecanismo padrão para a API administrativa e utilizando balanceamento externo para o Ingress.
+
+---
+
+# 25. Como o OpenShift identifica o endereço IP correto dos nodes?
+
+Esse é um aspecto particularmente importante em servidores com várias NICs, VLANs e bonds.
+
+Considere um worker físico com os seguintes endereços:
+
+| Interface | IP | Finalidade |
+|---|---|---|
+| `eno1` | `172.22.0.15` | Provisionamento |
+| `bond0` ou interface operacional correspondente | `192.168.10.31` | Rede principal |
+| `bond1.40` | `192.168.40.31` | Storage |
+| `bond1.50` | `192.168.50.31` | Migração |
+
+A pergunta é:
+
+**Como o OpenShift determina qual desses endereços deverá representar o node na infraestrutura administrativa?**
+
+## 25.1. O componente baremetal-runtimecfg
+
+A documentação do OpenShift 4.22 apresenta o componente `baremetal-runtimecfg`, responsável pela lógica de seleção de endereços entre a infraestrutura física e o control plane Kubernetes.
+
+A ferramenta considera:
+
+1. O parâmetro `NODEIP_HINT`.
+2. Os endereços dos VIPs de API e Ingress.
+3. A identificação de um endereço na mesma sub-rede.
+4. Na ausência de correspondência, a interface associada à rota padrão.
+
+```mermaid
+flowchart TD
+
+    START["Servidor com múltiplos endereços"]
+
+    CHECK["Avaliar NODEIP_HINT e VIPs"]
+
+    MATCH{"Existe IP na sub-rede correspondente?"}
+
+    SELECT["Selecionar endereço candidato"]
+
+    ROUTE["Consultar rota padrão"]
+
+    ROUTEIP["Selecionar IP da interface da rota padrão"]
+
+    END["Endereço operacional do node"]
+
+    START --> CHECK
+
+    CHECK --> MATCH
+
+    MATCH -->|Sim| SELECT
+
+    MATCH -->|Não| ROUTE
+
+    ROUTE --> ROUTEIP
+
+    SELECT --> END
+
+    ROUTEIP --> END
+```
+
+A ferramenta utiliza ainda critérios de prioridade para ordenar endereços candidatos.
+
+Entre eles:
+
+- Prioridade da rota padrão.
+- Índice da interface.
+- Família do endereço.
+- Sub-rede contendo o gateway padrão.
+- Características do endereço.
+- Ordenação estável.
+
+A documentação alerta para potenciais problemas quando uma interface principal, como `br-ex`, possui múltiplos endereços IP na mesma sub-rede.
+
+📖 [The baremetal-runtimecfg tool — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_baremetal_runtimecfg_ip_assignment_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 25.2. Exemplo de seleção correta
+
+```text
+API VIP:       192.168.10.5
+Ingress VIP:   192.168.10.6
+
+IP principal:  192.168.10.31
+IP storage:    192.168.40.31
+IP migration:  192.168.50.31
+```
+
+A interface operacional fornece um endereço na mesma sub-rede dos VIPs.
+
+Esse desenho facilita a identificação do IP principal esperado.
+
+## 25.3. Exemplo de configuração potencialmente problemática
+
+```text
+br-ex:
+  192.168.10.31/24
+  192.168.10.131/24
+```
+
+Se ambos os endereços puderem ser considerados candidatos, os critérios de ordenação poderão influenciar o endereço efetivamente selecionado durante a inicialização.
+
+Isso pode introduzir inconsistências entre:
+
+- Endereço esperado no DNS.
+- Reserva DHCP.
+- Endereço configurado no balanceador.
+- Endereço registrado no Kubernetes.
+- Identidade operacional do servidor.
+
+Para nossa arquitetura, devemos reduzir ambiguidades no endereçamento principal e planejar conscientemente os endereços secundários.
+
+---
+
+# 26. Integração com MetalLB e futuros Hosted Clusters
+
+Agora precisamos relacionar o que estamos aprendendo com a arquitetura final do projeto.
+
+O Management Cluster possuirá seus próprios endpoints administrativos.
+
+Posteriormente, cada Hosted Cluster também precisará de mecanismos de publicação de seus serviços.
+
+## 26.1. Exemplo de inventário futuro
+
+| Cluster | Endpoint | IP ilustrativo |
+|---|---|---|
+| Management | `api.mgmt-01.example.com` | `192.168.10.5` |
+| Management | `*.apps.mgmt-01.example.com` | `192.168.10.6` |
+| HCP Produção 01 | `api.hcp-prod-01.example.com` | `192.168.10.101` |
+| HCP Produção 01 | `*.apps.hcp-prod-01.example.com` | `192.168.10.102` |
+| HCP Produção 02 | `api.hcp-prod-02.example.com` | `192.168.10.103` |
+| HCP Produção 02 | `*.apps.hcp-prod-02.example.com` | `192.168.10.104` |
+| HCP Homologação | `api.hcp-hml-01.example.com` | `192.168.10.105` |
+| HCP Homologação | `*.apps.hcp-hml-01.example.com` | `192.168.10.106` |
+
+Os endereços dos Hosted Clusters representam uma hipótese de publicação com IPs dedicados.
+
+A quantidade efetiva de endereços consumidos dependerá das estratégias de publicação escolhidas para API, Ingress, Ignition, Konnectivity e demais serviços.
+
+## 26.2. Separação entre os mecanismos de balanceamento
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        MAPI["API VIP do Management Cluster"]
+
+        MING["Ingress VIP do Management Cluster"]
+
+        METAL["MetalLB"]
+
+        subgraph A["Hosted Cluster A"]
+
+            APIA["Endpoint API A"]
+
+            INGA["Endpoint Ingress A"]
+
+        end
+
+        subgraph B["Hosted Cluster B"]
+
+            APIB["Endpoint API B"]
+
+            INGB["Endpoint Ingress B"]
+
+        end
+
+        METAL -.-> APIA
+        METAL -.-> INGA
+        METAL -.-> APIB
+        METAL -.-> INGB
+
+    end
+
+    USERS["Clientes e administradores"]
+
+    USERS --> MAPI
+    USERS --> MING
+
+    USERS --> APIA
+    USERS --> APIB
+
+    USERS --> INGA
+    USERS --> INGB
+```
+
+As linhas pontilhadas representam uma possível utilização do MetalLB para Services publicados por LoadBalancer.
+
+A documentação de criação de Hosted Clusters sobre KubeVirt estabelece a configuração do MetalLB como pré-requisito para o fluxo apresentado.
+
+Entretanto, o planejamento dos VIPs utilizados na instalação inicial do Management Cluster possui um ciclo de vida próprio.
+
+### Ordem lógica do nosso projeto
+
+1. Preparar infraestrutura de DNS e endereçamento.
+2. Instalar o Management Cluster.
+3. Validar API e Ingress do Management Cluster.
+4. Implantar os componentes de infraestrutura necessários à virtualização.
+5. Configurar MetalLB conforme o desenho escolhido.
+6. Disponibilizar MCE e HyperShift.
+7. Criar e publicar os Hosted Clusters.
+
+Não devemos reservar o mesmo endereço simultaneamente para o VIP inicial do Management Cluster e para um pool de distribuição dinâmica do MetalLB.
+
+📖 [Deploying hosted control planes on OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro)
+
+---
+
+# 27. Plano de endereçamento consolidado para produção
+
+Com o conhecimento adquirido até aqui, podemos melhorar nosso plano original.
+
+## 27.1. Baremetal Network
+
+```text
+Rede:       192.168.10.0/24
+VLAN:       10
+Gateway:    192.168.10.1
+DNS:        192.168.10.2 e 192.168.10.3
+```
+
+| Intervalo | Finalidade | Administração |
+|---|---|---|
+| `.1` | Gateway | Infraestrutura de rede |
+| `.2–.3` | DNS | Infraestrutura corporativa |
+| `.5` | API VIP | Reserva exclusiva |
+| `.6` | Ingress VIP | Reserva exclusiva |
+| `.7` | Provisioner | IP estático ou reserva DHCP |
+| `.8` | Bootstrap externo | Reserva de instalação |
+| `.9–.10` | Reserva adicional para provisionamento | Conforme modelo escolhido |
+| `.11–.13` | Masters | IP estático ou reserva DHCP |
+| `.14–.20` | Reserva administrativa | Planejamento |
+| `.21–.23` | Infra nodes | IP estático ou reserva DHCP |
+| `.24–.30` | Expansão de infraestrutura | Planejamento |
+| `.31–.36` | Workers de virtualização | IP estático ou reserva DHCP |
+| `.37–.79` | Expansão dos workers físicos | Planejamento |
+| `.100–.150` | Pool preliminar para MetalLB | Reserva exclusiva |
+| `.151–.200` | Crescimento de serviços | Planejamento |
+
+Todas essas faixas são propostas de organização.
+
+O detalhamento dos dois IPs para os serviços de provisionamento no modo `Disabled` deverá ser compatibilizado com as configurações efetivas do bootstrap e do ambiente permanente, evitando duplicidade de reservas ou usos.
+
+## 27.2. Regras de consistência
+
+- Os VIPs não devem ser entregues a clientes comuns pelo DHCP.
+- Os endereços do MetalLB devem ser exclusivos.
+- Os servidores definidos como backends precisam manter endereços estáveis.
+- Os registros DNS precisam corresponder ao endereço planejado.
+- Os registros PTR devem ser consistentes com os hostnames.
+- As reservas de MAC precisam corresponder às interfaces que realmente solicitam o endereço.
+- Os endereços de provisionamento precisam permanecer separados de usos conflitantes.
+- A expansão futura dos Hosted Clusters deve ser considerada no dimensionamento do pool.
+
+---
+
+# 28. Validação prática antes da instalação
+
+Antes de executar o instalador, devemos realizar uma bateria de testes de infraestrutura.
+
+## 28.1. Validar a resolução da API
+
+```bash
+dig +short api.mgmt-01.example.com
+```
+
+Resultado esperado:
+
+```text
+192.168.10.5
+```
+
+## 28.2. Validar o wildcard de aplicações
+
+```bash
+dig +short test.apps.mgmt-01.example.com
+```
+
+Resultado esperado:
+
+```text
+192.168.10.6
+```
+
+Realize também um teste com um nome arbitrário:
+
+```bash
+dig +short validacao-123.apps.mgmt-01.example.com
+```
+
+O resultado esperado permanece:
+
+```text
+192.168.10.6
+```
+
+Essa segunda consulta ajuda a identificar casos em que apenas registros individuais foram cadastrados e o wildcard está ausente.
+
+---
+
+## 28.3. Validar a resolução reversa da API
+
+```bash
+dig -x 192.168.10.5 +short
+```
+
+Resultado esperado:
+
+```text
+api.mgmt-01.example.com.
+```
+
+## 28.4. Validar a resolução reversa dos nodes
+
+```bash
+dig -x 192.168.10.11 +short
+```
+
+Resultado esperado:
+
+```text
+master-01.mgmt-01.example.com.
+```
+
+Para consultar vários endereços:
+
+```bash
+for ip in 11 12 13 21 22 23 31 32 33 34 35 36
+do
+  printf '%-18s' "192.168.10.${ip}"
+  dig -x "192.168.10.${ip}" +short
+done
+```
+
+Resultado ilustrativo:
+
+```text
+192.168.10.11     master-01.mgmt-01.example.com.
+192.168.10.12     master-02.mgmt-01.example.com.
+192.168.10.13     master-03.mgmt-01.example.com.
+192.168.10.21     infra-01.mgmt-01.example.com.
+192.168.10.22     infra-02.mgmt-01.example.com.
+192.168.10.23     infra-03.mgmt-01.example.com.
+192.168.10.31     virt-01.mgmt-01.example.com.
+```
+
+---
+
+## 28.5. Validar os dois servidores DNS
+
+```bash
+dig @192.168.10.2 api.mgmt-01.example.com +short
+```
+
+```bash
+dig @192.168.10.3 api.mgmt-01.example.com +short
+```
+
+Ambos devem retornar:
+
+```text
+192.168.10.5
+```
+
+Depois, teste TCP:
+
+```bash
+dig +tcp @192.168.10.2 api.mgmt-01.example.com +short
+```
+
+```bash
+dig +tcp @192.168.10.3 api.mgmt-01.example.com +short
+```
+
+Uma divergência entre os servidores DNS pode produzir falhas intermitentes, dependendo de qual servidor respondeu a determinada consulta.
+
+---
+
+## 28.6. Validar o acesso à API depois que ela estiver disponível
+
+```bash
+curl -k https://api.mgmt-01.example.com:6443/readyz
+```
+
+Resultado esperado quando o serviço estiver pronto:
+
+```text
+ok
+```
+
+Antes da criação do cluster, é esperado que o serviço ainda não esteja atendendo, mesmo que o DNS já esteja corretamente configurado.
+
+Essa distinção evita tratar a ausência de uma API ainda não instalada como erro de resolução DNS.
+
+---
+
+## 28.7. Testar o balanceador independentemente da propagação DNS
+
+A documentação apresenta a utilização de `curl --resolve` para validar o acesso pelo balanceador.
+
+Exemplo:
+
+```bash
+curl -I -L --insecure \
+  --resolve console-openshift-console.apps.mgmt-01.example.com:443:192.168.10.6 \
+  https://console-openshift-console.apps.mgmt-01.example.com
+```
+
+O parâmetro `--resolve` informa ao cliente qual endereço utilizar para aquele hostname e porta.
+
+Isso permite testar o frontend mantendo o hostname original da aplicação, mesmo durante uma transição de DNS.
+
+A opção `--insecure` desabilita a validação do certificado apenas para esse teste. Além disso, redirecionamentos para outros hostnames podem continuar dependendo da resolução DNS normal.
+
+Esse método é especialmente útil para separar problemas de:
+
+- DNS.
+- Balanceamento.
+- Disponibilidade dos routers.
+- Publicação da aplicação.
+
+---
+
+# 29. Troubleshooting de cenários reais
+
+## Cenário 1 — A API resolve, mas não responde
+
+### Sintomas
+
+```text
+dig api.mgmt-01.example.com:     192.168.10.5
+Resolução reversa:                OK
+Conexão TCP 6443:                 Falha
+```
+
+### Hipóteses principais
+
+- VIP indisponível.
+- Conflito de endereço IP.
+- Problema de firewall.
+- Balanceador sem backend saudável.
+- API Server indisponível.
+- Falha de conectividade entre frontend e backend.
+
+### Investigação
+
+```bash
+dig +short api.mgmt-01.example.com
+```
+
+```bash
+curl -kv https://api.mgmt-01.example.com:6443/readyz
+```
+
+A partir de uma rede administrativa autorizada, compare com os backends:
+
+```bash
+curl -k https://192.168.10.11:6443/readyz
+```
+
+```bash
+curl -k https://192.168.10.12:6443/readyz
+```
+
+```bash
+curl -k https://192.168.10.13:6443/readyz
+```
+
+### Interpretação
+
+| Resultado | Hipótese inicial |
+|---|---|
+| Backends saudáveis e VIP indisponível | Investigar VIP e balanceamento |
+| Todos os backends indisponíveis | Investigar control plane e fase da instalação |
+| Um backend indisponível | Investigar master específico |
+| Apenas uma origem não consegue acessar | Investigar caminho de rede e políticas dessa origem |
+
+---
+
+## Cenário 2 — Console indisponível e API funcionando
+
+### Sintomas
+
+```bash
+oc get nodes
+```
+
+Funciona normalmente.
+
+Entretanto:
+
+```text
+https://console-openshift-console.apps.mgmt-01.example.com
+```
+
+Não responde.
+
+### Investigação inicial
+
+```bash
+dig +short console-openshift-console.apps.mgmt-01.example.com
+```
+
+```bash
+oc get ingresscontroller \
+  -n openshift-ingress-operator
+```
+
+```bash
+oc get pods \
+  -n openshift-ingress \
+  -o wide
+```
+
+```bash
+oc get routes \
+  -n openshift-console
+```
+
+Depois, verifique se os endereços dos nodes que executam os routers correspondem aos backends disponíveis no balanceador.
+
+Uma causa possível em ambientes com balanceamento externo é a movimentação dos routers para servidores que ainda não foram cadastrados no pool de Ingress.
+
+---
+
+## Cenário 3 — Instalação interrompida após o bootstrap
+
+### Sintomas
+
+```text
+Bootstrap VM criada:           Sim
+Masters inicializados:         Sim
+API parcialmente disponível:   Sim
+Workers não ingressam:         Sim
+```
+
+### Pontos de investigação
+
+1. Resolução DNS dos servidores recém-instalados.
+2. Endereços recebidos pelo DHCP.
+3. Disponibilidade da porta `22623`.
+4. Disponibilidade da porta `6443`.
+5. Backends de API e Machine Config.
+6. Estado da transferência do bootstrap.
+7. Configuração da interface principal dos nodes.
+
+Especialmente em ambientes com balanceador externo, verifique se os control plane nodes permanentes passaram a atender aos serviços que anteriormente dependiam do bootstrap.
+
+---
+
+## Cenário 4 — Nodes aparecem com hostnames incorretos
+
+### Sintomas
+
+```text
+Hostname esperado: master-01.mgmt-01.example.com
+Hostname observado: localhost
+```
+
+### Hipóteses
+
+- DHCP não forneceu o hostname.
+- PTR inexistente.
+- PTR apontando para o nome incorreto.
+- Problema de resolução DNS durante a inicialização.
+- DNS corporativo inconsistente.
+- Múltiplas interfaces com configuração inadequada.
+
+No servidor afetado:
+
+```bash
+hostnamectl
+```
+
+```bash
+ip -br address
+```
+
+```bash
+nmcli device show
+```
+
+Verifique a resolução reversa correspondente:
+
+```bash
+dig -x 192.168.10.11 +short
+```
+
+A documentação recomenda fornecer os hostnames pelo DHCP justamente para reduzir os problemas de identificação associados ao atraso da resolução reversa.
+
+---
+
+## Cenário 5 — Worker registra o endereço de storage como IP principal
+
+### Situação observada
+
+```text
+Endereço esperado: 192.168.10.31
+Endereço registrado: 192.168.40.31
+```
+
+### Investigação
+
+```bash
+oc get nodes -o wide
+```
+
+No host:
+
+```bash
+ip -br address
+```
+
+```bash
+ip route
+```
+
+```bash
+ip rule
+```
+
+Verifique:
+
+- Endereço dos VIPs.
+- Interfaces com endereços na mesma sub-rede.
+- Rota padrão.
+- Prioridades das rotas.
+- Endereços adicionais em `br-ex`.
+- Configuração persistente do host.
+
+Esse cenário está relacionado à lógica de seleção de endereços do `baremetal-runtimecfg`.
+
+---
+
+## Cenário 6 — Aplicações ficam intermitentes após movimentação dos routers
+
+Considere:
+
+| Router | Node anterior | Node atual |
+|---|---|---|
+| Router 01 | Infra 01 | Infra 01 |
+| Router 02 | Infra 02 | Infra 03 |
+| Router 03 | Infra 03 | Worker 04 |
+
+O balanceador externo continua configurado com:
+
+```text
+192.168.10.21
+192.168.10.22
+192.168.10.23
+```
+
+Entretanto, um router passou a executar no Worker 04.
+
+A equipe precisa verificar:
+
+- Políticas de posicionamento do Ingress Controller.
+- Hosts elegíveis para os routers.
+- Configuração dos pools.
+- Capacidade dos destinos remanescentes.
+- Health checks na porta `1936`.
+
+A consequência pode variar desde perda de parte da capacidade até indisponibilidade completa, dependendo dos backends ainda saudáveis.
+
+---
+
+# 30. Árvore de decisão para troubleshooting
+
+```mermaid
+flowchart TD
+
+    START["Problema de acesso ou instalação"]
+
+    DNS{"DNS resolve corretamente?"}
+
+    DNSFAIL["Investigar registros A, AAAA, PTR e wildcard"]
+
+    TYPE{"Qual serviço apresenta falha?"}
+
+    API["API 6443"]
+
+    MCS["Machine Config 22623"]
+
+    ING["Ingress 80 e 443"]
+
+    APIVIP{"API VIP acessível?"}
+
+    APIBACK{"Masters respondem em readyz?"}
+
+    APIERR["Investigar API Server e control plane"]
+
+    LBERR["Investigar VIP, balanceador e firewall"]
+
+    MCSBACK{"Backends respondem em healthz?"}
+
+    MCSERR["Investigar configuração e bootstrap"]
+
+    ROUTER{"Routers saudáveis em 1936?"}
+
+    ROUTERERR["Investigar Ingress Controllers"]
+
+    APP["Investigar Route, Service e aplicação"]
+
+    START --> DNS
+
+    DNS -->|Não| DNSFAIL
+
+    DNS -->|Sim| TYPE
+
+    TYPE --> API
+
+    TYPE --> MCS
+
+    TYPE --> ING
+
+    API --> APIVIP
+
+    APIVIP -->|Não| APIBACK
+
+    APIBACK -->|Sim| LBERR
+
+    APIBACK -->|Não| APIERR
+
+    APIVIP -->|Sim| APIERR
+
+    MCS --> MCSBACK
+
+    MCSBACK -->|Não| MCSERR
+
+    MCSBACK -->|Sim| LBERR
+
+    ING --> ROUTER
+
+    ROUTER -->|Não| ROUTERERR
+
+    ROUTER -->|Sim| APP
+
+    style DNSFAIL fill:#ffcdd2,stroke:#c62828,color:#111
+    style LBERR fill:#fff3e0,stroke:#ef6c00,color:#111
+    style ROUTERERR fill:#ffcdd2,stroke:#c62828,color:#111
+```
+
+Essa árvore serve como orientação inicial para localizar a camada responsável pela falha.
+
+A análise deve considerar também qual método de balanceamento está sendo utilizado e em qual fase da instalação o ambiente se encontra.
+
+---
+
+# 31. Checklist de pré-instalação
+
+## 31.1. DNS
+
+- [ ] Definir o domínio base.
+- [ ] Definir o nome do Management Cluster.
+- [ ] Criar ou delegar a zona DNS correspondente.
+- [ ] Registrar `api.<cluster>.<baseDomain>`.
+- [ ] Registrar `*.apps.<cluster>.<baseDomain>`.
+- [ ] Criar o PTR do API VIP.
+- [ ] Configurar os registros reversos dos nodes estáticos.
+- [ ] Validar resolução de nomes a partir do provisioner.
+- [ ] Validar resolução a partir das redes dos nodes.
+- [ ] Validar DNS TCP e UDP.
+- [ ] Garantir consistência entre os servidores DNS.
+- [ ] Avaliar cenários de split-horizon DNS.
+
+## 31.2. DHCP
+
+- [ ] Definir a estratégia de endereçamento operacional.
+- [ ] Identificar as interfaces que solicitarão DHCP.
+- [ ] Confirmar o inventário de endereços MAC.
+- [ ] Configurar reservas para os masters.
+- [ ] Configurar reservas para os workers.
+- [ ] Configurar reservas do provisioner quando aplicável.
+- [ ] Configurar os hostnames entregues pelo DHCP.
+- [ ] Reservar ou configurar estaticamente as interfaces de armazenamento.
+- [ ] Excluir os VIPs da distribuição dinâmica comum.
+- [ ] Excluir as faixas reservadas para o MetalLB.
+- [ ] Garantir ausência de DHCP concorrente na provisioning network Managed.
+
+## 31.3. API VIP
+
+- [ ] Reservar um endereço exclusivo.
+- [ ] Validar a sub-rede de `machineNetwork`.
+- [ ] Confirmar o registro DNS direto.
+- [ ] Confirmar o registro DNS reverso.
+- [ ] Definir explicitamente `apiVIPs` quando essa for a estratégia.
+- [ ] Verificar conectividade com a porta `6443`.
+- [ ] Planejar o acesso restrito ao serviço `22623`.
+- [ ] Validar o caminho de comunicação durante o bootstrap.
+
+## 31.4. Ingress VIP
+
+- [ ] Reservar um endereço estável.
+- [ ] Configurar `ingressVIPs`.
+- [ ] Configurar o wildcard DNS.
+- [ ] Validar múltiplos nomes dentro de `*.apps`.
+- [ ] Planejar o posicionamento dos routers.
+- [ ] Planejar a exposição das portas `80` e `443`.
+- [ ] Planejar os health checks na porta `1936`.
+- [ ] Validar a distribuição dos routers entre os domínios de falha.
+
+## 31.5. Balanceamento externo, quando utilizado
+
+- [ ] Definir os serviços que ficarão sob administração externa.
+- [ ] Validar os requisitos de camada 2 e VLAN.
+- [ ] Garantir endereços estáveis dos backends.
+- [ ] Configurar o frontend da API.
+- [ ] Configurar o frontend de Machine Config.
+- [ ] Configurar os frontends de Ingress.
+- [ ] Configurar os health checks específicos.
+- [ ] Planejar os destinos temporários do bootstrap.
+- [ ] Planejar a remoção dos destinos temporários.
+- [ ] Validar redundância dos próprios balanceadores.
+- [ ] Testar acesso direto aos backends a partir das origens autorizadas.
+- [ ] Atualizar e validar os registros DNS.
+- [ ] Confirmar a configuração específica do instalador para o modelo escolhido.
+
+---
+
+# 32. Conclusões arquiteturais
+
+O planejamento de DNS, DHCP e balanceamento de carga do Management Cluster representa uma das bases de toda a infraestrutura de Hosted Control Planes.
+
+Durante a implantação, precisamos estabelecer quatro identidades fundamentais:
+
+```text
+Identidade física
+    └── BMC e interfaces do servidor
+
+Identidade operacional
+    └── Endereço IP e hostname do node
+
+Identidade administrativa
+    └── API VIP e domínio da API
+
+Identidade das aplicações
+    └── Ingress VIP e wildcard DNS
+```
+
+Cada uma possui mecanismos próprios de configuração, disponibilidade e diagnóstico.
+
+Os princípios mais importantes desta aula são:
+
+1. **O API VIP e o Ingress VIP devem possuir endereços estáveis e coerentes com o DNS.**
+
+2. **O DNS da API e o wildcard de aplicações precisam ser acessíveis tanto pelos clientes externos quanto pelos nodes do cluster.**
+
+3. **O DHCP corporativo e o DHCP de provisionamento possuem responsabilidades distintas.**
+
+4. **Uma instalação totalmente estática exige planejamento de Virtual Media, NMState e registros PTR.**
+
+5. **A porta 22623 faz parte do fluxo de configuração dos servidores e deve permanecer restrita aos consumidores autorizados.**
+
+6. **O balanceador precisa avaliar a saúde individual de cada serviço utilizando os endpoints adequados.**
+
+7. **O posicionamento dos Ingress Controllers precisa estar coerente com os backends configurados no balanceador externo.**
+
+8. **A infraestrutura de balanceamento precisa contemplar a transição entre a Bootstrap VM e o control plane permanente.**
+
+9. **Servidores com múltiplas interfaces exigem atenção à seleção do IP operacional.**
+
+10. **Os VIPs do Management Cluster e os futuros endereços de publicação dos Hosted Clusters precisam ser planejados conjuntamente, preservando a independência de seus mecanismos de gerenciamento.**
+
+Com essas definições, já possuímos uma visão mais completa das dependências de infraestrutura necessárias para elaborar uma configuração de instalação IPI Bare Metal consistente.
+
+---
+
+# 33. Referências oficiais consultadas
+
+## Red Hat OpenShift Container Platform 4.22 — DNS e DHCP
+
+| Assunto | Documentação oficial |
+|---|---|
+| Requisitos DNS da instalação IPI Bare Metal | [DNS requirements](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_dns_verify_bare_metal_ipi_prerequisites) |
+| Requisitos DHCP da instalação IPI | [Dynamic Host Configuration Protocol (DHCP) requirements](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_dhcp_reqs_verify_bare_metal_ipi_prerequisites) |
+| Reservas de endereços IP | [Reserving IP addresses for nodes with the DHCP server](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_reserving_ip_addresses_verify_bare_metal_ipi_prerequisites) |
+| Configuração dos hostnames pelo DHCP | [Setting the cluster node hostnames through DHCP](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_setting_cluster_node_hostnames_dhcp_install_a_bare_metal_ipi_cluster) |
+| Endereçamento estático e NMState | [Configuring host network interfaces](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster) |
+| Requisitos gerais de rede | [Network requirements](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_verify_bare_metal_ipi_prerequisites) |
+
+## Red Hat OpenShift Container Platform 4.22 — VIPs e balanceamento de carga
+
+| Assunto | Documentação oficial |
+|---|---|
+| Parâmetros `apiVIPs`, `ingressVIPs` e provisioning network | [Additional installation configuration parameters](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster) |
+| Serviços suportados por balanceadores externos | [Services for a user-managed load balancer](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-nw_osp_services_external_load_balancer_install_a_bare_metal_ipi_cluster) |
+| Configuração do balanceador, portas, health checks e HAProxy | [Configuring a user-managed load balancer](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-nw_osp_configuring_external_load_balancer_ipi_install_installation_workflow) |
+| Configuração de balanceamento após a instalação bare metal | [Configuring a user-managed load balancer — Bare Metal postinstallation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-nw_osp_configuring_external_load_balancer_configure_bare_metal_post_installation) |
+| Seleção do endereço IP operacional dos nodes | [The baremetal-runtimecfg tool](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_baremetal_runtimecfg_ip_assignment_install_a_bare_metal_ipi_cluster) |
+
+## Red Hat OpenShift Container Platform 4.22 — Instalação e integração com HCP
+
+| Assunto | Documentação oficial |
+|---|---|
+| Arquitetura e sequência da instalação | [Installation overview](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites) |
+| Configuração do inventário e install-config.yaml | [Configuring the install-config.yaml file](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_the_install_config_file_install_a_bare_metal_ipi_cluster) |
+| Instalação sem provisioning network | [Deploying with no provisioning network](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-modifying_install_config_for_no_provisioning_network_install_a_bare_metal_ipi_cluster) |
+| Configuração de rede do provisioner | [Configuring networking](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster) |
+| Implantação posterior de HCP sobre KubeVirt | [Deploying hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro) |
+
+---
