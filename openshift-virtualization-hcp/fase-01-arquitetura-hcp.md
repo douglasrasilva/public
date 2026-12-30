@@ -1,6 +1,102 @@
+<a name="indice"></a>
+
 # Fase 1 — Arquitetura e fundamentos de Hosted Control Planes
 
-## Aula 1 — Arquitetura completa de HCP sobre OpenShift Virtualization
+[↑ Voltar ao índice geral](README.md)
+
+## Objetivo
+
+Compreender a arquitetura de Hosted Control Planes sobre
+OpenShift Virtualization, seus componentes, mecanismos de
+reconciliação, fluxos de comunicação, ciclo de vida e
+dependências entre Management Cluster e Hosted Clusters.
+
+## Versão de referência
+
+- OpenShift Container Platform 4.22
+- OpenShift Virtualization 4.22
+
+## Índice
+
+- [Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization](#aula-01)
+- [Aula 02 — Arquitetura interna do HyperShift Operator e Control Plane Operator](#aula-02)
+- [Aula 03 — Ciclo de vida dos workers KubeVirt](#aula-03)
+- [Aula 04 — Comunicação entre workers KubeVirt e Hosted Control Plane](#aula-04)
+- [Aula 05 — Arquitetura de DNS, API, Ingress e Load Balancing dos Hosted Clusters](#aula-05)
+- [Aula 06 — Domínios de falha e impactos da indisponibilidade do Management Cluster](#aula-06)
+
+---
+
+## Conteúdo programático
+
+### Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
+
+- Management Cluster e Hosted Clusters.
+- Arquitetura de control planes hospedados.
+- OpenShift Virtualization e KubeVirt.
+- HyperShift e Multicluster Engine.
+- Distribuição dos componentes entre clusters.
+- Comparação com OpenShift IPI tradicional no VMware.
+
+### Aula 02 — Arquitetura interna do HyperShift Operator e Control Plane Operator
+
+- Responsabilidades dos Operators.
+- HostedCluster.
+- HostedControlPlane.
+- NodePool.
+- Reconciliação dos recursos.
+- Dependências entre os componentes.
+
+### Aula 03 — Ciclo de vida dos workers KubeVirt
+
+- Criação e reconciliação do NodePool.
+- Provisionamento das máquinas virtuais.
+- Recursos e controllers envolvidos.
+- Inicialização do RHCOS.
+- Processamento do Ignition.
+- Registro do kubelet.
+- Transição do Node para Ready.
+
+### Aula 04 — Comunicação entre workers KubeVirt e Hosted Control Plane
+
+- Comunicação entre control plane e data plane.
+- Konnectivity.
+- Endpoints da API.
+- Endpoints de Ignition.
+- Comunicação com o kubelet.
+- Fluxos de oc logs, oc exec e oc port-forward.
+- Troubleshooting de conectividade.
+
+### Aula 05 — Arquitetura de DNS, API, Ingress e Load Balancing dos Hosted Clusters
+
+- Resolução DNS.
+- Exposição da API dos Hosted Clusters.
+- Exposição das aplicações.
+- Ingress Controllers.
+- Serviços de Load Balancing.
+- Integração entre as redes dos clusters.
+
+### Aula 06 — Domínios de falha e impactos da indisponibilidade do Management Cluster
+
+- Dependências entre Management Cluster e Hosted Clusters.
+- Falhas parciais do Management Cluster.
+- Indisponibilidade total do Management Cluster.
+- Impactos sobre os Hosted Control Planes.
+- Impactos sobre os workers KubeVirt.
+- Impactos sobre as aplicações.
+- Considerações de disponibilidade e recuperação.
+
+---
+
+[Próxima fase — Bare Metal e instalação do Management Cluster](fase-02-bare-metal.md)
+
+# Fase 1 — Arquitetura e fundamentos de Hosted Control Planes
+
+<a name="aula-01"></a>
+
+## Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
+
+[↑ Voltar ao índice](#indice)
 
 Vou conduzir nosso aprendizado considerando sua experiência com OpenShift IPI no VMware. Utilizaremos essa arquitetura como referência para compreender o que muda com HyperShift, KubeVirt e Hosted Control Planes.
 
