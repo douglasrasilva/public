@@ -4172,7 +4172,5 @@ Alguns desses eventos podem ocorrer simultaneamente. Essa tabela é uma referên
 | virt-operator, virt-controller, virt-handler e virt-launcher | [OpenShift Virtualization Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator) |
 | VirtualMachine e VirtualMachineInstance | [Virtual machine instances](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_vmis) |
 
-Todas as referências foram obtidas pelo MCP da Red Hat. A consulta permaneceu restrita aos conteúdos retornados pela ferramenta `redhat_docs_search`.
-
 ---
 
