@@ -26,13 +26,13 @@ OpenShift Virtualization e hospedar múltiplos Hosted Clusters.
 
 ---
 
-# Fase 2 — Bare Metal e instalação do Management Cluster
-
 <a name="aula-01"></a>
 
 ## Aula 1 — Requisitos de hardware e dimensionamento da infraestrutura para OpenShift Virtualization e Hosted Control Planes
 
 [↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
 
 **Versões de referência**
 
@@ -2643,13 +2643,13 @@ Um ambiente capaz de executar todas as VMs em condições normais, mas incapaz d
 
 ---
 
-# Fase 2 — Bare Metal e instalação do Management Cluster
-
 <a name="aula-02"></a>
 
 ## Aula 2 — Arquitetura e fluxo de instalação IPI Bare Metal no OpenShift 4.22
 
 [↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
 
 **Versão de referência — Red Hat OpenShift Container Platform 4.22**
 
@@ -5386,13 +5386,13 @@ Os conceitos que precisam ficar consolidados são:
 
 ---
 
-# Fase 2 — Bare Metal e instalação do Management Cluster
-
 <a name="aula-03"></a>
 
 ## Aula 3 — Arquitetura de rede para instalação IPI Bare Metal no OpenShift 4.22
 
 [↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
 
 **Versão de referência — Red Hat OpenShift Container Platform 4.22**
 
@@ -8823,13 +8823,13 @@ Da mesma maneira, uma instalação concluída com sucesso não comprova que a in
 
 ---
 
-# Fase 2 — Bare Metal e instalação do Management Cluster
-
 <a name="aula-04"></a>
 
 ## Aula 4 — DNS, DHCP, API VIP, Ingress VIP e Load Balancing no IPI Bare Metal
 
 [↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
 
 **Versão de referência — Red Hat OpenShift Container Platform 4.22**
 
@@ -11911,13 +11911,13 @@ Com essas definições, já possuímos uma visão mais completa das dependência
 
 ---
 
-# Fase 2 — Bare Metal e instalação do Management Cluster
-
 <a name="aula-05"></a>
 
 ## Aula 5 — Elaboração do install-config.yaml para IPI Bare Metal com Redfish Virtual Media, IPs estáticos e bonds
 
 [↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
 
 **Versão de referência — Red Hat OpenShift Container Platform 4.22**
 
@@ -15511,13 +15511,13 @@ A qualidade desse arquivo terá impacto direto na previsibilidade da instalaçã
 
 ---
 
-# Fase 2 — Bare Metal e instalação do Management Cluster
-
 <a name="aula-06"></a>
 
 ## Aula 6 — Preparação do provisioner RHEL 9.8 e execução da instalação IPI Bare Metal
 
 [↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
 
 **Versão de referência:** Red Hat OpenShift Container Platform 4.22.
 
@@ -18464,13 +18464,13 @@ Para um ambiente que hospedará múltiplos Hosted Clusters, a confiabilidade des
 
 ---
 
-# Fase 2 — Bare Metal e instalação do Management Cluster
-
 <a name="aula-07"></a>
 
 # Aula 7 — Bare Metal Operator, Ironic, BareMetalHost, Machine e MachineSet
 
 [↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
 
 **Versão de referência:** OpenShift Container Platform 4.22.
 
@@ -24112,120 +24112,6 @@ O último ponto nos conduz ao próximo assunto da Fase 2, no qual estudaremos co
 **Red Hat OpenShift Virtualization 4.22**
 
 - [Run and eviction strategies](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_run_eviction_strategies)
-
----
-
-# Índice da Fase 1
-
-Considerando as seis aulas que estudamos durante a Fase 1, sugiro o seguinte conteúdo para o arquivo `fase-01-arquitetura-hcp.md`.
-
-```markdown
-<a name="indice"></a>
-
-# Fase 1 — Arquitetura e fundamentos de Hosted Control Planes
-
-[↑ Voltar ao índice geral](README.md)
-
-## Objetivo
-
-Compreender a arquitetura de Hosted Control Planes sobre
-OpenShift Virtualization, seus componentes, mecanismos de
-reconciliação, fluxos de comunicação, ciclo de vida e
-dependências entre Management Cluster e Hosted Clusters.
-
-## Versão de referência
-
-- OpenShift Container Platform 4.22
-- OpenShift Virtualization 4.22
-
-## Índice
-
-- [Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization](#aula-01)
-- [Aula 02 — Arquitetura interna do HyperShift Operator e Control Plane Operator](#aula-02)
-- [Aula 03 — Ciclo de vida dos workers KubeVirt](#aula-03)
-- [Aula 04 — Comunicação entre workers KubeVirt e Hosted Control Plane](#aula-04)
-- [Aula 05 — Arquitetura de DNS, API, Ingress e Load Balancing dos Hosted Clusters](#aula-05)
-- [Aula 06 — Domínios de falha e impactos da indisponibilidade do Management Cluster](#aula-06)
-
----
-
-## Conteúdo programático
-
-### Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
-
-- Management Cluster e Hosted Clusters.
-- Arquitetura de control planes hospedados.
-- OpenShift Virtualization e KubeVirt.
-- HyperShift e Multicluster Engine.
-- Distribuição dos componentes entre clusters.
-- Comparação com OpenShift IPI tradicional no VMware.
-
-### Aula 02 — Arquitetura interna do HyperShift Operator e Control Plane Operator
-
-- Responsabilidades dos Operators.
-- HostedCluster.
-- HostedControlPlane.
-- NodePool.
-- Reconciliação dos recursos.
-- Dependências entre os componentes.
-
-### Aula 03 — Ciclo de vida dos workers KubeVirt
-
-- Criação e reconciliação do NodePool.
-- Provisionamento das máquinas virtuais.
-- Recursos e controllers envolvidos.
-- Inicialização do RHCOS.
-- Processamento do Ignition.
-- Registro do kubelet.
-- Transição do Node para Ready.
-
-### Aula 04 — Comunicação entre workers KubeVirt e Hosted Control Plane
-
-- Comunicação entre control plane e data plane.
-- Konnectivity.
-- Endpoints da API.
-- Endpoints de Ignition.
-- Comunicação com o kubelet.
-- Fluxos de oc logs, oc exec e oc port-forward.
-- Troubleshooting de conectividade.
-
-### Aula 05 — Arquitetura de DNS, API, Ingress e Load Balancing dos Hosted Clusters
-
-- Resolução DNS.
-- Exposição da API dos Hosted Clusters.
-- Exposição das aplicações.
-- Ingress Controllers.
-- Serviços de Load Balancing.
-- Integração entre as redes dos clusters.
-
-### Aula 06 — Domínios de falha e impactos da indisponibilidade do Management Cluster
-
-- Dependências entre Management Cluster e Hosted Clusters.
-- Falhas parciais do Management Cluster.
-- Indisponibilidade total do Management Cluster.
-- Impactos sobre os Hosted Control Planes.
-- Impactos sobre os workers KubeVirt.
-- Impactos sobre as aplicações.
-- Considerações de disponibilidade e recuperação.
-
----
-
-[Próxima fase — Bare Metal e instalação do Management Cluster](fase-02-bare-metal.md)
-
----
-```
-
-Para associar o índice às aulas existentes, utilize as seguintes âncoras antes dos respectivos títulos:
-
-```markdown
-<a name="aula-01"></a>
-
-## Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
-
-[↑ Voltar ao índice](#indice)
-```
-
-Repita o padrão de `aula-01` até `aula-06`.
 
 ---
 
