@@ -30,9 +30,9 @@ OpenShift Virtualization e hospedar múltiplos Hosted Clusters.
 
 <a name="aula-01"></a>
 
-[↑ Voltar ao índice](#indice)
-
 ## Aula 1 — Requisitos de hardware e dimensionamento da infraestrutura para OpenShift Virtualization e Hosted Control Planes
+
+[↑ Voltar ao índice](#indice)
 
 **Versões de referência**
 
@@ -2645,7 +2645,11 @@ Um ambiente capaz de executar todas as VMs em condições normais, mas incapaz d
 
 # Fase 2 — Bare Metal e instalação do Management Cluster
 
+<a name="aula-02"></a>
+
 ## Aula 2 — Arquitetura e fluxo de instalação IPI Bare Metal no OpenShift 4.22
+
+[↑ Voltar ao índice](#indice)
 
 **Versão de referência — Red Hat OpenShift Container Platform 4.22**
 
@@ -24110,4 +24114,2929 @@ O último ponto nos conduz ao próximo assunto da Fase 2, no qual estudaremos co
 - [Run and eviction strategies](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_run_eviction_strategies)
 
 ---
+
+# Índice da Fase 1
+
+Considerando as seis aulas que estudamos durante a Fase 1, sugiro o seguinte conteúdo para o arquivo `fase-01-arquitetura-hcp.md`.
+
+```markdown
+<a name="indice"></a>
+
+# Fase 1 — Arquitetura e fundamentos de Hosted Control Planes
+
+[↑ Voltar ao índice geral](README.md)
+
+## Objetivo
+
+Compreender a arquitetura de Hosted Control Planes sobre
+OpenShift Virtualization, seus componentes, mecanismos de
+reconciliação, fluxos de comunicação, ciclo de vida e
+dependências entre Management Cluster e Hosted Clusters.
+
+## Versão de referência
+
+- OpenShift Container Platform 4.22
+- OpenShift Virtualization 4.22
+
+## Índice
+
+- [Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization](#aula-01)
+- [Aula 02 — Arquitetura interna do HyperShift Operator e Control Plane Operator](#aula-02)
+- [Aula 03 — Ciclo de vida dos workers KubeVirt](#aula-03)
+- [Aula 04 — Comunicação entre workers KubeVirt e Hosted Control Plane](#aula-04)
+- [Aula 05 — Arquitetura de DNS, API, Ingress e Load Balancing dos Hosted Clusters](#aula-05)
+- [Aula 06 — Domínios de falha e impactos da indisponibilidade do Management Cluster](#aula-06)
+
+---
+
+## Conteúdo programático
+
+### Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
+
+- Management Cluster e Hosted Clusters.
+- Arquitetura de control planes hospedados.
+- OpenShift Virtualization e KubeVirt.
+- HyperShift e Multicluster Engine.
+- Distribuição dos componentes entre clusters.
+- Comparação com OpenShift IPI tradicional no VMware.
+
+### Aula 02 — Arquitetura interna do HyperShift Operator e Control Plane Operator
+
+- Responsabilidades dos Operators.
+- HostedCluster.
+- HostedControlPlane.
+- NodePool.
+- Reconciliação dos recursos.
+- Dependências entre os componentes.
+
+### Aula 03 — Ciclo de vida dos workers KubeVirt
+
+- Criação e reconciliação do NodePool.
+- Provisionamento das máquinas virtuais.
+- Recursos e controllers envolvidos.
+- Inicialização do RHCOS.
+- Processamento do Ignition.
+- Registro do kubelet.
+- Transição do Node para Ready.
+
+### Aula 04 — Comunicação entre workers KubeVirt e Hosted Control Plane
+
+- Comunicação entre control plane e data plane.
+- Konnectivity.
+- Endpoints da API.
+- Endpoints de Ignition.
+- Comunicação com o kubelet.
+- Fluxos de oc logs, oc exec e oc port-forward.
+- Troubleshooting de conectividade.
+
+### Aula 05 — Arquitetura de DNS, API, Ingress e Load Balancing dos Hosted Clusters
+
+- Resolução DNS.
+- Exposição da API dos Hosted Clusters.
+- Exposição das aplicações.
+- Ingress Controllers.
+- Serviços de Load Balancing.
+- Integração entre as redes dos clusters.
+
+### Aula 06 — Domínios de falha e impactos da indisponibilidade do Management Cluster
+
+- Dependências entre Management Cluster e Hosted Clusters.
+- Falhas parciais do Management Cluster.
+- Indisponibilidade total do Management Cluster.
+- Impactos sobre os Hosted Control Planes.
+- Impactos sobre os workers KubeVirt.
+- Impactos sobre as aplicações.
+- Considerações de disponibilidade e recuperação.
+
+---
+
+[Próxima fase — Bare Metal e instalação do Management Cluster](fase-02-bare-metal.md)
+
+---
+```
+
+Para associar o índice às aulas existentes, utilize as seguintes âncoras antes dos respectivos títulos:
+
+```markdown
+<a name="aula-01"></a>
+
+## Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
+
+[↑ Voltar ao índice](#indice)
+```
+
+Repita o padrão de `aula-01` até `aula-06`.
+
+---
+
+<a name="aula-09"></a>
+
+## Aula 09 — Failure Domains, distribuição física e alta disponibilidade do Management Cluster
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
+
+**Versão de referência:** OpenShift Container Platform 4.22.
+
+---
+
+### 1. Objetivos da aula
+
+Até este momento, estudamos como dimensionar, instalar, administrar e expandir um cluster OpenShift IPI Bare Metal.
+
+Entretanto, existe uma diferença significativa entre possuir um cluster com vários servidores e possuir uma infraestrutura capaz de sobreviver à perda simultânea de determinados componentes físicos.
+
+Nesta aula, vamos compreender como projetar a distribuição física e lógica do Management Cluster, considerando que ele será responsável pela execução de múltiplos Hosted Clusters.
+
+Ao final, você deverá compreender:
+
+- O conceito de Failure Domain.
+- Como identificar dependências físicas compartilhadas.
+- Como distribuir servidores entre racks.
+- Como distribuir os membros do etcd.
+- Como proteger a disponibilidade do control plane.
+- Como planejar redundância elétrica e de rede.
+- Como representar racks e zonas no OpenShift.
+- Como utilizar `topology.kubernetes.io/zone`.
+- Como utilizar Topology Spread Constraints.
+- Como planejar a distribuição dos Hosted Control Planes.
+- Como calcular capacidade de contingência.
+- Como avaliar a viabilidade de clusters distribuídos entre datacenters.
+- Como elaborar uma matriz de falhas e testes de disponibilidade.
+
+---
+
+### 2. O que é um Failure Domain?
+
+Um **Failure Domain**, ou domínio de falha, representa uma parte da infraestrutura cujos componentes podem ser afetados simultaneamente pela ocorrência de uma determinada falha.
+
+Um domínio de falha pode ser pequeno, como um servidor físico, ou abrangente, como um datacenter inteiro.
+
+Considere a seguinte organização:
+
+```mermaid
+flowchart TB
+
+    DC[Datacenter]
+
+    DC --> RA[Rack A]
+    DC --> RB[Rack B]
+    DC --> RC[Rack C]
+
+    RA --> A1[Servidor A1]
+    RA --> A2[Servidor A2]
+    RA --> A3[Servidor A3]
+
+    RB --> B1[Servidor B1]
+    RB --> B2[Servidor B2]
+    RB --> B3[Servidor B3]
+
+    RC --> C1[Servidor C1]
+    RC --> C2[Servidor C2]
+    RC --> C3[Servidor C3]
+```
+
+Se o servidor `A1` falhar, o impacto poderá estar limitado aos recursos executados nele.
+
+Se o Rack A perder alimentação elétrica, todos os servidores daquele rack poderão ser afetados simultaneamente.
+
+Se o datacenter inteiro ficar indisponível, os três racks poderão ser afetados.
+
+Temos, portanto, diferentes níveis de domínios de falha.
+
+#### 2.1. Exemplos de domínios de falha
+
+| Domínio | Exemplo de falha | Impacto potencial |
+|---|---|---|
+| Componente | Falha de uma NIC | Uma interface de rede |
+| Disco | Falha de dispositivo de armazenamento | Dados ou sistema operacional |
+| Servidor | Falha de placa-mãe | Todas as cargas daquele servidor |
+| Switch | Falha de equipamento de rede | Servidores conectados |
+| PDU | Perda da distribuição elétrica | Equipamentos alimentados pela PDU |
+| Rack | Perda elétrica ou de conectividade | Todos os servidores do rack |
+| Sala | Incidente elétrico ou refrigeração | Vários racks |
+| Storage | Indisponibilidade de um array | Múltiplos consumidores de volumes |
+| Datacenter | Incidente de infraestrutura | Todos os recursos locais |
+| Site | Indisponibilidade regional | Um ou mais datacenters |
+
+Esses exemplos constituem uma aplicação do conceito de domínio de falha ao planejamento físico do nosso laboratório.
+
+#### 2.2. Domínios de falha são hierárquicos
+
+```mermaid
+flowchart TB
+
+    REGION[Região]
+
+    REGION --> DC1[Datacenter 1]
+    REGION --> DC2[Datacenter 2]
+
+    DC1 --> R1[Rack 1]
+    DC1 --> R2[Rack 2]
+
+    R1 --> SERVER[Servidor físico]
+
+    SERVER --> CPU[CPU]
+    SERVER --> MEM[Memória]
+    SERVER --> NIC[NIC]
+    SERVER --> DISK[Discos]
+```
+
+Um mesmo servidor pertence simultaneamente a diversos domínios.
+
+A distribuição física deve ser planejada de acordo com o tipo de falha que a organização deseja tolerar.
+
+---
+
+### 3. Redundância, alta disponibilidade e tolerância a falhas
+
+Esses conceitos estão relacionados, mas possuem finalidades diferentes.
+
+| Conceito | Definição operacional |
+|---|---|
+| Redundância | Existência de componentes ou recursos adicionais |
+| Alta disponibilidade | Capacidade de manter os serviços disponíveis diante de determinadas falhas |
+| Tolerância a falhas | Capacidade de continuar operando durante uma falha prevista |
+| Resiliência | Capacidade de absorver falhas e recuperar a operação |
+| Disaster Recovery | Recuperação após um evento que compromete a infraestrutura ou seus dados |
+
+#### 3.1. Exemplo de redundância insuficiente
+
+Imagine três servidores de control plane instalados no mesmo rack.
+
+```mermaid
+flowchart TB
+
+    subgraph RACK["Rack A"]
+        M0[master-0]
+        M1[master-1]
+        M2[master-2]
+
+        PDU[PDU do Rack A]
+        SW[Switch do Rack A]
+
+        PDU --> M0
+        PDU --> M1
+        PDU --> M2
+
+        SW --> M0
+        SW --> M1
+        SW --> M2
+    end
+```
+
+Temos três servidores físicos.
+
+Entretanto, todos compartilham dependências relevantes.
+
+Uma falha individual de servidor poderá ser tolerada pelo control plane.
+
+Uma indisponibilidade completa do Rack A poderá comprometer os três membros simultaneamente.
+
+#### 3.2. Exemplo de distribuição entre domínios
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A"]
+        M0[master-0]
+    end
+
+    subgraph RB["Rack B"]
+        M1[master-1]
+    end
+
+    subgraph RC["Rack C"]
+        M2[master-2]
+    end
+
+    M0 <--> M1
+    M1 <--> M2
+    M0 <--> M2
+```
+
+Nessa distribuição, a perda de um rack afeta somente um dos três servidores de control plane, desde que as dependências restantes permaneçam disponíveis.
+
+Esse será o princípio utilizado no projeto do nosso Management Cluster.
+
+---
+
+### 4. Diferenças entre VMware e Bare Metal
+
+Como você possui experiência com OpenShift IPI no VMware, é importante compreender onde as responsabilidades de disponibilidade passam a estar concentradas.
+
+#### 4.1. Arquitetura VMware
+
+```mermaid
+flowchart TB
+
+    subgraph VC["Infraestrutura VMware"]
+
+        subgraph H1["ESXi 01"]
+            M0[VM master-0]
+            W0[VM worker-0]
+        end
+
+        subgraph H2["ESXi 02"]
+            M1[VM master-1]
+            W1[VM worker-1]
+        end
+
+        subgraph H3["ESXi 03"]
+            M2[VM master-2]
+            W2[VM worker-2]
+        end
+
+        STORAGE[Datastore compartilhado]
+        NETWORK[Infraestrutura virtual de rede]
+
+        H1 --> STORAGE
+        H2 --> STORAGE
+        H3 --> STORAGE
+
+        H1 --> NETWORK
+        H2 --> NETWORK
+        H3 --> NETWORK
+    end
+```
+
+O planejamento pode envolver mecanismos de distribuição existentes na infraestrutura de virtualização e na integração com o OpenShift.
+
+#### 4.2. Arquitetura Bare Metal
+
+```mermaid
+flowchart TB
+
+    subgraph R1["Rack A"]
+        M0[master-0 físico]
+        W0[worker-0 físico]
+    end
+
+    subgraph R2["Rack B"]
+        M1[master-1 físico]
+        W1[worker-1 físico]
+    end
+
+    subgraph R3["Rack C"]
+        M2[master-2 físico]
+        W2[worker-2 físico]
+    end
+```
+
+No Bare Metal, a posição física de cada equipamento é uma característica da infraestrutura instalada.
+
+Uma alteração de label ou de MachineSet não deslocará fisicamente um servidor para outro rack.
+
+#### 4.3. Suporte a Failure Domains do ControlPlaneMachineSet
+
+A documentação do OpenShift 4.22 apresenta uma matriz de suporte a Failure Domains para o Control Plane Machine Set.
+
+Entre as plataformas listadas estão:
+
+| Plataforma | Nomenclatura |
+|---|---|
+| AWS | Availability Zone |
+| Google Cloud | Zone |
+| Microsoft Azure | Availability Zone |
+| Nutanix | Failure Domain |
+| Red Hat OpenStack Platform | Availability Zones |
+| VMware vSphere | Failure Domain associado a uma vSphere Zone |
+
+**Bare Metal não aparece nessa matriz de plataformas com suporte ao mecanismo de Failure Domains do ControlPlaneMachineSet.**
+
+Essa distinção é fundamental.
+
+Em nosso projeto Bare Metal, a distribuição física dos masters será definida durante o planejamento e instalação dos equipamentos.
+
+Para os workloads, utilizaremos os mecanismos de topologia e agendamento disponibilizados pelo Kubernetes e pelo OpenShift.
+
+| Necessidade | Mecanismo adequado |
+|---|---|
+| Posicionar masters em racks diferentes | Planejamento físico e seleção dos equipamentos |
+| Identificar os respectivos racks | Labels de topologia nos Nodes |
+| Distribuir réplicas de aplicações | Regras de scheduling |
+| Distribuir Hosted Control Planes | Topologia dos nodes e configuração HA do HyperShift |
+| Gerenciar servidores físicos | BMO, Ironic e Machine API |
+
+---
+
+### 5. Arquitetura física de referência do Management Cluster
+
+Vamos evoluir o ambiente planejado anteriormente.
+
+Consideraremos a arquitetura final composta por:
+
+- 3 control plane nodes físicos.
+- 3 infra nodes físicos.
+- 6 worker nodes físicos destinados à virtualização.
+- 3 racks.
+- Rede de gerenciamento Out-of-Band.
+- Redes físicas redundantes.
+- Infraestrutura de armazenamento planejada para alta disponibilidade.
+
+A distribuição é uma proposta arquitetural para nosso laboratório e não representa um requisito universal de quantidade de servidores da Red Hat.
+
+#### 5.1. Distribuição dos servidores
+
+| Servidor | Função | Endereço IP | Rack |
+|---|---|---|---|
+| master-0 | Control plane | 192.168.10.11 | A |
+| master-1 | Control plane | 192.168.10.12 | B |
+| master-2 | Control plane | 192.168.10.13 | C |
+| infra-0 | Infraestrutura | 192.168.10.21 | A |
+| infra-1 | Infraestrutura | 192.168.10.22 | B |
+| infra-2 | Infraestrutura | 192.168.10.23 | C |
+| worker-0 | Virtualização | 192.168.10.31 | A |
+| worker-1 | Virtualização | 192.168.10.32 | B |
+| worker-2 | Virtualização | 192.168.10.33 | C |
+| worker-3 | Virtualização | 192.168.10.34 | A |
+| worker-4 | Virtualização | 192.168.10.35 | B |
+| worker-5 | Virtualização | 192.168.10.36 | C |
+
+#### 5.2. Visão física
+
+```mermaid
+flowchart TB
+
+    subgraph DC["Datacenter Principal"]
+
+        subgraph RA["RACK A"]
+            MA[master-0]
+            IA[infra-0]
+            WA1[worker-0]
+            WA2[worker-3]
+        end
+
+        subgraph RB["RACK B"]
+            MB[master-1]
+            IB[infra-1]
+            WB1[worker-1]
+            WB2[worker-4]
+        end
+
+        subgraph RC["RACK C"]
+            MC[master-2]
+            IC[infra-2]
+            WC1[worker-2]
+            WC2[worker-5]
+        end
+
+    end
+
+    style MA fill:#bde0fe,color:#000
+    style MB fill:#bde0fe,color:#000
+    style MC fill:#bde0fe,color:#000
+
+    style IA fill:#ffe69c,color:#000
+    style IB fill:#ffe69c,color:#000
+    style IC fill:#ffe69c,color:#000
+
+    style WA1 fill:#b7e4c7,color:#000
+    style WA2 fill:#b7e4c7,color:#000
+    style WB1 fill:#b7e4c7,color:#000
+    style WB2 fill:#b7e4c7,color:#000
+    style WC1 fill:#b7e4c7,color:#000
+    style WC2 fill:#b7e4c7,color:#000
+```
+
+Cada rack possui:
+
+| Recurso | Quantidade |
+|---|---:|
+| Control plane | 1 |
+| Infra nodes | 1 |
+| Workers de virtualização | 2 |
+| Total | 4 |
+
+Essa distribuição permite analisar a perda de um rack de maneira previsível.
+
+#### 5.3. Perda completa de um rack
+
+Considere a indisponibilidade do Rack A.
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A — Indisponível"]
+        MA[master-0]
+        IA[infra-0]
+        WA1[worker-0]
+        WA2[worker-3]
+    end
+
+    subgraph RB["Rack B — Operacional"]
+        MB[master-1]
+        IB[infra-1]
+        WB1[worker-1]
+        WB2[worker-4]
+    end
+
+    subgraph RC["Rack C — Operacional"]
+        MC[master-2]
+        IC[infra-2]
+        WC1[worker-2]
+        WC2[worker-5]
+    end
+
+    MB <--> MC
+
+    style RA fill:#ffcccc,stroke:#cc0000
+    style RB fill:#ddffdd,stroke:#008800
+    style RC fill:#ddffdd,stroke:#008800
+```
+
+| Componente | Antes | Após a falha |
+|---|---:|---:|
+| Control plane nodes | 3 | 2 |
+| Infra nodes | 3 | 2 |
+| Workers de virtualização | 6 | 4 |
+| Servidores totais | 12 | 8 |
+| Capacidade física homogênea | 100% | 66,67% |
+
+O control plane poderá manter quórum, considerando conectividade e funcionamento adequados dos dois membros restantes.
+
+A disponibilidade dos demais serviços dependerá também da capacidade remanescente, armazenamento, conectividade e distribuição dos workloads.
+
+---
+
+### 6. Alta disponibilidade do control plane e quórum do etcd
+
+O etcd é um dos componentes mais importantes no planejamento de disponibilidade do Management Cluster.
+
+Ele utiliza o algoritmo de consenso Raft.
+
+Para que uma alteração seja confirmada, é necessário que seja replicada para a maioria dos membros do conjunto.
+
+#### 6.1. Cálculo do quórum
+
+A maioria necessária pode ser representada pela fórmula:
+
+\[
+Quórum = \left\lfloor\frac{N}{2}\right\rfloor + 1
+\]
+
+Onde `N` representa a quantidade de membros do etcd.
+
+Para três membros:
+
+\[
+Quórum = \left\lfloor\frac{3}{2}\right\rfloor + 1 = 2
+\]
+
+Portanto, dois membros precisam permanecer disponíveis e capazes de estabelecer consenso.
+
+#### 6.2. Funcionamento normal
+
+```mermaid
+flowchart TB
+
+    E0[etcd master-0<br/>Leader]
+
+    E1[etcd master-1<br/>Follower]
+
+    E2[etcd master-2<br/>Follower]
+
+    E0 <--> E1
+    E0 <--> E2
+    E1 <--> E2
+```
+
+O exemplo representa um líder e dois seguidores. O membro que desempenha o papel de líder pode mudar durante a operação.
+
+#### 6.3. Falha de um membro
+
+```mermaid
+flowchart TB
+
+    E0[etcd master-0<br/>Indisponível]
+
+    E1[etcd master-1<br/>Leader]
+
+    E2[etcd master-2<br/>Follower]
+
+    E1 <--> E2
+
+    E0 -. Falha .- E1
+    E0 -. Falha .- E2
+
+    style E0 fill:#ffb3b3,color:#000
+    style E1 fill:#b7e4c7,color:#000
+    style E2 fill:#b7e4c7,color:#000
+```
+
+Temos:
+
+```text
+Membros configurados: 3
+Membros disponíveis:  2
+Quórum necessário:    2
+```
+
+O consenso continua possível.
+
+Caso o membro indisponível fosse o líder, os membros restantes precisam concluir uma eleição.
+
+Durante essa transição, poderão ocorrer alterações temporárias no tempo de resposta das operações.
+
+#### 6.4. Falha de dois membros
+
+```mermaid
+flowchart TB
+
+    E0[etcd master-0<br/>Indisponível]
+    E1[etcd master-1<br/>Indisponível]
+    E2[etcd master-2<br/>Operacional]
+
+    E0 -. Falha .- E2
+    E1 -. Falha .- E2
+
+    style E0 fill:#ffb3b3,color:#000
+    style E1 fill:#ffb3b3,color:#000
+    style E2 fill:#b7e4c7,color:#000
+```
+
+Temos:
+
+```text
+Membros configurados: 3
+Membros disponíveis:  1
+Quórum necessário:    2
+```
+
+O membro restante não possui maioria suficiente para confirmar novas alterações.
+
+A disponibilidade do gerenciamento do cluster estará severamente comprometida.
+
+#### 6.5. Matriz de tolerância
+
+| Masters disponíveis | Quórum | Situação |
+|---:|---|---|
+| 3 de 3 | Mantido | Operação normal |
+| 2 de 3 | Mantido | Operação degradada |
+| 1 de 3 | Perdido | Incapacidade de estabelecer maioria |
+| 0 de 3 | Perdido | Control plane indisponível |
+
+> **Regra operacional:** quando um dos três masters estiver indisponível, o ambiente terá consumido sua tolerância à perda de um membro. Evite iniciar manutenção disruptiva em outro master até recuperar a redundância.
+
+---
+
+### 7. Falha de servidor e partição de rede
+
+Uma perda de quórum pode ocorrer mesmo quando todos os servidores permanecem fisicamente ligados.
+
+Considere uma falha de conectividade entre racks.
+
+#### 7.1. Partição de rede 2 + 1
+
+```mermaid
+flowchart LR
+
+    subgraph MAIORIA["Partição com maioria"]
+        E1[master-1]
+        E2[master-2]
+
+        E1 <--> E2
+    end
+
+    subgraph MINORIA["Partição isolada"]
+        E0[master-0]
+    end
+
+    E0 -. Rede interrompida .- E1
+    E0 -. Rede interrompida .- E2
+
+    style MAIORIA fill:#ddffdd
+    style MINORIA fill:#ffdddd
+```
+
+Os servidores dos dois lados podem estar ligados.
+
+Entretanto:
+
+- O conjunto com dois membros possui maioria.
+- O membro isolado não possui maioria.
+- A partição minoritária não consegue confirmar alterações de maneira independente.
+
+Essa propriedade do consenso é essencial para preservar a consistência dos dados.
+
+#### 7.2. Partição de rede 1 + 1 + 1
+
+```mermaid
+flowchart TB
+
+    E0[master-0]
+    E1[master-1]
+    E2[master-2]
+
+    E0 -. Sem comunicação .- E1
+    E1 -. Sem comunicação .- E2
+    E0 -. Sem comunicação .- E2
+```
+
+Nesse cenário, nenhum membro consegue alcançar os dois votos necessários.
+
+Mesmo com os três servidores ligados, o cluster perde a capacidade de estabelecer consenso.
+
+#### 7.3. Consequência para o projeto
+
+A existência de três masters em racks diferentes deve ser acompanhada de uma rede que preserve a comunicação entre os racks remanescentes durante as falhas previstas.
+
+O projeto da rede precisa considerar caminhos de comunicação, equipamentos intermediários e dependências compartilhadas.
+
+---
+
+### 8. Requisitos de latência do etcd
+
+Distribuir servidores entre domínios de falha introduz um requisito adicional.
+
+Os membros do etcd precisam permanecer próximos o suficiente, em termos de desempenho, para manter o consenso com estabilidade.
+
+A documentação do OpenShift 4.22 destaca dois fatores:
+
+- Latência da rede.
+- Latência de entrada e saída dos discos.
+
+#### 8.1. Caminho simplificado de uma alteração
+
+```mermaid
+sequenceDiagram
+
+    participant API as Kubernetes API
+    participant L as etcd Leader
+    participant F1 as etcd Follower 1
+    participant F2 as etcd Follower 2
+    participant D as Armazenamento persistente
+
+    API->>L: Solicitar alteração
+
+    L->>D: Persistir dados
+
+    L->>F1: Replicar alteração
+    L->>F2: Replicar alteração
+
+    F1-->>L: Confirmação
+
+    L-->>API: Alteração confirmada
+```
+
+O diagrama simplifica o funcionamento interno do Raft, destacando os custos de comunicação e persistência.
+
+A documentação apresenta o tempo mínimo de uma operação como dependente do RTT entre os membros e do tempo necessário para persistir os dados.
+
+#### 8.2. Valores de referência
+
+| Métrica | Referência apresentada na documentação 4.22 |
+|---|---|
+| RTT entre membros do etcd | Inferior a 50 ms |
+| P99 de `fsync` do WAL | Inferior a 10 ms |
+| Latência entre membros observada pelo etcd | Monitorar o percentil 99 e manter abaixo da referência de 50 ms |
+
+Esses valores são referências de estabilidade e validação.
+
+Em uma implantação dentro de um único datacenter, devemos buscar latências significativamente inferiores aos limites mencionados sempre que possível.
+
+#### 8.3. Por que discos lentos afetam todo o Management Cluster?
+
+Considere uma operação administrativa:
+
+```bash
+oc scale deployment minha-aplicacao --replicas=5
+```
+
+A alteração precisa ser registrada no estado persistente do cluster.
+
+Se o armazenamento do etcd apresentar alta latência, operações que dependem da persistência poderão sofrer atrasos.
+
+Os possíveis efeitos incluem:
+
+- Aumento da latência da API.
+- Demora na reconciliação dos Operators.
+- Atrasos na criação de recursos.
+- Instabilidade durante eleições de líder.
+- Timeouts nas operações administrativas.
+
+Em nosso ambiente, a carga administrativa também incluirá recursos de virtualização e componentes dos Hosted Control Planes.
+
+#### 8.4. RTT da rede e RTT do etcd
+
+A documentação ressalta que o RTT observado pelo etcd não corresponde exatamente à latência bruta da rede.
+
+| Métrica | O que representa |
+|---|---|
+| RTT de rede | Tempo de comunicação do caminho de rede |
+| Etcd peer RTT | Latência observada na comunicação e replicação entre membros |
+| WAL fsync | Tempo de persistência do Write-Ahead Log |
+| Backend commit | Tempo de commit no armazenamento do backend |
+
+Um teste de conectividade com baixa latência não é suficiente para validar a saúde do etcd.
+
+---
+
+### 9. Monitorando a disponibilidade e o desempenho do etcd
+
+Como você já possui experiência com Prometheus e Grafana, vamos concentrar a análise nas métricas relevantes ao planejamento de alta disponibilidade.
+
+#### 9.1. Latência de replicação entre membros
+
+```promql
+histogram_quantile(
+  0.99,
+  rate(etcd_network_peer_round_trip_time_seconds_bucket[5m])
+)
+```
+
+A consulta calcula o percentil 99 da latência observada entre os membros do etcd.
+
+Para visualizar o resultado em milissegundos:
+
+```promql
+1000 *
+histogram_quantile(
+  0.99,
+  rate(etcd_network_peer_round_trip_time_seconds_bucket[5m])
+)
+```
+
+Exemplo ilustrativo:
+
+| Membro | P99 |
+|---|---:|
+| master-0 | 1,2 ms |
+| master-1 | 1,5 ms |
+| master-2 | 1,4 ms |
+
+Se um membro passar a registrar 45 ms enquanto os demais permanecem abaixo de 2 ms, teremos uma assimetria que merece investigação, mesmo antes de ultrapassar a referência de 50 ms.
+
+#### 9.2. Latência de fsync do WAL
+
+```promql
+1000 *
+histogram_quantile(
+  0.99,
+  rate(etcd_disk_wal_fsync_duration_seconds_bucket[2m])
+)
+```
+
+A consulta apresenta o percentil 99 do tempo necessário para sincronizar o WAL no armazenamento.
+
+Exemplo:
+
+| Membro | P99 fsync |
+|---|---:|
+| master-0 | 1,8 ms |
+| master-1 | 2,1 ms |
+| master-2 | 18,5 ms |
+
+Nesse cenário, o armazenamento do `master-2` merece investigação prioritária.
+
+#### 9.3. Latência do backend
+
+```promql
+1000 *
+histogram_quantile(
+  0.99,
+  rate(etcd_disk_backend_commit_duration_seconds_bucket[5m])
+)
+```
+
+Essa métrica complementa a análise da persistência do etcd.
+
+#### 9.4. Mudanças de líder
+
+```promql
+increase(etcd_server_leader_changes_seen_total[1h])
+```
+
+A consulta permite acompanhar as mudanças de líder observadas pelos membros durante a última hora.
+
+Mudanças ocasionais podem ocorrer durante determinados eventos operacionais.
+
+Uma frequência elevada ou inesperada deve ser correlacionada com:
+
+- Latência da rede.
+- Problemas de armazenamento.
+- Reinicializações.
+- Indisponibilidade de servidores.
+- Eventos de manutenção.
+
+#### 9.5. Dashboard do OpenShift
+
+O console do OpenShift disponibiliza dashboards do etcd.
+
+```text
+Observe
+└── Dashboards
+    └── etcd
+```
+
+A documentação orienta utilizar esse dashboard para acompanhar, entre outras informações, o comportamento do peer RTT.
+
+> **Recomendação operacional:** estabeleça uma linha de base das métricas do etcd após a instalação do Management Cluster e antes da implantação dos Hosted Clusters. Posteriormente, compare o comportamento conforme a infraestrutura cresce.
+
+---
+
+### 10. Planejamento dos domínios de falha elétrica
+
+A documentação do OpenShift estabelece a necessidade de planejar a tolerância a falhas e eliminar pontos únicos de falha. A topologia elétrica apresentada nesta seção é uma aplicação de engenharia desse princípio ao nosso ambiente, e não uma especificação elétrica obrigatória da Red Hat.
+
+#### 10.1. Duas fontes conectadas à mesma distribuição
+
+Considere um servidor com duas fontes de alimentação.
+
+```mermaid
+flowchart TB
+
+    UPS[UPS]
+    PDU[PDU única]
+
+    PSU1[Fonte 1]
+    PSU2[Fonte 2]
+
+    SERVER[Servidor físico]
+
+    UPS --> PDU
+
+    PDU --> PSU1
+    PDU --> PSU2
+
+    PSU1 --> SERVER
+    PSU2 --> SERVER
+```
+
+Uma falha individual de fonte poderá ser tolerada.
+
+Uma falha na PDU compartilhada poderá interromper as duas fontes simultaneamente.
+
+#### 10.2. Distribuição proposta com caminhos independentes
+
+```mermaid
+flowchart TB
+
+    UPSA[Alimentação A]
+    UPSB[Alimentação B]
+
+    PDUA[PDU A]
+    PDUB[PDU B]
+
+    PSU1[Fonte 1]
+    PSU2[Fonte 2]
+
+    SERVER[Servidor físico]
+
+    UPSA --> PDUA
+    UPSB --> PDUB
+
+    PDUA --> PSU1
+    PDUB --> PSU2
+
+    PSU1 --> SERVER
+    PSU2 --> SERVER
+```
+
+O planejamento deve verificar a independência efetiva dos caminhos.
+
+Possuir duas PDUs conectadas à mesma origem elétrica pode manter uma dependência comum em um nível superior.
+
+#### 10.3. Matriz de inventário elétrico
+
+| Servidor | Rack | Fonte 1 | Fonte 2 |
+|---|---|---|---|
+| master-0 | A | PDU-A1 | PDU-A2 |
+| master-1 | B | PDU-B1 | PDU-B2 |
+| master-2 | C | PDU-C1 | PDU-C2 |
+| worker-0 | A | PDU-A1 | PDU-A2 |
+| worker-1 | B | PDU-B1 | PDU-B2 |
+| worker-2 | C | PDU-C1 | PDU-C2 |
+
+O inventário deve permitir determinar quais componentes serão afetados por uma determinada falha elétrica.
+
+---
+
+### 11. Planejamento dos domínios de falha de rede
+
+Na aula 3, estudamos a configuração das interfaces físicas e dos bonds.
+
+Agora analisaremos esses componentes sob a perspectiva de alta disponibilidade.
+
+#### 11.1. Bond conectado a um único switch
+
+```mermaid
+flowchart TB
+
+    SERVER[Servidor físico]
+    BOND[bond0]
+
+    NIC1[eno1]
+    NIC2[eno2]
+
+    SW[Switch único]
+
+    SERVER --> BOND
+
+    BOND --> NIC1
+    BOND --> NIC2
+
+    NIC1 --> SW
+    NIC2 --> SW
+```
+
+Essa configuração pode fornecer redundância de interface e cabeamento.
+
+O switch continua sendo uma dependência compartilhada.
+
+#### 11.2. Bond conectado a switches diferentes
+
+```mermaid
+flowchart TB
+
+    SERVER[Servidor físico]
+    BOND[bond0<br/>active-backup]
+
+    NIC1[eno1]
+    NIC2[eno2]
+
+    SW1[Switch A]
+    SW2[Switch B]
+
+    FABRIC[Infraestrutura de rede]
+
+    SERVER --> BOND
+
+    BOND --> NIC1
+    BOND --> NIC2
+
+    NIC1 --> SW1
+    NIC2 --> SW2
+
+    SW1 --> FABRIC
+    SW2 --> FABRIC
+```
+
+Essa será a proposta de conectividade para nossos servidores.
+
+O comportamento efetivo durante falhas precisa ser validado de acordo com a configuração dos switches, do bond, das VLANs e dos mecanismos de detecção disponíveis.
+
+#### 11.3. Elementos que precisam ser verificados
+
+- As duas portas fornecem acesso às VLANs necessárias?
+- As interfaces possuem MTU coerente?
+- Os switches possuem caminhos de saída independentes?
+- Existe uma dependência compartilhada nos uplinks?
+- A perda de um switch preserva o acesso ao gateway?
+- Os control plane nodes continuam se comunicando?
+- A Baremetal Network continua acessível?
+- A infraestrutura de storage continua alcançável?
+- O acesso aos BMCs continua disponível?
+
+#### 11.4. Risco de falhas além do link físico
+
+Considere:
+
+```mermaid
+flowchart TB
+
+    SERVER[Servidor]
+    NIC[Interface com link ativo]
+    SWITCH[Switch operacional]
+    UPLINK[Uplink interrompido]
+    CORE[Core de rede]
+
+    SERVER --> NIC
+    NIC --> SWITCH
+    SWITCH --> UPLINK
+    UPLINK -. Falha .-> CORE
+
+    style UPLINK fill:#ffb3b3,color:#000
+```
+
+A interface física poderá continuar apresentando link ativo enquanto um equipamento ou caminho superior estiver indisponível.
+
+Por isso, um projeto de alta disponibilidade precisa testar a conectividade de ponta a ponta.
+
+A validação deve contemplar falhas de interfaces, switches, uplinks e caminhos de roteamento.
+
+---
+
+### 12. Alta disponibilidade da rede Out-of-Band
+
+A rede dos BMCs possui uma finalidade diferente da rede utilizada pelo RHCOS e pelos workloads.
+
+No nosso laboratório:
+
+```text
+Baremetal Network: 192.168.10.0/24
+Rede Out-of-Band:  192.168.100.0/24
+```
+
+A infraestrutura Metal3 depende do acesso aos BMCs para executar operações de gerenciamento físico.
+
+#### 12.1. Arquitetura
+
+```mermaid
+flowchart TB
+
+    subgraph OCP["Management Cluster"]
+        CBO[Cluster Baremetal Operator]
+        BMO[Bare Metal Operator]
+        IRONIC[Ironic]
+
+        CBO --> BMO
+        BMO --> IRONIC
+    end
+
+    ROUTER[Infraestrutura de roteamento]
+
+    subgraph OOB["Rede de gerenciamento"]
+        SW1[Switch OOB A]
+        SW2[Switch OOB B]
+        SW3[Switch OOB C]
+    end
+
+    IRONIC --> ROUTER
+
+    ROUTER --> SW1
+    ROUTER --> SW2
+    ROUTER --> SW3
+
+    SW1 --> BMC1[iDRAC Rack A]
+    SW2 --> BMC2[iDRAC Rack B]
+    SW3 --> BMC3[iDRAC Rack C]
+```
+
+#### 12.2. Falha da rede Out-of-Band
+
+Os servidores físicos poderão continuar executando seus sistemas operacionais enquanto o gerenciamento remoto estiver indisponível.
+
+Entretanto, poderão ser prejudicadas operações como:
+
+- Inspeção de hardware.
+- Gerenciamento de energia.
+- Provisionamento de novos hosts.
+- Reprovisionamento.
+- Utilização de Virtual Media.
+- Recuperação de servidores com problemas.
+
+#### 12.3. Dependência de Virtual Media
+
+A documentação do OpenShift 4.22 apresenta requisitos de acesso relacionados às portas:
+
+| Porta | Finalidade |
+|---|---|
+| TCP 6180 | Comunicação relacionada ao gerenciamento e provisionamento Out-of-Band |
+| TCP 6183 | Comunicação TLS necessária para Virtual Media |
+
+O projeto precisa preservar os fluxos de gerenciamento necessários após o pivot, incluindo a comunicação com a infraestrutura dos control plane nodes.
+
+Uma indisponibilidade na rede Out-of-Band poderá não ser imediatamente percebida pelos usuários das aplicações, mas reduzirá a capacidade operacional de recuperação da infraestrutura.
+
+---
+
+### 13. Alta disponibilidade do armazenamento
+
+O storage constitui um dos domínios de falha mais relevantes para a arquitetura que estamos construindo.
+
+Podemos distribuir perfeitamente os servidores entre três racks e ainda manter uma dependência comum de armazenamento.
+
+#### 13.1. Storage compartilhado com dependência comum
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A"]
+        W0[worker-0]
+        W3[worker-3]
+    end
+
+    subgraph RB["Rack B"]
+        W1[worker-1]
+        W4[worker-4]
+    end
+
+    subgraph RC["Rack C"]
+        W2[worker-2]
+        W5[worker-5]
+    end
+
+    STORAGE[Storage compartilhado]
+
+    W0 --> STORAGE
+    W3 --> STORAGE
+
+    W1 --> STORAGE
+    W4 --> STORAGE
+
+    W2 --> STORAGE
+    W5 --> STORAGE
+```
+
+Se todos os servidores dependerem de um mesmo serviço de armazenamento, uma falha nesse serviço poderá afetar workloads distribuídos pelos três racks.
+
+A localização dos servidores de computação e a localização dos dados precisam ser analisadas conjuntamente.
+
+#### 13.2. Diferentes consumidores de armazenamento
+
+| Consumidor | Impacto potencial de indisponibilidade |
+|---|---|
+| Etcd do Management Cluster | Comprometimento do gerenciamento do cluster |
+| Registry | Indisponibilidade de operações dependentes das imagens |
+| Monitoramento | Perda de acesso a dados e histórico de métricas |
+| Hosted Control Planes | Comprometimento dos componentes que dependem de armazenamento persistente |
+| Discos de VMs | Indisponibilidade das máquinas virtuais afetadas |
+| Aplicações com PVC | Indisponibilidade dos dados persistentes |
+
+#### 13.3. Aspectos que precisam ser validados
+
+- Redundância dos controladores de storage.
+- Redundância das redes de armazenamento.
+- Disponibilidade dos dados após perda de rack.
+- Distribuição das réplicas de dados.
+- Latência de leitura e escrita.
+- Desempenho durante falhas.
+- Acessibilidade dos volumes pelos servidores restantes.
+- Capacidade disponível durante reconstruções.
+
+A documentação de planejamento para clusters distribuídos entre datacenters estabelece que a solução de storage deve atender aos requisitos de acessibilidade, tolerância a falhas e alta disponibilidade entre os locais envolvidos.
+
+A implementação específica dependerá da solução selecionada para o ambiente, como OpenShift Data Foundation ou uma solução externa de armazenamento.
+
+---
+
+### 14. Representando os Failure Domains no Kubernetes
+
+Até agora, estudamos a distribuição física.
+
+Precisamos disponibilizar essas informações ao scheduler para que os workloads possam utilizar a topologia planejada.
+
+O OpenShift utiliza labels de topologia, incluindo:
+
+```text
+topology.kubernetes.io/region
+topology.kubernetes.io/zone
+kubernetes.io/hostname
+```
+
+#### 14.1. Diferença entre região, zona e host
+
+| Label | Representação proposta |
+|---|---|
+| `topology.kubernetes.io/region` | Datacenter ou região |
+| `topology.kubernetes.io/zone` | Rack ou domínio de disponibilidade |
+| `kubernetes.io/hostname` | Servidor individual |
+
+Para o nosso projeto:
+
+```text
+Region: dc-01
+
+Zone: rack-a
+Zone: rack-b
+Zone: rack-c
+```
+
+A documentação específica de Hosted Control Planes 4.22 permite utilizar uma localização, nome de rack ou hostname como identificação de zona.
+
+#### 14.2. Modelo lógico
+
+```mermaid
+flowchart TB
+
+    REGION[Region dc-01]
+
+    REGION --> ZA[Zone rack-a]
+    REGION --> ZB[Zone rack-b]
+    REGION --> ZC[Zone rack-c]
+
+    ZA --> A1[master-0]
+    ZA --> A2[infra-0]
+    ZA --> A3[worker-0]
+    ZA --> A4[worker-3]
+
+    ZB --> B1[master-1]
+    ZB --> B2[infra-1]
+    ZB --> B3[worker-1]
+    ZB --> B4[worker-4]
+
+    ZC --> C1[master-2]
+    ZC --> C2[infra-2]
+    ZC --> C3[worker-2]
+    ZC --> C4[worker-5]
+```
+
+Essa representação deverá refletir a localização física verdadeira dos equipamentos.
+
+---
+
+### 15. Configurando os labels de topologia
+
+Antes de realizar qualquer alteração, consulte os labels existentes.
+
+#### 15.1. Verificar a topologia atual
+
+```bash
+oc get nodes \
+  -L topology.kubernetes.io/region \
+  -L topology.kubernetes.io/zone
+```
+
+Exemplo de ambiente ainda sem classificação:
+
+```text
+NAME       STATUS   ROLES           REGION   ZONE
+master-0   Ready    master
+master-1   Ready    master
+master-2   Ready    master
+infra-0    Ready    infra
+infra-1    Ready    infra
+infra-2    Ready    infra
+worker-0   Ready    worker
+worker-1   Ready    worker
+worker-2   Ready    worker
+```
+
+Os nomes dos nodes foram abreviados nos exemplos. Utilize os nomes exatos apresentados por `oc get nodes`.
+
+#### 15.2. Configurar os equipamentos do Rack A
+
+```bash
+oc label node \
+  master-0 \
+  infra-0 \
+  worker-0 \
+  worker-3 \
+  topology.kubernetes.io/zone=rack-a
+```
+
+#### 15.3. Configurar os equipamentos do Rack B
+
+```bash
+oc label node \
+  master-1 \
+  infra-1 \
+  worker-1 \
+  worker-4 \
+  topology.kubernetes.io/zone=rack-b
+```
+
+#### 15.4. Configurar os equipamentos do Rack C
+
+```bash
+oc label node \
+  master-2 \
+  infra-2 \
+  worker-2 \
+  worker-5 \
+  topology.kubernetes.io/zone=rack-c
+```
+
+#### 15.5. Configurar a região
+
+Considerando que todos os equipamentos do laboratório pertencem ao mesmo datacenter:
+
+```bash
+oc label node \
+  master-0 master-1 master-2 \
+  infra-0 infra-1 infra-2 \
+  worker-0 worker-1 worker-2 \
+  worker-3 worker-4 worker-5 \
+  topology.kubernetes.io/region=dc-01
+```
+
+Esses comandos pressupõem que os labels ainda não possuem valores conflitantes.
+
+Em um ambiente existente, verifique previamente as dependências de workloads e storage que utilizam essas informações antes de alterar qualquer classificação.
+
+#### 15.6. Validar o resultado
+
+```bash
+oc get nodes \
+  -L topology.kubernetes.io/region \
+  -L topology.kubernetes.io/zone
+```
+
+Exemplo:
+
+```text
+NAME       STATUS   ROLES           REGION   ZONE
+master-0   Ready    master          dc-01    rack-a
+master-1   Ready    master          dc-01    rack-b
+master-2   Ready    master          dc-01    rack-c
+infra-0    Ready    infra           dc-01    rack-a
+infra-1    Ready    infra           dc-01    rack-b
+infra-2    Ready    infra           dc-01    rack-c
+worker-0   Ready    worker          dc-01    rack-a
+worker-1   Ready    worker          dc-01    rack-b
+worker-2   Ready    worker          dc-01    rack-c
+worker-3   Ready    worker          dc-01    rack-a
+worker-4   Ready    worker          dc-01    rack-b
+worker-5   Ready    worker          dc-01    rack-c
+```
+
+---
+
+### 16. Diferença entre labels de BareMetalHost, Machine e Node
+
+Na aula anterior, utilizamos um exemplo de label no BareMetalHost:
+
+```yaml
+metadata:
+  labels:
+    rack: rack-a
+```
+
+Agora estamos utilizando no Node:
+
+```yaml
+metadata:
+  labels:
+    topology.kubernetes.io/zone: rack-a
+```
+
+Embora os dois representem o mesmo equipamento físico, esses labels pertencem a recursos diferentes.
+
+| Recurso | Utilização |
+|---|---|
+| BareMetalHost | Inventário e identificação do equipamento físico |
+| Machine | Identificação e gerenciamento da instância de infraestrutura |
+| MachineSet | Configuração dos conjuntos de Machines |
+| Node | Informações utilizadas pelo scheduler |
+| Pod | Identificação dos workloads participantes das regras de distribuição |
+
+#### 16.1. Exemplo de associação
+
+```mermaid
+flowchart LR
+
+    BMH["BareMetalHost<br/>rack: rack-a"]
+
+    M["Machine<br/>Gerenciamento da infraestrutura"]
+
+    N["Node<br/>topology.kubernetes.io/zone=rack-a"]
+
+    P[Pods]
+
+    BMH --> M
+    M --> N
+    N --> P
+```
+
+Não devemos presumir que um label administrativo criado no BareMetalHost será automaticamente convertido em um label de topologia do Node.
+
+É necessário verificar o recurso efetivamente utilizado pelo scheduler.
+
+#### 16.2. Impacto durante a substituição de servidores
+
+Considere que o `worker-0`, localizado no Rack A, seja substituído por um equipamento instalado no Rack C.
+
+Se a identificação lógica continuar indicando:
+
+```yaml
+topology.kubernetes.io/zone: rack-a
+```
+
+O scheduler passará a tomar decisões com base em uma informação incorreta.
+
+Portanto, a validação da topologia deve integrar o procedimento de aceite de novos servidores e substituições.
+
+---
+
+### 17. Distribuição de workloads com Topology Spread Constraints
+
+O OpenShift disponibiliza o mecanismo `topologySpreadConstraints` para controlar a distribuição de Pods entre domínios de topologia.
+
+Podemos utilizar esse mecanismo para distribuir réplicas entre:
+
+- Servidores.
+- Racks.
+- Zonas.
+- Regiões.
+- Outros agrupamentos representados por labels de Node.
+
+#### 17.1. Problema que desejamos resolver
+
+Considere uma aplicação com três réplicas.
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A"]
+        W0[worker-0]
+        W3[worker-3]
+
+        P1[Pod 1]
+        P2[Pod 2]
+        P3[Pod 3]
+
+        W0 --> P1
+        W0 --> P2
+        W3 --> P3
+    end
+
+    subgraph RB["Rack B"]
+        W1[worker-1]
+    end
+
+    subgraph RC["Rack C"]
+        W2[worker-2]
+    end
+
+    style RA fill:#ffdddd
+```
+
+Mesmo existindo três réplicas, a perda do Rack A afetaria todas elas nessa distribuição.
+
+Nosso objetivo será obter:
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A"]
+        W0[worker-0]
+        P1[Pod 1]
+        W0 --> P1
+    end
+
+    subgraph RB["Rack B"]
+        W1[worker-1]
+        P2[Pod 2]
+        W1 --> P2
+    end
+
+    subgraph RC["Rack C"]
+        W2[worker-2]
+        P3[Pod 3]
+        W2 --> P3
+    end
+```
+
+#### 17.2. Exemplo de Deployment
+
+O exemplo abaixo é uma adaptação didática das configurações de Topology Spread Constraints apresentadas na documentação do OpenShift 4.22.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: exemplo-ha
+
+spec:
+  replicas: 3
+
+  selector:
+    matchLabels:
+      app: exemplo-ha
+
+  template:
+    metadata:
+      labels:
+        app: exemplo-ha
+
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+
+          topologyKey: topology.kubernetes.io/zone
+
+          whenUnsatisfiable: DoNotSchedule
+
+          labelSelector:
+            matchLabels:
+              app: exemplo-ha
+
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: aplicacao
+          image: docker.io/ocpqe/hello-pod
+
+          securityContext:
+            allowPrivilegeEscalation: false
+
+            capabilities:
+              drop:
+                - ALL
+```
+
+A imagem utilizada corresponde ao exemplo da documentação. Para uma implantação real, utilize uma imagem disponível e aprovada no ambiente.
+
+---
+
+### 18. Entendendo os parâmetros das Topology Spread Constraints
+
+#### 18.1. `topologyKey`
+
+```yaml
+topologyKey: topology.kubernetes.io/zone
+```
+
+Define qual informação dos Nodes será utilizada para determinar os domínios.
+
+Em nosso ambiente:
+
+```text
+rack-a
+rack-b
+rack-c
+```
+
+Se utilizarmos:
+
+```yaml
+topologyKey: kubernetes.io/hostname
+```
+
+A distribuição será considerada no nível de servidores individuais.
+
+#### 18.2. `labelSelector`
+
+```yaml
+labelSelector:
+  matchLabels:
+    app: exemplo-ha
+```
+
+Define os Pods que participarão do cálculo de distribuição.
+
+O scheduler identifica as réplicas correspondentes ao seletor para avaliar a distribuição entre os domínios.
+
+#### 18.3. `maxSkew`
+
+```yaml
+maxSkew: 1
+```
+
+Define a diferença máxima de distribuição permitida segundo o cálculo dos domínios elegíveis e a política configurada.
+
+Considerando três zonas elegíveis e condições equivalentes:
+
+| Réplicas | Rack A | Rack B | Rack C | Distribuição |
+|---:|---:|---:|---:|---|
+| 3 | 1 | 1 | 1 | Equilibrada |
+| 4 | 2 | 1 | 1 | Equilibrada |
+| 5 | 2 | 2 | 1 | Equilibrada |
+| 6 | 2 | 2 | 2 | Equilibrada |
+| 6 | 4 | 1 | 1 | Desequilibrada |
+| 9 | 3 | 3 | 3 | Equilibrada |
+
+A documentação informa que o valor padrão é 1 e que não pode ser utilizado o valor zero.
+
+#### 18.4. `whenUnsatisfiable`
+
+Esse campo define o comportamento quando a restrição não puder ser satisfeita.
+
+**DoNotSchedule**
+
+```yaml
+whenUnsatisfiable: DoNotSchedule
+```
+
+O scheduler não poderá realizar um novo agendamento que viole a restrição.
+
+**ScheduleAnyway**
+
+```yaml
+whenUnsatisfiable: ScheduleAnyway
+```
+
+O scheduler poderá realizar o agendamento, procurando favorecer uma distribuição mais equilibrada.
+
+| Característica | DoNotSchedule | ScheduleAnyway |
+|---|---|---|
+| Natureza | Restrição obrigatória | Preferência |
+| Distribuição | Mais restritiva | Flexível |
+| Falta de capacidade | Pode resultar em Pods pendentes | Pode permitir distribuição desigual |
+| Objetivo | Preservar a restrição | Favorecer o agendamento |
+
+#### 18.5. Cuidado durante uma falha de zona
+
+Imagine a perda de um rack inteiro.
+
+A possibilidade de redistribuir uma terceira réplica pelos dois racks restantes dependerá dos domínios considerados elegíveis pelo scheduler, das demais restrições e da capacidade disponível.
+
+Portanto, não devemos assumir que `maxSkew: 1` e `DoNotSchedule` garantem automaticamente a recuperação de todas as réplicas durante qualquer falha.
+
+A política deve ser testada diante do cenário real de indisponibilidade.
+
+---
+
+### 19. Distribuição simultânea por rack e por servidor
+
+Em alguns casos, desejamos distribuir as réplicas entre racks e também evitar concentração excessiva em um único servidor.
+
+Podemos declarar múltiplas restrições de topologia.
+
+Exemplo estrutural dentro do Pod template:
+
+```yaml
+spec:
+  topologySpreadConstraints:
+
+    - maxSkew: 1
+
+      topologyKey: topology.kubernetes.io/zone
+
+      whenUnsatisfiable: DoNotSchedule
+
+      labelSelector:
+        matchLabels:
+          app: exemplo-ha
+
+    - maxSkew: 1
+
+      topologyKey: kubernetes.io/hostname
+
+      whenUnsatisfiable: ScheduleAnyway
+
+      labelSelector:
+        matchLabels:
+          app: exemplo-ha
+```
+
+Nesse exemplo, temos duas intenções:
+
+1. Preservar a regra obrigatória de distribuição por zona.
+2. Favorecer a distribuição entre servidores físicos.
+
+A utilização combinada de restrições precisa considerar todos os recursos disponíveis e as demais regras de agendamento.
+
+#### 19.1. Resultado desejado
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A"]
+        W0[worker-0]
+        W3[worker-3]
+        P1[Pod 1]
+        P2[Pod 2]
+
+        W0 --> P1
+        W3 --> P2
+    end
+
+    subgraph RB["Rack B"]
+        W1[worker-1]
+        W4[worker-4]
+        P3[Pod 3]
+        P4[Pod 4]
+
+        W1 --> P3
+        W4 --> P4
+    end
+
+    subgraph RC["Rack C"]
+        W2[worker-2]
+        W5[worker-5]
+        P5[Pod 5]
+        P6[Pod 6]
+
+        W2 --> P5
+        W5 --> P6
+    end
+```
+
+Essa distribuição constitui um resultado desejado em condições compatíveis de agendamento e capacidade.
+
+---
+
+### 20. Alta disponibilidade dos Hosted Control Planes
+
+Essa é uma das seções mais importantes para o objetivo final do nosso treinamento.
+
+O OpenShift 4.22 possui documentação específica sobre a identificação dos nodes do Management Cluster para execução dos Hosted Control Planes.
+
+Entre os labels relevantes estão:
+
+| Label | Finalidade |
+|---|---|
+| `hypershift.openshift.io/control-plane` | Identificar nodes destinados a Hosted Control Planes |
+| `hypershift.openshift.io/cluster` | Identificar nodes dedicados a um Hosted Cluster específico |
+| `node-role.kubernetes.io/infra` | Identificação do papel de infraestrutura |
+| `topology.kubernetes.io/zone` | Identificação dos domínios de falha |
+
+A documentação orienta utilizar zonas para distribuir componentes altamente disponíveis dos Hosted Control Planes entre diferentes domínios.
+
+#### 20.1. Distribuição proposta dos infra nodes
+
+| Node | Rack | Zone |
+|---|---|---|
+| infra-0 | A | rack-a |
+| infra-1 | B | rack-b |
+| infra-2 | C | rack-c |
+
+Esses três servidores representam uma proposta de conjunto dedicado aos componentes dos Hosted Control Planes, condicionada ao dimensionamento efetivo de CPU, memória e armazenamento.
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A"]
+        I0[infra-0]
+    end
+
+    subgraph RB["Rack B"]
+        I1[infra-1]
+    end
+
+    subgraph RC["Rack C"]
+        I2[infra-2]
+    end
+
+    HCP[Hosted Control Plane A]
+
+    HCP --> I0
+    HCP --> I1
+    HCP --> I2
+```
+
+#### 20.2. Identificar servidores destinados aos Hosted Control Planes
+
+A documentação apresenta o label:
+
+```text
+hypershift.openshift.io/control-plane
+```
+
+Exemplo de configuração:
+
+```bash
+oc label node \
+  infra-0 infra-1 infra-2 \
+  hypershift.openshift.io/control-plane=true
+```
+
+O HyperShift utiliza labels, taints, tolerations e regras de afinidade para orientar o agendamento desses componentes.
+
+O label sozinho não implementa isolamento completo dos servidores.
+
+A configuração de dedicação desses equipamentos será aprofundada durante a instalação do HyperShift.
+
+#### 20.3. Seleção dos infra nodes pelo HostedCluster
+
+A documentação apresenta o seguinte fragmento:
+
+```yaml
+spec:
+  nodeSelector:
+    node-role.kubernetes.io/infra: ""
+```
+
+Esse seletor permite exigir que os componentes abrangidos pela configuração do Hosted Cluster sejam agendados em nodes com o papel indicado.
+
+Para nosso projeto, devemos garantir que os infra nodes selecionados estejam distribuídos pelos três domínios físicos.
+
+#### 20.4. Política de disponibilidade
+
+A documentação informa que a utilização da política:
+
+```yaml
+controllerAvailabilityPolicy: HighlyAvailable
+```
+
+permite distribuir os Pods dos deployments de um Hosted Cluster entre diferentes domínios de falha utilizando:
+
+```text
+topology.kubernetes.io/zone
+```
+
+Essa distribuição entre domínios para os deployments do Hosted Cluster está disponível para control planes altamente disponíveis.
+
+O valor `HighlyAvailable` é apresentado como padrão utilizado pela CLI `hcp` para essa opção na documentação consultada.
+
+#### 20.5. Arquitetura desejada para múltiplos Hosted Clusters
+
+Considere três Hosted Clusters:
+
+```text
+hcp-prod-01
+hcp-prod-02
+hcp-prod-03
+```
+
+Uma distribuição conceitual desejada para componentes replicados seria:
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A — infra-0"]
+        A1[HCP 01 - réplica A]
+        A2[HCP 02 - réplica A]
+        A3[HCP 03 - réplica A]
+    end
+
+    subgraph RB["Rack B — infra-1"]
+        B1[HCP 01 - réplica B]
+        B2[HCP 02 - réplica B]
+        B3[HCP 03 - réplica B]
+    end
+
+    subgraph RC["Rack C — infra-2"]
+        C1[HCP 01 - réplica C]
+        C2[HCP 02 - réplica C]
+        C3[HCP 03 - réplica C]
+    end
+
+    A1 <--> B1
+    B1 <--> C1
+
+    A2 <--> B2
+    B2 <--> C2
+
+    A3 <--> B3
+    B3 <--> C3
+```
+
+O diagrama representa uma intenção de distribuição para componentes com três réplicas. Ele não significa que todos os componentes internos de um Hosted Control Plane possuam exatamente três réplicas ou o mesmo comportamento de scheduling.
+
+#### 20.6. Perda de um rack
+
+Quando o Rack A fica indisponível, cada Hosted Cluster perde parte dos componentes que estavam naquele rack.
+
+Para os componentes corretamente replicados e distribuídos, continuarão existindo réplicas nos outros racks.
+
+Ainda precisamos garantir:
+
+- Disponibilidade do armazenamento.
+- Capacidade nos infra nodes restantes.
+- Acessibilidade dos endpoints.
+- Preservação do quórum dos componentes que utilizam consenso.
+- Funcionamento da infraestrutura do Management Cluster.
+
+> **Conceito fundamental:** a alta disponibilidade do etcd do Management Cluster e a alta disponibilidade dos control planes hospedados precisam ser planejadas individualmente. Uma não garante automaticamente a outra.
+
+---
+
+### 21. Domínios de falha das máquinas virtuais dos Hosted Clusters
+
+A futura arquitetura possuirá duas camadas distintas de distribuição de capacidade.
+
+1. Componentes dos Hosted Control Planes executados como Pods.
+2. Workers dos Hosted Clusters executados como máquinas virtuais.
+
+Considere um Hosted Cluster com três workers virtuais.
+
+#### 21.1. Distribuição inadequada
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A"]
+        W0[worker-0 físico]
+
+        VM0[Worker VM 0]
+        VM1[Worker VM 1]
+        VM2[Worker VM 2]
+
+        W0 --> VM0
+        W0 --> VM1
+        W0 --> VM2
+    end
+
+    subgraph RB["Rack B"]
+        W1[worker-1 físico]
+    end
+
+    subgraph RC["Rack C"]
+        W2[worker-2 físico]
+    end
+```
+
+Nesse cenário, a perda de um servidor físico poderá afetar todos os workers virtuais do Hosted Cluster.
+
+Mesmo que seu Hosted Control Plane permaneça disponível, as aplicações poderão perder toda a capacidade de execução.
+
+#### 21.2. Distribuição física desejada
+
+```mermaid
+flowchart TB
+
+    subgraph RA["Rack A"]
+        W0[worker-0 físico]
+        VM0[Worker VM 0]
+
+        W0 --> VM0
+    end
+
+    subgraph RB["Rack B"]
+        W1[worker-1 físico]
+        VM1[Worker VM 1]
+
+        W1 --> VM1
+    end
+
+    subgraph RC["Rack C"]
+        W2[worker-2 físico]
+        VM2[Worker VM 2]
+
+        W2 --> VM2
+    end
+```
+
+A perda de um rack afeta somente uma das três VMs nesse exemplo.
+
+Os mecanismos específicos para orientar o placement das VMs KubeVirt e dos workers provisionados pelo HyperShift serão estudados nas respectivas fases.
+
+Não devemos presumir que aplicar os labels de zona ao Management Cluster automaticamente implementará toda essa distribuição nas VMs e nos Hosted Clusters.
+
+---
+
+### 22. Dependências entre as diferentes camadas de alta disponibilidade
+
+Em nossa arquitetura final, teremos várias decisões independentes de disponibilidade.
+
+```mermaid
+flowchart TB
+
+    subgraph L1["Camada 1 — Infraestrutura física"]
+        RACK[Racks]
+        POWER[Energia]
+        NET[Rede]
+        STORAGE[Storage]
+    end
+
+    subgraph L2["Camada 2 — Management Cluster"]
+        ETCD[Etcd]
+        API[Kubernetes API]
+        OPERATORS[Operators]
+    end
+
+    subgraph L3["Camada 3 — Plataforma"]
+        VIRT[OpenShift Virtualization]
+        HYP[HyperShift]
+    end
+
+    subgraph L4["Camada 4 — Hosted Clusters"]
+        HCP[Hosted Control Planes]
+        VMS[Workers virtuais]
+    end
+
+    subgraph L5["Camada 5 — Aplicações"]
+        APPS[Aplicações e serviços]
+    end
+
+    L1 --> L2
+    L2 --> L3
+    L3 --> L4
+    L4 --> L5
+```
+
+Uma arquitetura completa precisa analisar cada camada.
+
+| Camada | Pergunta de disponibilidade |
+|---|---|
+| Energia | A perda de uma alimentação interrompe vários servidores? |
+| Rede | A perda de um switch interrompe a comunicação entre os masters? |
+| Storage | Os dados permanecem acessíveis após a perda de um rack? |
+| Management Cluster | O etcd mantém quórum? |
+| Hosted Control Plane | Os componentes estão distribuídos? |
+| Virtualização | Existe capacidade física remanescente? |
+| Workers virtuais | As VMs estão distribuídas entre hosts? |
+| Aplicações | As réplicas estão distribuídas entre workers virtuais? |
+
+Essa análise evita que uma dependência física compartilhada invalide as decisões de alta disponibilidade tomadas nas camadas superiores.
+
+---
+
+### 23. Planejamento de capacidade para tolerância a falhas
+
+Na aula anterior, estudamos a perda de capacidade durante a manutenção de um servidor.
+
+Agora ampliaremos esse cálculo para a perda de um domínio inteiro.
+
+#### 23.1. Configuração de referência
+
+Consideraremos seis workers de virtualização homogêneos.
+
+| Recurso | Por servidor | Total do cluster |
+|---|---:|---:|
+| CPU física para o exemplo | 64 | 384 |
+| Memória | 512 GiB | 3.072 GiB |
+| Servidores | 1 | 6 |
+
+Os números são ilustrativos e representam capacidade bruta.
+
+#### 23.2. Capacidade após falhas
+
+| Situação | Workers disponíveis | CPU bruta | Memória bruta |
+|---|---:|---:|---:|
+| Operação normal | 6 | 384 | 3.072 GiB |
+| Perda de um servidor | 5 | 320 | 2.560 GiB |
+| Perda de um rack | 4 | 256 | 2.048 GiB |
+| Perda de um rack e outro servidor | 3 | 192 | 1.536 GiB |
+| Perda de dois racks | 2 | 128 | 1.024 GiB |
+
+```mermaid
+xychart-beta
+    title "Capacidade física de memória após falhas"
+    x-axis ["Normal", "1 servidor", "1 rack", "1 rack + 1 host", "2 racks"]
+    y-axis "Memória GiB" 0 --> 3200
+    bar [3072, 2560, 2048, 1536, 1024]
+```
+
+#### 23.3. Planejamento N+1
+
+Se o objetivo for tolerar a perda de um servidor de um conjunto homogêneo de seis, teremos:
+
+\[
+Capacidade\ remanescente = \frac{5}{6}
+\]
+
+\[
+Capacidade\ remanescente = 83,33\%
+\]
+
+A ocupação física máxima teórica compatível com essa perda seria de 83,33%, antes de considerar os demais consumos e restrições.
+
+#### 23.4. Planejamento para perda de um rack
+
+Cada rack possui dois servidores de virtualização.
+
+\[
+Capacidade\ remanescente = \frac{4}{6}
+\]
+
+\[
+Capacidade\ remanescente = 66,67\%
+\]
+
+Para preservar a mesma demanda após a perda completa de um rack, precisamos dimensionar o ambiente considerando quatro servidores remanescentes.
+
+| Critério | Reserva física mínima teórica |
+|---|---:|
+| Perda de um worker | 16,67% |
+| Perda de um rack | 33,33% |
+| Perda de um rack e manutenção adicional | 50% |
+
+Esses percentuais são resultados aritméticos da topologia proposta. Eles não representam limites oficiais de utilização definidos pela Red Hat.
+
+#### 23.5. Exemplo com demanda de 1.800 GiB
+
+Considere que as VMs exijam, em conjunto, 1.800 GiB de memória.
+
+Em operação normal:
+
+\[
+\frac{1800}{3072} \times 100 = 58,59\%
+\]
+
+Após a perda de um rack:
+
+\[
+\frac{1800}{2048} \times 100 = 87,89\%
+\]
+
+Teríamos 248 GiB brutos restantes.
+
+Ainda precisaríamos descontar:
+
+- Memória utilizada pelo RHCOS.
+- Componentes do OpenShift.
+- Componentes do OpenShift Virtualization.
+- Overhead das máquinas virtuais.
+- Reservas administrativas.
+- Demais workloads.
+- Restrições individuais de scheduling.
+
+Portanto, os 248 GiB de diferença não representam necessariamente capacidade utilizável.
+
+#### 23.6. Utilizar recursos alocáveis
+
+Consulte a capacidade efetivamente exposta pelos nodes.
+
+```bash
+oc get nodes \
+  -o custom-columns='NODE:.metadata.name,CPU:.status.allocatable.cpu,MEMORY:.status.allocatable.memory'
+```
+
+Exemplo ilustrativo:
+
+```text
+NODE       CPU      MEMORY
+worker-0   62000m   510000000Ki
+worker-1   62000m   510000000Ki
+worker-2   62000m   510000000Ki
+worker-3   62000m   510000000Ki
+worker-4   62000m   510000000Ki
+worker-5   62000m   510000000Ki
+```
+
+O planejamento de disponibilidade precisa considerar os recursos alocáveis e já comprometidos de cada domínio.
+
+---
+
+### 24. Alta disponibilidade em dois datacenters
+
+Esse é um cenário bastante comum em ambientes corporativos.
+
+Imagine que a organização possua dois datacenters:
+
+```text
+DC-A
+DC-B
+```
+
+A equipe deseja instalar um único Management Cluster distribuído entre os dois locais.
+
+#### 24.1. Distribuição 2 + 1
+
+```mermaid
+flowchart LR
+
+    subgraph DCA["Datacenter A"]
+        M0[master-0]
+        M1[master-1]
+    end
+
+    subgraph DCB["Datacenter B"]
+        M2[master-2]
+    end
+
+    M0 <--> M1
+    M0 <--> M2
+    M1 <--> M2
+```
+
+Temos:
+
+```text
+DC-A: 2 membros do etcd
+DC-B: 1 membro do etcd
+```
+
+#### 24.2. Perda do DC-B
+
+```text
+Membros restantes: 2
+Quórum necessário: 2
+```
+
+O consenso continua possível.
+
+#### 24.3. Perda do DC-A
+
+```text
+Membros restantes: 1
+Quórum necessário: 2
+```
+
+O consenso deixa de ser possível.
+
+#### 24.4. Matriz de disponibilidade
+
+| Evento | Membros restantes | Quórum |
+|---|---:|---|
+| Operação normal | 3 | Sim |
+| Perda de master-0 | 2 | Sim |
+| Perda de master-1 | 2 | Sim |
+| Perda de master-2 | 2 | Sim |
+| Perda do DC-A | 1 | Não |
+| Perda do DC-B | 2 | Sim |
+
+Essa topologia apresenta tolerância assimétrica à perda de sites.
+
+Mesmo que os dois datacenters possuam a mesma capacidade computacional, a distribuição dos três membros do etcd determina qual lado possui maioria.
+
+---
+
+### 25. Alta disponibilidade em três datacenters
+
+Para clusters distribuídos entre sites, a documentação do OpenShift 4.22 recomenda três locais, considerando um membro do control plane por site.
+
+```mermaid
+flowchart TB
+
+    subgraph DCA["Datacenter A"]
+        M0[master-0]
+    end
+
+    subgraph DCB["Datacenter B"]
+        M1[master-1]
+    end
+
+    subgraph DCC["Datacenter C"]
+        M2[master-2]
+    end
+
+    M0 <--> M1
+    M1 <--> M2
+    M0 <--> M2
+```
+
+#### 25.1. Matriz de disponibilidade
+
+| Evento | Membros restantes | Quórum |
+|---|---:|---|
+| Perda do DC-A | 2 | Sim |
+| Perda do DC-B | 2 | Sim |
+| Perda do DC-C | 2 | Sim |
+| Perda de dois sites | 1 | Não |
+
+Essa distribuição permite preservar a maioria após a perda de qualquer um dos três sites, desde que os demais requisitos da arquitetura sejam atendidos.
+
+#### 25.2. Requisitos de conectividade
+
+Segundo a documentação de planejamento de clusters distribuídos entre datacenters:
+
+- Deve existir conectividade IP direta entre os nodes.
+- A MTU utilizada deve respeitar a menor MTU efetiva dos caminhos.
+- A latência precisa atender aos requisitos do etcd e do armazenamento.
+- É necessário planejar como o tráfego externo alcançará os serviços.
+- A infraestrutura de armazenamento deve atender aos requisitos multisite.
+- A distribuição dos workloads precisa considerar os domínios físicos.
+
+A documentação também estabelece a necessidade de planejamento de Global Service Load Balancing externo ao OpenShift para conectividade externa aos serviços de control plane e Ingress nesse tipo de implantação.
+
+#### 25.3. Storage em ambientes multisite
+
+A documentação orienta considerar:
+
+- Acessibilidade do armazenamento a partir de todos os locais necessários.
+- Tolerância a falhas.
+- Alta disponibilidade.
+- Armazenamento de objetos para o Registry.
+- Armazenamento persistente das aplicações.
+- Discos de alto desempenho e baixa latência para o etcd.
+
+> **Cuidado:** manter quórum do etcd durante uma perda de site não comprova que as VMs, volumes, aplicações e endpoints continuarão disponíveis.
+
+#### 25.4. Limite de aplicação ao nosso projeto
+
+As recomendações multisite apresentadas são da documentação geral de planejamento do OpenShift Container Platform 4.22.
+
+Elas não constituem, isoladamente, uma validação de suporte para qualquer combinação de IPI Bare Metal, OpenShift Virtualization, armazenamento distribuído e Hosted Control Planes entre três datacenters.
+
+A aprovação de uma arquitetura multisite completa exige a verificação das restrições de cada uma dessas tecnologias.
+
+---
+
+### 26. Failure Domains e manutenção dos nodes
+
+A disponibilidade precisa ser analisada também durante operações planejadas.
+
+Considere que o ambiente esteja operando normalmente com três racks.
+
+```text
+Rack A: 2 workers
+Rack B: 2 workers
+Rack C: 2 workers
+```
+
+Se os dois workers do Rack A forem colocados simultaneamente em manutenção, teremos uma redução de capacidade equivalente à perda completa daquele domínio de computação.
+
+Se existir uma falha adicional no Rack B durante a manutenção, o ambiente poderá atingir uma condição crítica.
+
+#### 26.1. Cenário de manutenção inadequadamente planejada
+
+| Rack | Situação |
+|---|---|
+| A | Dois workers em manutenção |
+| B | Um worker com falha |
+| C | Dois workers operacionais |
+
+Resultado:
+
+```text
+Workers originais: 6
+Workers utilizáveis: 3
+Capacidade bruta restante: 50%
+```
+
+#### 26.2. MachineConfigPools e zonas
+
+A documentação de planejamento para ambientes Telco Core apresenta uma estratégia de organização dos workers em MachineConfigPools associados a zonas físicas.
+
+Essa estratégia busca controlar o impacto das atualizações e permitir manutenção coordenada dos servidores.
+
+O documento também ressalta que a atualização simultânea de todos os nodes de um pool depende:
+
+- Da capacidade adicional disponível.
+- Da distribuição dos workloads.
+- Do tempo de drain.
+- Das políticas de interrupção.
+- Da capacidade das aplicações de manter os níveis de serviço.
+
+Quando não existe capacidade suficiente, o valor de `maxUnavailable` precisa limitar a quantidade de nodes atualizados simultaneamente.
+
+Essa orientação pertence ao contexto específico de planejamento Telco Core e será utilizada aqui como referência arquitetural. Ela não estabelece uma obrigação universal de criar um MachineConfigPool por rack.
+
+#### 26.3. Diferença entre MachineSet e MachineConfigPool
+
+| Recurso | Responsabilidade |
+|---|---|
+| BareMetalHost | Representar o hardware físico |
+| Machine | Representar uma instância de infraestrutura |
+| MachineSet | Controlar a quantidade de Machines |
+| MachineConfigPool | Agrupar nodes para gerenciamento da configuração do sistema operacional |
+| Topology Zone | Representar um domínio de agendamento |
+
+É possível que diferentes agrupamentos coexistam.
+
+Um servidor poderá pertencer simultaneamente a:
+
+```text
+MachineSet:          virtualization
+MachineConfigPool:   worker
+Topology Zone:       rack-a
+Hardware Profile:    high-memory
+```
+
+Essas classificações desempenham funções independentes dentro da plataforma.
+
+---
+
+### 27. Como auditar a distribuição física e lógica do ambiente
+
+Um dos procedimentos que devemos incorporar à operação é a validação periódica da topologia.
+
+#### 27.1. Listar todos os nodes por zona
+
+```bash
+oc get nodes \
+  -L topology.kubernetes.io/zone \
+  --sort-by='.metadata.labels.topology\.kubernetes\.io/zone'
+```
+
+Uma alternativa utilizando `jq`:
+
+```bash
+oc get nodes -o json | jq -r '
+  .items[]
+  | [
+      .metadata.name,
+      (.metadata.labels["topology.kubernetes.io/region"] // "SEM-REGIAO"),
+      (.metadata.labels["topology.kubernetes.io/zone"] // "SEM-ZONA")
+    ]
+  | @tsv
+'
+```
+
+Resultado ilustrativo:
+
+```text
+master-0   dc-01   rack-a
+master-1   dc-01   rack-b
+master-2   dc-01   rack-c
+infra-0    dc-01   rack-a
+infra-1    dc-01   rack-b
+infra-2    dc-01   rack-c
+worker-0   dc-01   rack-a
+worker-1   dc-01   rack-b
+worker-2   dc-01   rack-c
+```
+
+#### 27.2. Contar nodes por domínio
+
+```bash
+oc get nodes -o json | jq '
+  [.items[]
+    | (.metadata.labels["topology.kubernetes.io/zone"] // "SEM-ZONA")
+  ]
+  | group_by(.)
+  | map({
+      zone: .[0],
+      nodes: length
+    })
+'
+```
+
+Resultado esperado para o ambiente completo:
+
+```json
+[
+  {
+    "zone": "rack-a",
+    "nodes": 4
+  },
+  {
+    "zone": "rack-b",
+    "nodes": 4
+  },
+  {
+    "zone": "rack-c",
+    "nodes": 4
+  }
+]
+```
+
+#### 27.3. Identificar nodes sem zona
+
+```bash
+oc get nodes -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.labels["topology.kubernetes.io/zone"] == null
+    )
+  | .metadata.name
+'
+```
+
+No modelo planejado, esperamos que a consulta não retorne nenhum equipamento.
+
+#### 27.4. Verificar os membros do etcd
+
+```bash
+oc get pods \
+  -n openshift-etcd \
+  -l k8s-app=etcd \
+  -o wide
+```
+
+Correlacione os nodes apresentados com seus respectivos racks.
+
+#### 27.5. Verificar a distribuição dos routers
+
+```bash
+oc get pods \
+  -n openshift-ingress \
+  -o wide
+```
+
+Analise se as réplicas dos componentes de ingresso estão concentradas em um único domínio.
+
+#### 27.6. Verificar a distribuição do monitoramento
+
+```bash
+oc get pods \
+  -n openshift-monitoring \
+  -o wide
+```
+
+Observe particularmente os componentes replicados e as dependências de armazenamento.
+
+#### 27.7. Verificar os componentes Metal3
+
+```bash
+oc get pods \
+  -n openshift-machine-api \
+  -o wide
+```
+
+Como estudamos na aula 7, o Cluster Baremetal Operator mantém a infraestrutura Metal3 em um dos control plane nodes.
+
+É importante conhecer a localização atual dos componentes e verificar o estado de gerenciamento após eventos de manutenção.
+
+Os comandos desta seção foram construídos como consultas operacionais de leitura sobre os recursos estudados. Os resultados precisam ser comparados com o inventário físico real.
+
+---
+
+### 28. Matriz de falhas do Management Cluster
+
+Uma prática importante é documentar as falhas que o ambiente deve tolerar e os resultados esperados.
+
+A tabela abaixo considera a arquitetura proposta de três racks, três masters, três infra nodes e seis workers.
+
+| Evento | Impacto esperado | Disponibilidade esperada |
+|---|---|---|
+| Falha de uma NIC | Perda de um caminho de rede | Preservada se a redundância funcionar |
+| Falha de uma fonte | Perda de redundância elétrica | Preservada se a outra alimentação permanecer disponível |
+| Falha de um worker | Perda de um servidor de computação | Dependente da capacidade e dos workloads |
+| Falha de um infra node | Perda de componentes hospedados naquele node | Dependente da distribuição das réplicas |
+| Falha de um master | Dois membros do etcd disponíveis | Quórum preservado |
+| Falha de dois masters | Um membro do etcd disponível | Quórum perdido |
+| Falha do Rack A | Um master, um infra e dois workers indisponíveis | Quórum preservado, demais serviços condicionais |
+| Falha de dois racks | Dois masters indisponíveis | Quórum perdido |
+| Falha da rede Out-of-Band | Perda do gerenciamento físico | Workloads existentes podem continuar |
+| Falha de um switch | Perda parcial ou total de conectividade | Dependente dos caminhos redundantes |
+| Falha do storage compartilhado | Perda de acesso a volumes | Dependente da arquitetura de armazenamento |
+| Falha completa do datacenter | Indisponibilidade dos três racks | Requer estratégia de recuperação externa |
+
+Essa matriz poderá ser utilizada como ponto de partida para os critérios de aceite da infraestrutura.
+
+---
+
+### 29. Planejamento de testes de alta disponibilidade
+
+A existência de uma arquitetura planejada precisa ser acompanhada de testes controlados.
+
+Os testes abaixo constituem um plano de validação proposto para ambiente de laboratório ou janelas de manutenção devidamente preparadas.
+
+Não devem ser executados simultaneamente nem durante uma condição de degradação não resolvida.
+
+#### 29.1. Teste 1 — Falha de uma interface física
+
+**Objetivo:** verificar se o bond mantém comunicação após a perda de uma interface.
+
+Observar:
+
+- Estado do Node.
+- Conectividade com a API.
+- Comunicação entre nodes.
+- Acesso ao storage.
+- Comportamento dos workloads.
+- Tempo de recuperação.
+
+#### 29.2. Teste 2 — Falha de um switch
+
+**Objetivo:** validar a independência dos caminhos físicos.
+
+Observar:
+
+- Conectividade entre racks.
+- Comunicação dos membros do etcd.
+- Disponibilidade do gateway.
+- Disponibilidade dos endpoints.
+- Acesso aos servidores de armazenamento.
+
+#### 29.3. Teste 3 — Manutenção de um worker
+
+**Objetivo:** verificar se a capacidade remanescente permite evacuar os workloads.
+
+Observar:
+
+- Tempo de drain.
+- Pods pendentes.
+- PodDisruptionBudgets.
+- Utilização de CPU e memória.
+- Futuramente, comportamento das máquinas virtuais.
+
+#### 29.4. Teste 4 — Indisponibilidade de um control plane node
+
+**Objetivo:** validar a continuidade do gerenciamento com dois membros do etcd.
+
+Antes do teste:
+
+- Confirmar saúde dos três membros.
+- Confirmar disponibilidade do backup do etcd.
+- Garantir ausência de outra manutenção do control plane.
+- Definir um procedimento de retorno.
+
+Durante o teste, acompanhar:
+
+```bash
+oc get nodes
+```
+
+```bash
+oc get clusteroperators
+```
+
+```bash
+oc get pods \
+  -n openshift-etcd \
+  -l k8s-app=etcd \
+  -o wide
+```
+
+Também devem ser acompanhadas as métricas de eleição de líder e latência do etcd.
+
+#### 29.5. Teste 5 — Indisponibilidade de um domínio completo
+
+**Objetivo:** validar o comportamento do ambiente diante da perda planejada de um rack.
+
+Esse teste possui impacto potencial muito superior aos anteriores.
+
+Ele deve ocorrer somente após a validação individual de:
+
+- Servidores.
+- Rede.
+- Energia.
+- Armazenamento.
+- Distribuição de workloads.
+- Quórum.
+- Capacidade remanescente.
+- Procedimentos de recuperação.
+
+O resultado precisa ser documentado por camada, evitando considerar o teste bem-sucedido somente porque a API permaneceu acessível.
+
+---
+
+### 30. Arquitetura final de alta disponibilidade proposta
+
+O diagrama abaixo consolida a visão física e lógica do ambiente que queremos alcançar ao longo do treinamento.
+
+```mermaid
+flowchart TB
+
+    CLIENT[Administradores e usuários]
+
+    ENDPOINTS[DNS e balanceamento de carga]
+
+    CLIENT --> ENDPOINTS
+
+    subgraph MGMT["Management Cluster — OpenShift 4.22"]
+
+        subgraph RA["Failure Domain A — Rack A"]
+
+            M0[master-0<br/>etcd 0]
+
+            I0[infra-0<br/>Hosted Control Planes]
+
+            W0[worker-0<br/>Virtualization]
+
+            W3[worker-3<br/>Virtualization]
+
+        end
+
+        subgraph RB["Failure Domain B — Rack B"]
+
+            M1[master-1<br/>etcd 1]
+
+            I1[infra-1<br/>Hosted Control Planes]
+
+            W1[worker-1<br/>Virtualization]
+
+            W4[worker-4<br/>Virtualization]
+
+        end
+
+        subgraph RC["Failure Domain C — Rack C"]
+
+            M2[master-2<br/>etcd 2]
+
+            I2[infra-2<br/>Hosted Control Planes]
+
+            W2[worker-2<br/>Virtualization]
+
+            W5[worker-5<br/>Virtualization]
+
+        end
+
+        M0 <--> M1
+        M1 <--> M2
+        M0 <--> M2
+
+    end
+
+    ENDPOINTS --> MGMT
+
+    NETWORK[Infraestrutura de rede redundante]
+    STORAGE[Armazenamento de alta disponibilidade]
+    OOB[Gerenciamento Out-of-Band]
+
+    MGMT --- NETWORK
+    MGMT --- STORAGE
+    MGMT --- OOB
+```
+
+A arquitetura deverá garantir que:
+
+- Cada rack possua um membro do control plane.
+- Cada rack possua capacidade para hospedar componentes dos Hosted Control Planes.
+- Cada rack possua capacidade de virtualização.
+- A perda de um rack preserve o quórum do Management Cluster.
+- A capacidade remanescente seja dimensionada para os workloads críticos.
+- A topologia lógica represente a localização física.
+- Os caminhos de rede e armazenamento sejam avaliados de ponta a ponta.
+- O gerenciamento Out-of-Band permaneça disponível nas condições previstas.
+
+O conjunto representa uma proposta de arquitetura de referência, cuja validação definitiva dependerá do hardware e das soluções de rede e armazenamento selecionadas.
+
+---
+
+### 31. Checklist de planejamento de alta disponibilidade
+
+#### 31.1. Distribuição física
+
+- [ ] Inventário físico atualizado.
+- [ ] Racks identificados.
+- [ ] Domínios de falha documentados.
+- [ ] Um master por domínio planejado.
+- [ ] Infra nodes distribuídos.
+- [ ] Workers de virtualização distribuídos.
+- [ ] Servidores de contingência identificados.
+
+#### 31.2. Energia
+
+- [ ] Fontes redundantes.
+- [ ] Caminhos elétricos independentes.
+- [ ] PDUs identificadas.
+- [ ] Dependências elétricas compartilhadas conhecidas.
+- [ ] Impacto da perda de alimentação documentado.
+
+#### 31.3. Rede
+
+- [ ] Interfaces redundantes.
+- [ ] Bonds configurados.
+- [ ] Switches independentes.
+- [ ] Uplinks avaliados.
+- [ ] VLANs disponíveis nos caminhos redundantes.
+- [ ] MTU consistente.
+- [ ] Comunicação entre racks validada.
+- [ ] Rede Out-of-Band disponível.
+- [ ] Fluxos de Virtual Media disponíveis.
+
+#### 31.4. Control plane
+
+- [ ] Três membros do etcd disponíveis.
+- [ ] Quórum validado.
+- [ ] Latência de rede monitorada.
+- [ ] P99 de fsync do WAL validado.
+- [ ] Mudanças de líder monitoradas.
+- [ ] Storage dos masters adequado.
+- [ ] Backup do etcd disponível.
+
+#### 31.5. Topologia e scheduling
+
+- [ ] Labels de zona configurados.
+- [ ] Labels de região configurados conforme planejamento.
+- [ ] Correspondência entre labels e localização física.
+- [ ] Distribuição dos serviços críticos verificada.
+- [ ] Topology Spread Constraints avaliadas.
+- [ ] Políticas de disponibilidade testadas.
+
+#### 31.6. Capacidade
+
+- [ ] Capacidade bruta documentada.
+- [ ] Recursos alocáveis conhecidos.
+- [ ] Consumo atual identificado.
+- [ ] Capacidade após perda de um worker calculada.
+- [ ] Capacidade após perda de um rack calculada.
+- [ ] Recursos para manutenção simultânea avaliados.
+- [ ] Dependências de armazenamento consideradas.
+
+#### 31.7. Preparação para Hosted Control Planes
+
+- [ ] Infra nodes distribuídos entre domínios.
+- [ ] Estratégia de dedicação dos nodes planejada.
+- [ ] Topologia dos Hosted Control Planes definida.
+- [ ] Capacidade para componentes replicados dimensionada.
+- [ ] Distribuição física das futuras VMs planejada.
+- [ ] Impactos de falhas compartilhadas identificados.
+
+---
+
+### 32. Conhecimentos necessários antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes questões.
+
+**Arquitetura física**
+
+- O que caracteriza um Failure Domain?
+- Por que três servidores no mesmo rack podem representar uma disponibilidade insuficiente?
+- Como identificar dependências compartilhadas de energia, rede e armazenamento?
+- Qual é o impacto da perda de um rack na arquitetura proposta?
+
+**Control plane**
+
+- Como calcular o quórum do etcd?
+- O que acontece durante uma partição de rede 2 + 1?
+- Por que um servidor ligado pode estar indisponível para o consenso?
+- Quais métricas permitem avaliar a estabilidade do etcd?
+- Por que uma distribuição entre dois datacenters pode apresentar tolerância assimétrica?
+
+**Topologia Kubernetes**
+
+- Qual é a diferença entre labels do BareMetalHost e do Node?
+- Como representar racks utilizando `topology.kubernetes.io/zone`?
+- Qual é a função do `maxSkew`?
+- Quando utilizar `DoNotSchedule` ou `ScheduleAnyway`?
+- Como validar se a distribuição lógica corresponde à distribuição física?
+
+**OpenShift Virtualization e Hosted Control Planes**
+
+- Como distribuir os componentes dos Hosted Control Planes?
+- Como reduzir a concentração de workers virtuais em um único servidor?
+- Qual é a capacidade necessária para tolerar a perda de um rack?
+- Quais dependências precisam ser preservadas para que os Hosted Clusters continuem disponíveis?
+
+O conhecimento central desta aula é que a disponibilidade da arquitetura depende da correspondência entre a infraestrutura física, a representação lógica dos domínios de falha, as decisões de agendamento e a capacidade efetivamente disponível após cada cenário de indisponibilidade.
+
+---
+
+### Referências oficiais consultadas
+
+**Red Hat OpenShift Container Platform 4.22**
+
+#### Failure Domains e alta disponibilidade
+
+- [Spread the control plane across failure domains](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-spread_the_control_plane_across_failure_domains_con)
+- [Failure domain platform support and configuration](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-cpmso_failure_domains_provider)
+- [Node requirements — Bare Metal IPI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-node_requirements_verify_bare_metal_ipi_prerequisites)
+
+#### Planejamento de clusters distribuídos entre datacenters
+
+- [Deploy clusters across data centers](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-deploy_clusters_across_data_centers_con)
+- [Requirements for etcd, networking, and storage](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-etcd_requirements_etcd_hardware_span)
+- [Site recommendations for multisite clusters](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-etcd_site_recommendations_span)
+- [Workload placement considerations](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-etcd_workload_placement_considerations_span)
+
+#### Desempenho e disponibilidade do etcd
+
+- [Cluster latency requirements for etcd](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-recommended_cluster_latency_etcd_2)
+- [Validate the hardware for etcd](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-etcd_verify_hardware)
+- [How etcd peer round-trip time affects performance](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-etcd_peer_round_trip)
+- [Key performance metrics](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-observability_key_performance_metrics)
+
+#### Scheduling e distribuição de workloads
+
+- [Example configurations for pod topology spread constraints](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-nodes_scheduler_pod_topology_spread_constraints_examples)
+- [Zones — Telco Core deployment planning](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-telco_core_zones)
+- [Deployment planning — Telco Core](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-telco_core_deployment_planning)
+
+#### Hosted Control Planes
+
+- [Label management cluster nodes — Hosted Control Planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_labels_taints)
+- [Label management cluster nodes — Multicluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_labels_taints_2)
+
+#### Infraestrutura Bare Metal
+
+- [Cluster Baremetal Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-cluster_bare_metal_operator_capability)
+- [Configuring host network interfaces for dual-port NIC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_dual_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+- [Port access for the out-of-band management IP address](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_out_of_band_verify_bare_metal_ipi_prerequisites)
+
+---
+
 
