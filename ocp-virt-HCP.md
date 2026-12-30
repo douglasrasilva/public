@@ -1341,3 +1341,1296 @@ Todas as referências abaixo foram identificadas pelo MCP `red-hat-documentation
 | Observabilidade | [Control plane metrics for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_cp_metrics_overview) |
 
 ---
+
+# Fase 1 — Arquitetura e fundamentos do HCP
+
+## Aula 2 — Arquitetura interna do HyperShift Operator e Control Plane Operator
+
+> **Status do MCP**
+>
+> - **Conexão:** ✅ Funcionando.
+> - **Servidor:** `red-hat-documentation`.
+> - **Ferramenta utilizada:** `redhat_docs_search`.
+> - **Documentação:** OpenShift Container Platform 4.22.
+> - **Pesquisa web:** nenhuma.
+>
+> **Limitação encontrada:** durante a consulta específica sobre a cadeia interna de provisionamento envolvendo `MachineDeployment` e `KubevirtMachine`, o MCP retornou o erro `1001 — No results found`. Interrompi a pesquisa conforme sua orientação. A explicação abaixo utiliza exclusivamente os conteúdos recuperados com sucesso antes desse retorno. Não vou presumir a implementação interna dos controllers que a documentação recuperada não descreveu.
+
+---
+
+# 1. O que precisamos compreender nesta aula
+
+Na aula anterior, estabelecemos que:
+
+- O Management Cluster hospeda os control planes.
+- O OpenShift Virtualization executa as VMs workers.
+- O HyperShift gerencia o ciclo de vida dos Hosted Clusters.
+- Os NodePools representam conjuntos de workers.
+
+Agora vamos aprofundar uma questão fundamental:
+
+**Quando você cria um recurso `HostedCluster`, como essa declaração se transforma em um cluster OpenShift operacional?**
+
+Para responder, precisamos compreender a separação entre quatro componentes:
+
+1. Multicluster Engine Operator — MCE.
+2. HyperShift Operator — HO.
+3. Control Plane Operator — CPO.
+4. Cluster Version Operator — CVO.
+
+Cada um participa de uma camada diferente do gerenciamento do ambiente.
+
+---
+
+# 2. Arquitetura dos Operators
+
+## 2.1. Visão geral
+
+Considere um Management Cluster hospedando dois clusters OpenShift.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster — OCP 4.22"]
+
+        MCE["Multicluster Engine Operator"]
+
+        HO["HyperShift Operator"]
+
+        MCE --> HO
+
+        subgraph A["Hosted Cluster A"]
+            HCA["HostedCluster A"]
+            HCPA["HostedControlPlane A"]
+            CPOA["Control Plane Operator A"]
+            CVA["Cluster Version Operator A"]
+            CPA["Componentes do Control Plane A"]
+            NPA["NodePool A"]
+
+            HCA --> HCPA
+            HCPA --> CPOA
+            CPOA --> CPA
+            CPOA --> CVA
+        end
+
+        subgraph B["Hosted Cluster B"]
+            HCB["HostedCluster B"]
+            HCPB["HostedControlPlane B"]
+            CPOB["Control Plane Operator B"]
+            CVB["Cluster Version Operator B"]
+            CPB["Componentes do Control Plane B"]
+            NPB["NodePool B"]
+
+            HCB --> HCPB
+            HCPB --> CPOB
+            CPOB --> CPB
+            CPOB --> CVB
+        end
+
+        HO --> HCA
+        HO --> HCB
+        HO --> NPA
+        HO --> NPB
+
+        subgraph VIRT["OpenShift Virtualization"]
+            VMA["VMs Workers A"]
+            VMB["VMs Workers B"]
+        end
+
+        NPA -.-> VMA
+        NPB -.-> VMB
+    end
+
+    style HO fill:#bbdefb,stroke:#1565c0,color:#111
+    style MCE fill:#e1bee7,stroke:#7b1fa2,color:#111
+    style CPOA fill:#ffe0b2,stroke:#ef6c00,color:#111
+    style CPOB fill:#ffe0b2,stroke:#ef6c00,color:#111
+    style VIRT fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+O diagrama representa a divisão funcional de responsabilidades. As setas não representam necessariamente chamadas diretas entre processos, nem relações de propriedade Kubernetes.
+
+A característica mais importante dessa arquitetura é a existência de **dois níveis principais de gerenciamento do HyperShift**:
+
+- Um nível compartilhado, responsável pelo ciclo de vida dos Hosted Clusters.
+- Um nível associado a cada control plane hospedado, responsável pela operação dos componentes daquela instância.
+
+Essa separação também permite trabalhar com Hosted Clusters em versões diferentes.
+
+📖 [Versioning for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2)
+
+---
+
+# 3. Multicluster Engine Operator — MCE
+
+Antes de aprofundar o HyperShift, precisamos estabelecer onde começa sua responsabilidade.
+
+O MCE é o Operator de gerenciamento de ciclo de vida de clusters disponibilizado pela Red Hat.
+
+Segundo a documentação 4.22, ele fornece uma versão suportada do HyperShift Operator para ambientes de produção.
+
+```mermaid
+flowchart LR
+    OLM["Operator Lifecycle Manager"]
+    MCE["Multicluster Engine"]
+    HO["HyperShift Operator"]
+    HC["Hosted Clusters"]
+
+    OLM --> MCE
+    MCE --> HO
+    HO --> HC
+```
+
+Esse é um fluxo conceitual de disponibilização e gerenciamento.
+
+### Responsabilidades relevantes para nosso ambiente
+
+- Disponibilizar o HyperShift Operator suportado.
+- Fornecer funcionalidades de gerenciamento do ciclo de vida de clusters.
+- Integrar o gerenciamento de Hosted Clusters ao ecossistema multicluster.
+- Disponibilizar acesso à CLI `hcp`.
+
+O MCE pode ser utilizado diretamente ou como parte do RHACM.
+
+## 3.1. Por que essa dependência é importante?
+
+Porque a versão do MCE influencia quais versões de Hosted Clusters podem ser administradas pelo HyperShift Operator que ele disponibiliza.
+
+Para o nosso cenário, a matriz 4.22 consultada anteriormente estabelece:
+
+| Componente | Versão de referência |
+|---|---|
+| Management Cluster | OpenShift 4.22 |
+| Multicluster Engine | 2.17 |
+| HyperShift Operator | Build disponibilizado pelo MCE 2.17 |
+| Hosted Cluster | OpenShift 4.22 |
+
+Isso significa que o planejamento de atualização do MCE interfere no planejamento de evolução da plataforma HCP.
+
+📖 [Relationship between hosted control planes, multicluster engine Operator, and RHACM — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_mce_acm_relationship_intro_4)
+
+📖 [Support matrix for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/discover-hcp_support_matrix)
+
+---
+
+# 4. HyperShift Operator — HO
+
+O **HyperShift Operator** é o componente responsável pelo gerenciamento do ciclo de vida dos Hosted Clusters representados pelos recursos da API HyperShift.
+
+O grupo de API utilizado é:
+
+```text
+hypershift.openshift.io
+```
+
+Os recursos centrais que vamos estudar são:
+
+```text
+HostedCluster
+HostedControlPlane
+NodePool
+```
+
+A documentação define explicitamente que:
+
+- `HostedCluster` contém configurações do control plane e configurações comuns do data plane.
+- `NodePool` representa um conjunto escalável de workers associado a um `HostedCluster`.
+- O HyperShift Operator gerencia o ciclo de vida dos clusters representados por `HostedCluster`.
+
+## 4.1. Como pensar no HyperShift Operator
+
+Considerando sua experiência com Operators, podemos utilizar o seguinte modelo de reconciliação:
+
+```mermaid
+flowchart LR
+    DESIRED["Estado desejado<br/>spec"]
+    OPERATOR["Reconciliação"]
+    ACTUAL["Recursos existentes"]
+    STATUS["Estado observado<br/>status"]
+
+    DESIRED --> OPERATOR
+    OPERATOR --> ACTUAL
+    ACTUAL --> STATUS
+    STATUS --> OPERATOR
+```
+
+Aplicando isso ao HyperShift:
+
+```mermaid
+flowchart TB
+    HC["HostedCluster.spec"]
+    NP["NodePool.spec"]
+
+    HO["Gerenciamento pelo HyperShift"]
+
+    HCP["HostedControlPlane"]
+    INFRA["Infraestrutura dos workers"]
+
+    HCS["HostedCluster.status"]
+    NPS["NodePool.status"]
+
+    HC --> HO
+    NP --> HO
+
+    HO --> HCP
+    HO --> INFRA
+
+    HCP -.-> HCS
+    INFRA -.-> NPS
+```
+
+Essa representação descreve o comportamento declarativo observável por meio das APIs documentadas.
+
+Os resultados recuperados não descrevem os detalhes de implementação das filas de reconciliação, dos informers, dos watches ou dos mecanismos internos de retry do HyperShift.
+
+Por isso, não vamos atribuir comportamentos específicos a esses mecanismos sem documentação.
+
+---
+
+# 5. HostedCluster — A declaração do cluster
+
+O recurso `HostedCluster` representa a definição declarativa do cluster hospedado.
+
+É por meio dele que diversas configurações comuns do cluster são administradas.
+
+## 5.1. Exemplo simplificado
+
+O fragmento abaixo apresenta campos documentados relevantes para a reconciliação.
+
+```yaml
+kind: HostedCluster
+metadata:
+  name: hcp-prod-01
+  namespace: clusters
+spec:
+  release:
+    image: quay.io/openshift-release-dev/ocp-release:4.22.0-x86_64
+```
+
+> **Importante:** este é um fragmento didático de um recurso existente. Ele não contém todos os campos obrigatórios para criar um Hosted Cluster e não deve ser aplicado diretamente.
+
+### Significado dos campos
+
+| Campo | Responsabilidade |
+|---|---|
+| `metadata.name` | Identificação do Hosted Cluster |
+| `metadata.namespace` | Namespace que armazena o recurso |
+| `spec.release` | Configuração da release desejada para o control plane |
+| `spec.release.image` | Imagem de release utilizada como referência |
+
+A versão `4.22.0` é ilustrativa. Em uma implantação real, precisaremos determinar a release suportada e apropriada para o ambiente.
+
+## 5.2. Como consultar o recurso
+
+No Management Cluster:
+
+```bash
+oc get hostedclusters -A
+```
+
+Exemplo adaptado da saída apresentada pela documentação:
+
+```text
+NAMESPACE   NAME          VERSION   PROGRESS    AVAILABLE   PROGRESSING
+clusters    hcp-prod-01   4.22.0    Completed   True        False
+```
+
+Para uma inspeção aprofundada:
+
+```bash
+oc get hostedcluster hcp-prod-01 \
+  -n clusters \
+  -o yaml
+```
+
+O objetivo é analisar principalmente:
+
+```yaml
+spec:
+  release: {}
+
+status:
+  conditions: []
+  version: {}
+```
+
+## 5.3. A diferença entre estado desejado e observado
+
+Para um administrador de infraestrutura, essa distinção será fundamental.
+
+| Campo | Pergunta que ajuda a responder |
+|---|---|
+| `spec.release` | Qual versão foi solicitada? |
+| `status.conditions` | Quais condições o Operator está reportando? |
+| `status.version` | Qual é o estado observado do processo de versionamento? |
+| `status.version.desired` | Qual release aparece como desejada no status? |
+
+Durante um troubleshooting, encontrar uma imagem configurada corretamente em `spec.release` não comprova que todos os componentes concluíram sua atualização.
+
+Você precisará correlacionar essa configuração com o estado observado.
+
+📖 [Updating a control plane in a hosted cluster — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_update_ocp_hc)
+
+---
+
+# 6. HostedControlPlane — A representação do control plane
+
+O recurso `HostedControlPlane` representa o control plane associado a um Hosted Cluster.
+
+Para facilitar nossa comunicação, utilizaremos:
+
+| Sigla | Significado |
+|---|---|
+| HC | HostedCluster |
+| HCP | HostedControlPlane, quando estivermos falando do recurso |
+| HO | HyperShift Operator |
+| CPO | Control Plane Operator |
+| NP | NodePool |
+
+## 6.1. Relacionamento entre HostedCluster e HostedControlPlane
+
+A documentação de atualização do OpenShift 4.22 fornece um exemplo explícito da reconciliação entre esses dois recursos.
+
+Quando a release do Hosted Cluster é alterada, ocorre a propagação de:
+
+```text
+HostedCluster.spec.release
+```
+
+Para:
+
+```text
+HostedControlPlane.spec.release
+```
+
+A versão apropriada do Control Plane Operator passa a ser utilizada.
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant ADM as Administrador
+    participant HC as HostedCluster
+    participant HO as Gerenciamento HyperShift
+    participant HCP as HostedControlPlane
+    participant CPO as Control Plane Operator
+    participant CP as Componentes do Control Plane
+
+    ADM->>HC: Altera spec.release
+    HC-->>HO: Estado desejado atualizado
+
+    HO->>HCP: Propaga spec.release
+    HO->>CPO: Disponibiliza versão correspondente
+
+    CPO->>CP: Reconciliação dos componentes
+
+    CP-->>HCP: Estado observado
+    HCP-->>HC: Progresso e condições
+```
+
+As etapas de propagação da release e seleção do CPO são documentadas. As indicações de retorno de estado são uma representação didática do acompanhamento operacional e não uma especificação das chamadas internas dos controllers.
+
+## 6.2. Como consultar o HostedControlPlane
+
+Primeiramente, descubra os recursos existentes:
+
+```bash
+oc get hostedcontrolplanes -A
+```
+
+Depois, utilizando o nome e o namespace identificados:
+
+```bash
+oc get hostedcontrolplane <nome> \
+  -n <namespace-do-control-plane> \
+  -o yaml
+```
+
+Para consultar especificamente sua release:
+
+```bash
+oc get hostedcontrolplane <nome> \
+  -n <namespace-do-control-plane> \
+  -o jsonpath='{.spec.release.image}{"\n"}'
+```
+
+Compare com o recurso `HostedCluster`:
+
+```bash
+oc get hostedcluster hcp-prod-01 \
+  -n clusters \
+  -o jsonpath='{.spec.release.image}{"\n"}'
+```
+
+Essa comparação permite verificar se a configuração desejada já está representada no recurso do control plane.
+
+### Exemplo durante um upgrade
+
+| Recurso | Release observada |
+|---|---|
+| HostedCluster | 4.22.3 |
+| HostedControlPlane | 4.22.2 |
+
+Essa divergência, isoladamente, não comprova uma falha. Pode representar uma transição ainda em andamento.
+
+Se persistir, torna-se um ponto de investigação sobre a reconciliação entre as duas camadas.
+
+---
+
+# 7. Control Plane Operator — CPO
+
+O Control Plane Operator participa da operação dos componentes de um control plane hospedado.
+
+Uma das informações mais importantes da documentação 4.22 é que o CPO é disponibilizado como parte da **imagem de release do OpenShift Container Platform**.
+
+Isso permite compreender por que seu versionamento está relacionado à release do Hosted Cluster.
+
+## 7.1. A diferença entre HO e CPO
+
+| Característica | HyperShift Operator | Control Plane Operator |
+|---|---|---|
+| Escopo funcional | Ciclo de vida dos Hosted Clusters | Componentes de um control plane hospedado |
+| Distribuição | Disponibilizado pelo MCE em sua configuração suportada | Incluído no payload da release OpenShift |
+| Referência administrativa | HostedCluster | HostedControlPlane |
+| Versionamento | Influenciado pelo MCE | Relacionado à release do Hosted Cluster |
+| Investigação operacional | Provisionamento e gerenciamento do cluster | Operação e rollout dos componentes do control plane |
+
+O seguinte modelo ajuda a visualizar a separação:
+
+```mermaid
+flowchart TB
+    MCE["MCE 2.17"]
+    HO["HyperShift Operator"]
+
+    MCE --> HO
+
+    HO --> HCA["HostedCluster A — 4.20"]
+    HO --> HCB["HostedCluster B — 4.21"]
+    HO --> HCC["HostedCluster C — 4.22"]
+
+    HCA --> CPOA["Control Plane Operator<br/>Payload 4.20"]
+    HCB --> CPOB["Control Plane Operator<br/>Payload 4.21"]
+    HCC --> CPOC["Control Plane Operator<br/>Payload 4.22"]
+
+    CPOA --> CPA["Control Plane A"]
+    CPOB --> CPB["Control Plane B"]
+    CPOC --> CPC["Control Plane C"]
+```
+
+A matriz documentada permite essa combinação de versões no nível do HyperShift incluído no MCE 2.17. A compatibilidade específica de plataforma e demais componentes ainda precisa ser respeitada.
+
+## 7.2. Por que isso é relevante em produção?
+
+Imagine que você possui vinte Hosted Clusters.
+
+Você deseja atualizar apenas um deles.
+
+A separação de versionamento permite que a release desejada seja administrada no recurso daquele Hosted Cluster, respeitando as combinações suportadas.
+
+Esse modelo é a base para a independência de ciclo de vida dos control planes hospedados.
+
+Entretanto, eles continuam compartilhando dependências do Management Cluster e de sua infraestrutura.
+
+📖 [Versioning for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2)
+
+---
+
+# 8. Quais componentes fazem parte do HostedControlPlane?
+
+A documentação de atualização do control plane relaciona os seguintes componentes e artefatos ao `HostedControlPlane`:
+
+| Componente | Função arquitetural |
+|---|---|
+| Cluster Version Operator — CVO | Participação no ciclo de atualização dos componentes OpenShift |
+| Cluster Network Operator — CNO | Gerenciamento da configuração de rede |
+| Cluster Ingress Operator | Gerenciamento da infraestrutura de Ingress |
+| Kube API Server | Disponibilização da API Kubernetes |
+| Scheduler | Scheduling dos workloads |
+| Controller Manager | Controladores Kubernetes |
+| Machine Approver | Participação na aprovação de máquinas |
+| Autoscaler | Escalabilidade da infraestrutura |
+| Recursos de API | Exposição dos endpoints do control plane |
+| Recursos de Ignition | Infraestrutura de acesso ao endpoint de Ignition |
+| Recursos de Konnectivity | Infraestrutura de conectividade do control plane |
+
+A documentação de métricas também identifica o etcd entre os componentes cuja saúde pode ser monitorada.
+
+## 8.1. Visão funcional
+
+```mermaid
+flowchart TB
+    HCP["HostedControlPlane"]
+    CPO["Control Plane Operator"]
+
+    HCP --> CPO
+
+    subgraph CONTROL["Componentes do control plane hospedado"]
+
+        subgraph CORE["Kubernetes"]
+            API["Kube API Server"]
+            ETCD["etcd"]
+            SCHED["Scheduler"]
+            CM["Controller Manager"]
+        end
+
+        subgraph OPENSHIFT["OpenShift"]
+            CVO["Cluster Version Operator"]
+            CNO["Cluster Network Operator"]
+            CIO["Cluster Ingress Operator"]
+        end
+
+        subgraph INFRA["Integração com infraestrutura"]
+            MA["Machine Approver"]
+            AUTO["Autoscaler"]
+            IGN["Ignition"]
+            KON["Konnectivity"]
+        end
+    end
+
+    CPO --> CONTROL
+```
+
+> **Precisão técnica:** a relação acima representa o conjunto de componentes e artefatos associados ao HostedControlPlane. Os resultados recuperados não estabelecem que todos sejam criados diretamente pelo mesmo controller do CPO, nem detalham individualmente a cadeia de propriedade de cada workload.
+
+Essa distinção é importante porque, ao analisar um problema, precisamos identificar qual componente realmente reconcilia o recurso afetado.
+
+📖 [Updating a control plane in a hosted cluster — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/upgrade-hcp_update_ocp_hc_2)
+
+📖 [Control plane metrics for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_cp_metrics_overview)
+
+---
+
+# 9. Qual é o papel do Cluster Version Operator?
+
+Você já conhece o CVO dos clusters OpenShift tradicionais.
+
+Na arquitetura HCP, ele continua participando do gerenciamento de versões dos componentes OpenShift.
+
+A documentação 4.22 informa que o `HostedControlPlane` orquestra o rollout da nova versão dos componentes de control plane, juntamente com os componentes OpenShift do data plane, por meio da nova versão do CVO.
+
+Isso cria uma cadeia de versionamento que merece atenção.
+
+```mermaid
+flowchart TB
+    RELEASE["OpenShift Release Image"]
+    HC["HostedCluster.spec.release"]
+    HCP["HostedControlPlane.spec.release"]
+    CPO["Control Plane Operator"]
+    CVO["Cluster Version Operator"]
+
+    HC --> HCP
+    RELEASE --> CPO
+    HCP --> CPO
+    CPO --> CVO
+
+    CVO --> COMPONENTS["Componentes OpenShift envolvidos no rollout"]
+```
+
+## 9.1. Comparação com OpenShift tradicional
+
+No seu ambiente VMware, você acompanha a evolução da versão principalmente dentro do próprio cluster, utilizando recursos como `ClusterVersion` e `ClusterOperator`.
+
+No modelo HCP, você terá adicionalmente uma perspectiva externa ao Hosted Cluster.
+
+| Perspectiva | Recursos relevantes |
+|---|---|
+| Management Cluster | HostedCluster |
+| Management Cluster | HostedControlPlane |
+| Management Cluster | NodePool |
+| Hosted Cluster | ClusterVersion |
+| Hosted Cluster | ClusterOperators |
+
+Consequentemente, um troubleshooting de upgrade deverá considerar essas duas perspectivas.
+
+A atualização do control plane e a atualização da versão dos NodePools possuem procedimentos distintos na documentação.
+
+Isso significa que observar a evolução do control plane não é suficiente para concluir que os workers também foram atualizados.
+
+---
+
+# 10. NodePool — Reconciliação do data plane
+
+O NodePool representa um conjunto escalável de workers associado a um Hosted Cluster.
+
+Vamos utilizar o seguinte exemplo:
+
+```mermaid
+flowchart TB
+    HC["HostedCluster hcp-prod-01"]
+
+    HCP["HostedControlPlane"]
+    NP1["NodePool general"]
+    NP2["NodePool database"]
+    NP3["NodePool gpu"]
+
+    HC --> HCP
+    HC --> NP1
+    HC --> NP2
+    HC --> NP3
+
+    NP1 --> VM1["6 VMs"]
+    NP2 --> VM2["3 VMs"]
+    NP3 --> VM3["2 VMs"]
+```
+
+O Hosted Cluster possui um control plane e três grupos distintos de workers.
+
+Cada NodePool representa um conjunto que pode ter seu próprio ciclo de gerenciamento.
+
+## 10.1. Versionamento do NodePool
+
+A documentação estabelece que o campo responsável pela versão do NodePool é:
+
+```yaml
+spec:
+  release:
+    image: quay.io/openshift-release-dev/ocp-release:4.22.0-x86_64
+```
+
+A versão é configurada no próprio recurso `NodePool`.
+
+Existe uma restrição explícita:
+
+> **A versão do NodePool não pode ser superior à versão do Hosted Control Plane.**
+
+### Exemplos
+
+| Control plane | NodePool | Avaliação da regra de versão |
+|---|---|---|
+| 4.22 | 4.22 | Não ultrapassa o control plane |
+| 4.22 | 4.21 | Não ultrapassa o control plane |
+| 4.21 | 4.22 | Viola a restrição |
+
+A segunda combinação ainda precisa respeitar as demais regras de suporte e version skew aplicáveis. A tabela demonstra somente a restrição recuperada nesta consulta.
+
+## 10.2. Consultando os NodePools
+
+```bash
+oc get nodepools -A
+```
+
+Para analisar um recurso específico:
+
+```bash
+oc get nodepool general \
+  -n clusters \
+  -o yaml
+```
+
+Para verificar a release:
+
+```bash
+oc get nodepool general \
+  -n clusters \
+  -o jsonpath='{.spec.release.image}{"\n"}'
+```
+
+Para verificar suas condições:
+
+```bash
+oc get nodepool general \
+  -n clusters \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'
+```
+
+A documentação apresenta a condição `ValidReleaseImage` como parte da verificação do NodePool.
+
+Exemplo adaptado:
+
+```yaml
+status:
+  conditions:
+    - type: ValidReleaseImage
+      status: "True"
+      reason: AsExpected
+      message: "Using release image: quay.io/openshift-release-dev/ocp-release:4.22.0-x86_64"
+```
+
+### Como interpretar essa condição?
+
+Ela indica o resultado da validação da imagem de release nesse contexto.
+
+Uma imagem válida, isoladamente, não comprova que todas as VMs foram provisionadas nem que todos os workers estão `Ready`.
+
+Essa conclusão exige verificações adicionais nas diferentes camadas.
+
+📖 [Updating node pools in a hosted cluster — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_update_node_pools)
+
+---
+
+# 11. Como o NodePool chega até uma VM KubeVirt?
+
+Esse é um dos pontos mais interessantes da arquitetura.
+
+A documentação de criação de Hosted Clusters sobre OpenShift Virtualization apresenta uma saída de pods contendo componentes como:
+
+```text
+capi-provider-5cc7b74f47-n5gkr
+catalog-operator-5f799567b7-fd6jw
+certified-operators-catalog-784b9899f9-mrp6p
+cluster-api-6bbc867966-l4dwl
+redhat-operators-catalog-9d5fd4d44-z8qqk
+```
+
+Dois componentes merecem atenção:
+
+- `cluster-api`
+- `capi-provider`
+
+Eles aparecem no exemplo documentado de provisionamento da plataforma KubeVirt.
+
+Podemos estabelecer o seguinte modelo funcional, mantendo explícito o limite da documentação recuperada:
+
+```mermaid
+flowchart TB
+    NP["NodePool"]
+    MGMT["Gerenciamento da infraestrutura de workers"]
+
+    subgraph COMPONENTS["Componentes observados na documentação"]
+        CAPI["cluster-api"]
+        PROVIDER["capi-provider"]
+    end
+
+    VIRT["OpenShift Virtualization"]
+    VM["Máquina virtual KubeVirt"]
+    NODE["Worker Node do Hosted Cluster"]
+
+    NP --> MGMT
+    MGMT -.-> COMPONENTS
+    COMPONENTS -.-> VIRT
+    VIRT --> VM
+    VM --> NODE
+```
+
+As linhas pontilhadas representam relações cuja sequência interna precisa ser confirmada documentalmente.
+
+### O que conseguimos confirmar
+
+- Os workers são máquinas virtuais KubeVirt.
+- O NodePool representa conjuntos escaláveis de workers.
+- A criação pela CLI permite configurar quantidade de workers, CPU e memória.
+- Os componentes `cluster-api` e `capi-provider` aparecem no exemplo de provisionamento.
+
+### O que ainda não conseguimos confirmar pelo MCP
+
+- A sequência exata de criação de `MachineDeployment`.
+- A utilização específica de `MachineSet` nessa cadeia.
+- O controller responsável pela criação de cada recurso intermediário.
+- A relação exata entre `Machine`, `KubevirtMachine` e `VirtualMachine`.
+- Os mecanismos de ownership e garbage collection desses recursos.
+- A ordem interna de reconciliação dos controllers envolvidos.
+
+A última pesquisa retornou o erro `1001`, portanto não vou preencher essas lacunas utilizando conhecimento externo.
+
+📖 [Creating a hosted cluster with the KubeVirt platform by using the CLI — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli)
+
+---
+
+# 12. Organização dos namespaces no Management Cluster
+
+A organização dos recursos é especialmente importante quando você possui dezenas de Hosted Clusters.
+
+A documentação consultada identifica o namespace `hypershift` para o ConfigMap de versões suportadas e utiliza `clusters` como exemplo de namespace dos HostedClusters.
+
+Também apresenta um namespace específico para inspeção dos pods do control plane no exemplo de criação com KubeVirt.
+
+Uma representação didática seria:
+
+```mermaid
+flowchart TB
+    subgraph M["Management Cluster"]
+
+        subgraph H["Namespace hypershift"]
+            SV["ConfigMap supported-versions"]
+        end
+
+        subgraph C["Namespace de definição dos clusters"]
+            HC1["HostedCluster A"]
+            NP1["NodePools A"]
+            HC2["HostedCluster B"]
+            NP2["NodePools B"]
+        end
+
+        subgraph CA["Namespace do Control Plane A"]
+            HCPA["HostedControlPlane A"]
+            CPA["Pods e recursos associados"]
+        end
+
+        subgraph CB["Namespace do Control Plane B"]
+            HCPB["HostedControlPlane B"]
+            CPB["Pods e recursos associados"]
+        end
+
+        HC1 --> HCPA
+        HC2 --> HCPB
+    end
+```
+
+## 12.1. Descobrindo os namespaces reais
+
+Em vez de presumir os nomes de todos os namespaces, comece pelo inventário dos recursos.
+
+```bash
+oc get hostedclusters -A
+```
+
+```bash
+oc get hostedcontrolplanes -A
+```
+
+```bash
+oc get nodepools -A
+```
+
+Depois, consulte os pods do namespace identificado:
+
+```bash
+oc get pods -n <namespace-do-control-plane> -o wide
+```
+
+Com isso, você poderá identificar:
+
+- Pods existentes.
+- Estado de execução.
+- Contagem de reinicializações.
+- Endereços IP.
+- Nodes físicos onde os pods estão posicionados.
+
+## 12.2. Um alerta importante para produção
+
+A documentação de criação do Hosted Cluster em KubeVirt recomenda evitar o armazenamento de informações de todos os Hosted Clusters em um único namespace compartilhado.
+
+O motivo apresentado é o risco de operações de backup e restore de um cluster alterarem involuntariamente outros clusters.
+
+As alternativas documentadas são:
+
+- Separar as informações dos Hosted Clusters em namespaces distintos.
+- Configurar operações de backup e restore baseadas em labels.
+
+Para nosso futuro planejamento de produção, considero importante avaliarmos uma estrutura semelhante a:
+
+```text
+Management Cluster
+│
+├── hypershift
+│
+├── hc-prod-01
+├── hc-prod-02
+├── hc-hml-01
+└── hc-dev-01
+```
+
+Esses nomes são uma proposta de organização administrativa. Os namespaces gerados internamente pelo HyperShift deverão ser identificados e respeitados de acordo com a configuração efetivamente utilizada.
+
+📖 [Creating a hosted cluster with the KubeVirt platform by using the CLI — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli)
+
+---
+
+# 13. Reconciliação na prática — Pausando um Hosted Cluster
+
+Existe uma funcionalidade documentada que demonstra muito bem a relação entre `HostedCluster` e `HostedControlPlane`.
+
+A Red Hat permite pausar a reconciliação desses recursos utilizando:
+
+```yaml
+spec:
+  pausedUntil: "true"
+```
+
+Essa funcionalidade pode ser utilizada em situações como:
+
+- Backup de etcd.
+- Restore de etcd.
+- Diagnóstico de problemas no Hosted Cluster.
+- Diagnóstico de problemas no Hosted Control Plane.
+
+## 13.1. Pausa por tempo indeterminado
+
+O comando documentado, adaptado para nosso exemplo, seria:
+
+```bash
+oc patch -n clusters \
+  hostedclusters/hcp-prod-01 \
+  --type=merge \
+  -p '{"spec":{"pausedUntil":"true"}}'
+```
+
+Observe que `"true"` é uma string nesse exemplo documentado.
+
+Quando o campo é preenchido no `HostedCluster`, a documentação informa que ele é automaticamente adicionado ao recurso `HostedControlPlane` associado.
+
+```mermaid
+sequenceDiagram
+    participant ADM as Administrador
+    participant HC as HostedCluster
+    participant HCP as HostedControlPlane
+
+    ADM->>HC: spec.pausedUntil = "true"
+    HC->>HCP: Propagação automática do campo
+    Note over HC,HCP: Reconciliação pausada
+```
+
+## 13.2. Pausa até um horário específico
+
+Também é possível utilizar um timestamp.
+
+Exemplo ilustrativo:
+
+```yaml
+spec:
+  pausedUntil: "2030-01-15T03:00:00Z"
+```
+
+Utilize um horário apropriado à janela de manutenção, considerando UTC.
+
+## 13.3. Verificando a pausa
+
+No HostedCluster:
+
+```bash
+oc get hostedcluster hcp-prod-01 \
+  -n clusters \
+  -o jsonpath='{.spec.pausedUntil}{"\n"}'
+```
+
+No HostedControlPlane:
+
+```bash
+oc get hostedcontrolplane <nome> \
+  -n <namespace-do-control-plane> \
+  -o jsonpath='{.spec.pausedUntil}{"\n"}'
+```
+
+## 13.4. Retomando a reconciliação
+
+Para remover o campo:
+
+```bash
+oc patch -n clusters \
+  hostedclusters/hcp-prod-01 \
+  --type=merge \
+  -p '{"spec":{"pausedUntil":null}}'
+```
+
+> **Cuidado em produção**
+>
+> Os comandos de pausa alteram o comportamento de reconciliação do ambiente. Utilize-os em um laboratório ou em uma operação planejada.
+>
+> A pausa da reconciliação de HC e HCP não deve ser interpretada como uma garantia de suspensão das VMs, dos workloads ou de todos os controllers relacionados ao NodePool. Esse escopo adicional não foi confirmado pela documentação recuperada.
+
+Essa funcionalidade é particularmente interessante para troubleshooting porque fornece um exemplo documentado de propagação automática entre duas APIs do HyperShift.
+
+📖 [Pausing the reconciliation of a hosted cluster and hosted control plane — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hosted_control_planes_pause_reconciliation)
+
+---
+
+# 14. Troubleshooting orientado à reconciliação
+
+Vamos estabelecer um método inicial para investigar problemas.
+
+Imagine que você executou a criação de um Hosted Cluster com três workers e, após algum tempo, ele ainda não está operacional.
+
+A documentação de criação com KubeVirt indica que um cluster com workers virtuais normalmente leva de 10 a 15 minutos para ser completamente provisionado.
+
+Esse tempo é uma referência documental, não um SLA.
+
+## 14.1. Primeira camada — HostedCluster
+
+```bash
+oc get hostedclusters -A
+```
+
+Depois:
+
+```bash
+oc get hostedcluster hcp-prod-01 \
+  -n clusters \
+  -o yaml
+```
+
+Analise:
+
+- Release solicitada.
+- Condições reportadas.
+- Estado de disponibilidade.
+- Estado de progresso.
+- Existência de `pausedUntil`.
+
+Para visualizar as condições de forma mais objetiva:
+
+```bash
+oc get hostedcluster hcp-prod-01 \
+  -n clusters \
+  -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.message}{"\n"}{end}'
+```
+
+## 14.2. Segunda camada — HostedControlPlane
+
+```bash
+oc get hostedcontrolplanes -A
+```
+
+Perguntas que precisamos responder:
+
+- O recurso existe?
+- A release desejada foi propagada?
+- O recurso está com a reconciliação pausada?
+- Quais condições e mensagens estão sendo reportadas?
+
+## 14.3. Terceira camada — Componentes do control plane
+
+```bash
+oc get pods \
+  -n <namespace-do-control-plane> \
+  -o wide
+```
+
+O objetivo é identificar em qual componente o provisionamento apresenta dificuldades.
+
+Por exemplo:
+
+```text
+NAME                     READY   STATUS
+cluster-api-xxxxx        1/1     Running
+capi-provider-xxxxx      1/1     Running
+catalog-operator-xxxxx   2/2     Running
+```
+
+Os nomes acima seguem os exemplos recuperados da documentação.
+
+## 14.4. Quarta camada — NodePool
+
+```bash
+oc get nodepools -A
+```
+
+```bash
+oc get nodepool general \
+  -n clusters \
+  -o yaml
+```
+
+Verifique especialmente:
+
+- Release desejada.
+- Condições reportadas.
+- Validação da imagem.
+- Mensagens de erro disponíveis.
+
+## 14.5. Quinta camada — Infraestrutura virtual e workers
+
+No Management Cluster:
+
+```bash
+oc get virtualmachines -A
+```
+
+No Hosted Cluster, utilizando seu contexto:
+
+```bash
+oc --context=hcp-prod-01 get nodes -o wide
+```
+
+A finalidade é correlacionar a disponibilidade da infraestrutura virtual com o registro dos workers na API do Hosted Cluster.
+
+Os comandos de inspeção são exemplos somente leitura. Nenhum comando foi executado contra um ambiente seu.
+
+---
+
+# 15. Árvore de decisão para troubleshooting
+
+```mermaid
+flowchart TD
+    START["Hosted Cluster não operacional"]
+
+    START --> HC{"HostedCluster existe?"}
+
+    HC -->|Não| CREATE["Investigar solicitação de criação"]
+
+    HC -->|Sim| PAUSE{"Reconciliação pausada?"}
+
+    PAUSE -->|Sim| CHECK["Identificar motivo da pausa"]
+
+    PAUSE -->|Não| HCP{"HostedControlPlane existe?"}
+
+    HCP -->|Não| HO["Investigar gerenciamento pelo HyperShift"]
+
+    HCP -->|Sim| CP{"Control plane disponível?"}
+
+    CP -->|Não| CPO["Investigar componentes do control plane"]
+
+    CP -->|Sim| NP{"NodePool está configurado?"}
+
+    NP -->|Não| NPC["Verificar capacidade solicitada"]
+
+    NP -->|Sim| VM{"VMs disponíveis?"}
+
+    VM -->|Não| VIRT["Investigar provisionamento e virtualização"]
+
+    VM -->|Sim| NODE{"Workers Ready?"}
+
+    NODE -->|Não| JOIN["Investigar integração dos workers"]
+
+    NODE -->|Sim| APP["Investigar workloads e serviços"]
+```
+
+Essa árvore é uma proposta didática de investigação baseada nas dependências documentadas. Ela ajuda a localizar a camada do problema antes de iniciar intervenções.
+
+O objetivo é evitar alguns erros operacionais recorrentes:
+
+- Investigar a VM quando o control plane ainda não está disponível.
+- Investigar o HyperShift quando o problema está restrito a uma aplicação.
+- Considerar a existência de um NodePool como prova de que os workers estão operacionais.
+- Interpretar uma release configurada como uma atualização concluída.
+
+---
+
+# 16. Cenários práticos de diagnóstico
+
+## Cenário 1 — Control plane disponível, nenhum worker operacional
+
+Imagine o seguinte estado:
+
+```text
+HostedCluster:
+  Available: True
+  Progressing: False
+
+NodePool:
+  ValidReleaseImage: True
+
+Workers:
+  0 Ready
+```
+
+### Interpretação
+
+O control plane pode estar disponível mesmo sem workers anexados. Essa possibilidade é explicitamente documentada pela Red Hat.
+
+O próximo domínio de investigação é o data plane.
+
+Eu começaria correlacionando:
+
+1. Configuração do NodePool.
+2. Condições do NodePool.
+3. Existência das VMs.
+4. Estado das VMs.
+5. Registro dos workers no Hosted Cluster.
+
+O fato de a API estar acessível não elimina um problema na infraestrutura de workers.
+
+---
+
+## Cenário 2 — Upgrade solicitado, mas o control plane permanece na versão anterior
+
+Considere:
+
+```text
+HostedCluster.spec.release:       4.22.3
+HostedControlPlane.spec.release:  4.22.2
+```
+
+### Interpretação
+
+Existe uma divergência entre a configuração solicitada e a configuração observada no recurso associado.
+
+A investigação inicial deveria considerar:
+
+- Reconciliação pausada.
+- Condições do HostedCluster.
+- Mensagens de validação da release.
+- Progresso da atualização.
+- Persistência da divergência ao longo do tempo.
+
+Se a nova release já tiver sido propagada ao `HostedControlPlane`, o foco de investigação passa para o rollout dos componentes associados à nova versão.
+
+---
+
+## Cenário 3 — Vários Hosted Clusters apresentam problemas simultaneamente
+
+Imagine dez Hosted Clusters.
+
+Cinco começam a apresentar dificuldades de provisionamento de novos workers, mas os control planes existentes continuam acessíveis.
+
+Uma análise operacional inicial deveria procurar dependências compartilhadas:
+
+- Gerenciamento dos NodePools.
+- Infraestrutura de virtualização.
+- Capacidade física.
+- Armazenamento utilizado pelas VMs.
+- Conectividade da infraestrutura.
+
+O objetivo é determinar se existe uma causa comum antes de iniciar cinco investigações independentes.
+
+Essa é uma hipótese de diagnóstico derivada da arquitetura, sem atribuir previamente a falha a um controller específico.
+
+---
+
+# 17. Modelo mental definitivo desta aula
+
+Se você precisar memorizar uma única representação, recomendo esta:
+
+```mermaid
+flowchart TB
+    MCE["Multicluster Engine"]
+    HO["HyperShift Operator"]
+
+    MCE --> HO
+
+    HO --> HC["HostedCluster"]
+
+    HC --> HCP["HostedControlPlane"]
+    HC --> NP["NodePool"]
+
+    HCP --> CPO["Control Plane Operator"]
+
+    CPO --> API["API Server"]
+    CPO --> CVO["Cluster Version Operator"]
+    CPO --> CORE["Componentes do Control Plane"]
+
+    NP -.-> INFRA["Infraestrutura de workers"]
+    INFRA -.-> VM["VMs KubeVirt"]
+
+    VM --> NODE["Workers do Hosted Cluster"]
+
+    API <--> NODE
+
+    style MCE fill:#e1bee7,stroke:#7b1fa2,color:#111
+    style HO fill:#bbdefb,stroke:#1565c0,color:#111
+    style HC fill:#bbdefb,stroke:#1565c0,color:#111
+    style HCP fill:#ffe0b2,stroke:#ef6c00,color:#111
+    style CPO fill:#ffe0b2,stroke:#ef6c00,color:#111
+    style NP fill:#c8e6c9,stroke:#2e7d32,color:#111
+    style VM fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+| Recurso ou componente | Pergunta operacional |
+|---|---|
+| MCE | Qual versão suportada do HyperShift está disponível? |
+| HyperShift Operator | O ciclo de vida do Hosted Cluster está sendo gerenciado? |
+| HostedCluster | Qual é a configuração desejada do cluster? |
+| HostedControlPlane | Qual configuração do control plane está sendo reconciliada? |
+| Control Plane Operator | Como os componentes do control plane estão sendo operados? |
+| Cluster Version Operator | Como está evoluindo o rollout da versão OpenShift? |
+| NodePool | Qual conjunto de workers foi solicitado? |
+| VirtualMachine | A infraestrutura virtual do worker está disponível? |
+| Node | O worker está operacional no Hosted Cluster? |
+
+---
+
+# 18. Referências oficiais consultadas
+
+Todas as referências são da documentação do **Red Hat OpenShift Container Platform 4.22**, recuperadas exclusivamente pelo MCP da Red Hat.
+
+| Assunto | Documentação |
+|---|---|
+| HyperShift Operator e Control Plane Operator | [Versioning for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2) |
+| Relação com MCE e ACM | [Relationship between hosted control planes, multicluster engine Operator, and RHACM](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_mce_acm_relationship_intro_4) |
+| Compatibilidade | [Support matrix for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/discover-hcp_support_matrix) |
+| Reconciliação da release do control plane | [Updating a control plane in a hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/upgrade-hcp_update_ocp_hc_2) |
+| Versionamento de NodePools | [Updating node pools in a hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_update_node_pools) |
+| Pausa da reconciliação | [Pausing the reconciliation of a hosted cluster and hosted control plane](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hosted_control_planes_pause_reconciliation) |
+| Provisionamento KubeVirt | [Creating a hosted cluster with the KubeVirt platform by using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli) |
+| Gerenciamento sobre virtualização | [Manage hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_manage_virt_con_2) |
+| Observabilidade | [Control plane metrics for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-hcp_cp_metrics_overview) |
+
+---
