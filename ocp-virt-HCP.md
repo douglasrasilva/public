@@ -8523,3 +8523,2617 @@ O objetivo final é construir uma plataforma na qual a perda de um componente in
 
 
 ---
+
+# Fase 2 — Bare Metal e instalação do Management Cluster
+
+## Aula 1 — Requisitos de hardware e dimensionamento da infraestrutura para OpenShift Virtualization e Hosted Control Planes
+
+**Versões de referência**
+
+- Red Hat OpenShift Container Platform 4.22.
+- Red Hat OpenShift Virtualization 4.22.
+- Multicluster Engine for Kubernetes 2.17.
+
+---
+
+# 1. Introdução
+
+Na Fase 1, estudamos a arquitetura de Hosted Control Planes, o funcionamento dos componentes de gerenciamento, o provisionamento dos workers KubeVirt e os diferentes domínios de falha.
+
+Agora iniciaremos o planejamento da infraestrutura física que sustentará toda essa arquitetura.
+
+Essa é uma das etapas mais importantes do projeto, porque determinadas decisões tomadas durante o dimensionamento e a instalação do Management Cluster terão consequências durante todo o ciclo de vida da plataforma.
+
+Entre elas:
+
+- Capacidade de expansão dos Hosted Clusters.
+- Quantidade de máquinas virtuais suportadas.
+- Desempenho dos control planes.
+- Capacidade de realizar Live Migration.
+- Tempo de recuperação após falhas físicas.
+- Desempenho do armazenamento.
+- Disponibilidade das aplicações.
+- Possibilidade de realizar manutenções sem interrupção.
+- Capacidade de absorver novas gerações de hardware.
+
+Ao contrário de um ambiente tradicional instalado sobre VMware, agora também seremos responsáveis pelo planejamento da infraestrutura que fornece os recursos de virtualização.
+
+O Management Cluster precisará sustentar simultaneamente:
+
+1. Seus próprios componentes OpenShift.
+2. A infraestrutura de virtualização.
+3. Os componentes de gerenciamento multicluster.
+4. Os control planes dos Hosted Clusters.
+5. As máquinas virtuais workers.
+6. Os serviços compartilhados de infraestrutura.
+7. A capacidade de contingência para manutenção e recuperação de falhas.
+
+> **Importante:** nesta aula, diferenciaremos requisitos documentados pela Red Hat, estimativas derivadas das fórmulas oficiais e recomendações de engenharia para o dimensionamento inicial. Os exemplos de hardware não representam configurações oficialmente prescritas pela Red Hat.
+
+---
+
+# 2. Arquitetura física que vamos dimensionar
+
+Utilizaremos como referência uma infraestrutura dedicada à hospedagem de múltiplos clusters OpenShift.
+
+```mermaid
+flowchart TB
+
+    subgraph PHYSICAL["Infraestrutura física"]
+
+        subgraph MASTERS["Control Plane do Management Cluster"]
+            M1["Master 01"]
+            M2["Master 02"]
+            M3["Master 03"]
+        end
+
+        subgraph INFRA["Infraestrutura compartilhada"]
+            I1["Infra 01"]
+            I2["Infra 02"]
+            I3["Infra 03"]
+        end
+
+        subgraph COMPUTE["Servidores de virtualização"]
+            W1["Virt Worker 01"]
+            W2["Virt Worker 02"]
+            W3["Virt Worker 03"]
+            W4["Virt Worker 04"]
+            W5["Virt Worker 05"]
+            W6["Virt Worker 06"]
+        end
+
+    end
+
+    MASTERS --> MGMT["OpenShift Management Cluster"]
+
+    INFRA --> SERVICES["Ingress, Monitoring, Operators e HCP"]
+
+    COMPUTE --> VIRT["OpenShift Virtualization"]
+
+    VIRT --> A["Workers virtuais HCP A"]
+    VIRT --> B["Workers virtuais HCP B"]
+    VIRT --> C["Workers virtuais HCP C"]
+    VIRT --> D["Workers virtuais HCP D"]
+
+    STORAGE["Storage compartilhado"] --> INFRA
+    STORAGE --> COMPUTE
+
+    NETWORK["Infraestrutura de rede redundante"] --> PHYSICAL
+
+    style MASTERS fill:#e3f2fd,stroke:#1565c0,color:#111
+    style INFRA fill:#fff3e0,stroke:#ef6c00,color:#111
+    style COMPUTE fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+Essa arquitetura possui:
+
+- 3 servidores de control plane.
+- 3 servidores de infraestrutura.
+- 6 servidores de virtualização.
+- Armazenamento compartilhado.
+- Infraestrutura de rede redundante.
+
+Total de 12 servidores físicos permanentes.
+
+Essa divisão é uma proposta de referência para produção. É possível adotar uma infraestrutura menor, compartilhando determinadas funções entre os servidores.
+
+Estudaremos as vantagens e desvantagens de cada alternativa.
+
+---
+
+# 3. Requisitos mínimos do OpenShift Container Platform
+
+Antes de dimensionar a virtualização e os Hosted Clusters, precisamos estabelecer a capacidade básica requerida pelo OpenShift.
+
+## 3.1. Referência mínima de recursos por máquina
+
+A documentação geral de instalação do OpenShift Container Platform 4.22 apresenta os seguintes requisitos mínimos na seção de instalação em infraestrutura provisionada pelo usuário.
+
+| Componente | CPU | Memória RAM | Armazenamento | IOPS |
+|---|---:|---:|---:|---:|
+| Bootstrap | 4 vCPUs | 16 GB | 100 GB | 300 |
+| Control Plane | 4 vCPUs | 16 GB | 100 GB | 300 |
+| Compute | 2 vCPUs | 8 GB | 100 GB | 300 |
+
+Esses valores servem como referência básica dos recursos exigidos pelo OpenShift.
+
+A página específica de pré-requisitos do IPI bare metal também identifica requisitos próprios de hardware, firmware, rede e instalação. Os valores da tabela acima foram recuperados da documentação geral de recursos mínimos de UPI 4.22, portanto não devem ser utilizados isoladamente para homologar uma configuração IPI bare metal.
+
+Para uma infraestrutura de produção com virtualização e múltiplos Hosted Clusters, devemos acrescentar os recursos de todas as demais camadas.
+
+📖 [Minimum resource requirements for cluster installation — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_minimum_resource_requirements_install_on_any_platform_upi)
+
+📖 [Verify bare metal IPI prerequisites — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-verify_bare_metal_ipi_prerequisites_intro_verify_bare_metal_ipi_prerequisites)
+
+---
+
+## 3.2. Requisitos específicos de alta disponibilidade do OpenShift Virtualization
+
+A documentação do OpenShift 4.22 estabelece algumas condições que precisam ser consideradas durante a instalação.
+
+| Requisito | Condição |
+|---|---|
+| Control plane altamente disponível | Três control plane nodes no momento da instalação |
+| `controlPlaneTopology` | `HighlyAvailable` |
+| Live Migration | Múltiplos worker nodes |
+| `infrastructureTopology` para Live Migration | `HighlyAvailable` |
+| Quantidade recomendada para Live Migration | Pelo menos três workers |
+| Armazenamento para Live Migration | Compartilhado, com acesso RWX conforme requisitos documentados |
+
+A Red Hat também diferencia a alta disponibilidade dos componentes centrais do OpenShift Virtualization da alta disponibilidade das aplicações executadas sobre a plataforma.
+
+Essa distinção é relevante porque configurar corretamente a topologia de HA do cluster representa apenas parte da estratégia de disponibilidade.
+
+Também precisaremos planejar:
+
+- Distribuição das VMs.
+- Remediação de falhas.
+- Capacidade de contingência.
+- Distribuição dos control planes hospedados.
+- Redundância do armazenamento.
+
+📖 [High availability requirements for OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_ha_prepare_to_install_on_bare_metal)
+
+📖 [Live migration requirements for OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_lm_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 4. Requisitos adicionais para Hosted Control Planes sobre OpenShift Virtualization
+
+A instalação do Management Cluster também deve contemplar os pré-requisitos específicos da plataforma KubeVirt utilizada pelo HyperShift.
+
+A documentação do OpenShift 4.22 identifica os seguintes requisitos:
+
+| Componente | Requisito documentado |
+|---|---|
+| Management Cluster | OpenShift Container Platform 4.14 ou posterior |
+| OpenShift Virtualization | 4.14 ou posterior |
+| Infraestrutura | Bare metal on-premises |
+| CNI | OVN-Kubernetes |
+| Wildcard DNS routes | Habilitadas |
+| StorageClass padrão | Configurada |
+| Permissões administrativas | Necessárias |
+| MetalLB | Necessário no fluxo documentado de implantação KubeVirt |
+| Single Node OpenShift como Management Cluster | Não suportado |
+
+Para nossa arquitetura, adotaremos:
+
+| Produto | Versão planejada |
+|---|---|
+| Management Cluster | OCP 4.22 |
+| OpenShift Virtualization | 4.22 |
+| MCE | 2.17 |
+| Hosted Clusters iniciais | OCP 4.22 |
+| Plataforma de workers | KubeVirt |
+
+A versão mínima mencionada nos pré-requisitos gerais não elimina a necessidade de validar as combinações específicas da matriz de suporte.
+
+📖 [Prerequisites to deploy hosted control planes on OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)
+
+📖 [Support matrix for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/discover-hcp_support_matrix)
+
+📖 [Deploying hosted control planes on OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro)
+
+---
+
+# 5. Separação dos perfis de servidores físicos
+
+Uma das primeiras decisões arquiteturais será definir quais funções cada servidor físico desempenhará.
+
+Podemos trabalhar com três grandes grupos.
+
+| Perfil | Responsabilidade |
+|---|---|
+| Control Plane | Administração do Management Cluster |
+| Infraestrutura | Serviços compartilhados e control planes hospedados |
+| Virtualização | Execução das máquinas virtuais workers |
+
+Em ambientes hiperconvergentes, podemos acrescentar uma quarta responsabilidade relacionada ao armazenamento distribuído.
+
+---
+
+## 5.1. Servidores de control plane
+
+Executam os principais componentes administrativos do Management Cluster, incluindo:
+
+- Kubernetes API Server.
+- etcd.
+- Scheduler.
+- Controller Manager.
+- Componentes de controle do próprio OpenShift.
+
+Esses servidores são responsáveis pelo gerenciamento da infraestrutura.
+
+Em uma implantação dedicada, a intenção é preservar recursos suficientes para o funcionamento estável da API e do etcd administrativo.
+
+### Características desejáveis
+
+- Processadores com desempenho consistente.
+- Memória suficiente para crescimento do número de objetos.
+- Armazenamento de baixa latência.
+- Redundância de alimentação.
+- Redundância de interfaces de rede.
+- Interface BMC.
+- Distribuição entre domínios físicos de falha.
+
+---
+
+## 5.2. Servidores de infraestrutura
+
+Podemos planejar servidores destinados, por exemplo, à execução de:
+
+- Ingress Controllers.
+- Monitoramento.
+- Serviços de infraestrutura.
+- HyperShift Operator.
+- Componentes de gerenciamento multicluster.
+- Componentes dos Hosted Control Planes.
+
+A distribuição efetiva dependerá das políticas de scheduling, dos mecanismos de configuração suportados por cada componente e da arquitetura escolhida.
+
+A simples atribuição de uma role `infra` a um servidor não garante que todos esses componentes serão automaticamente posicionados nele.
+
+### Vantagens de uma camada dedicada
+
+- Maior previsibilidade de capacidade.
+- Separação entre virtualização e serviços administrativos.
+- Menor competição entre VMs e componentes de control plane.
+- Maior facilidade de planejamento de manutenções.
+- Possibilidade de expansão independente.
+
+### Desvantagens
+
+- Maior quantidade de servidores físicos.
+- Maior custo inicial.
+- Potencial subutilização em ambientes pequenos.
+- Necessidade de configurar e validar o posicionamento dos componentes.
+- Um domínio adicional de capacidade que precisa ser protegido.
+
+---
+
+## 5.3. Servidores de virtualização
+
+Esses servidores executarão os componentes locais do OpenShift Virtualization e as VMs dos workers.
+
+```mermaid
+flowchart TB
+
+    subgraph BM["Servidor físico de virtualização"]
+
+        CPU["Processadores físicos"]
+
+        MEM["Memória RAM"]
+
+        NIC["Interfaces de rede"]
+
+        DISK["Armazenamento local"]
+
+        subgraph RHCOS["Red Hat Enterprise Linux CoreOS"]
+
+            KUBELET["Kubelet do Management Cluster"]
+
+            VH["virt-handler"]
+
+            subgraph VMA["virt-launcher A"]
+                QA["QEMU / libvirt"]
+                WA["Worker virtual A"]
+            end
+
+            subgraph VMB["virt-launcher B"]
+                QB["QEMU / libvirt"]
+                WB["Worker virtual B"]
+            end
+
+            subgraph VMC["virt-launcher C"]
+                QC["QEMU / libvirt"]
+                WC["Worker virtual C"]
+            end
+
+        end
+
+        CPU --> RHCOS
+        MEM --> RHCOS
+        NIC --> RHCOS
+        DISK --> RHCOS
+
+    end
+```
+
+Nesses servidores, os principais fatores de dimensionamento serão:
+
+- CPU física.
+- Quantidade de threads.
+- Memória RAM.
+- Compatibilidade entre modelos de CPU.
+- Capacidade de acesso ao armazenamento.
+- Capacidade de rede.
+- Quantidade e tamanho das VMs.
+- Recursos adicionais de virtualização.
+- Capacidade remanescente após falhas.
+
+---
+
+# 6. Dimensionamento dos servidores de control plane
+
+O control plane do Management Cluster apresenta uma característica importante: sua demanda depende da quantidade e do tipo de objetos que precisa administrar.
+
+Em nosso ambiente, teremos objetos adicionais relacionados a:
+
+- HostedClusters.
+- HostedControlPlanes.
+- NodePools.
+- VirtualMachines.
+- VirtualMachineInstances.
+- Pods `virt-launcher`.
+- Services.
+- Routes.
+- PVCs.
+- Secrets.
+- ConfigMaps.
+- Componentes dos Hosted Control Planes.
+- Recursos de gerenciamento multicluster.
+
+O número de servidores físicos, isoladamente, não demonstra toda a carga administrativa.
+
+## 6.1. Referência de dimensionamento da Red Hat
+
+A documentação de sizing do control plane apresenta recomendações baseadas em testes de densidade de objetos.
+
+| Compute nodes | Namespaces do teste de densidade | CPU por control plane | Memória por control plane |
+|---:|---:|---:|---:|
+| 24 | 500 | 4 cores | 16 GB |
+| 120 | 1.000 | 8 cores | 32 GB |
+| 252 | 4.000 | 16 cores | 64 GB |
+| 252 com OVN-Kubernetes | 4.000 | 24 cores | 128 GB |
+| 501 | 4.000 | 16 cores | 96 GB |
+
+A última configuração não foi testada com OVN-Kubernetes na referência apresentada.
+
+Esses resultados foram obtidos em uma infraestrutura AWS e com um perfil específico de teste de densidade.
+
+Portanto, não podemos interpretar a tabela como uma relação direta entre quantidade de VMs KubeVirt e capacidade necessária de um Management Cluster HyperShift.
+
+Ela demonstra como o crescimento da infraestrutura e da quantidade de objetos influencia o control plane.
+
+📖 [Control plane node sizing — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-master_node_sizing_2)
+
+---
+
+## 6.2. Por que os Hosted Clusters alteram o dimensionamento?
+
+Considere os dois ambientes:
+
+| Recurso | Ambiente A | Ambiente B |
+|---|---:|---:|
+| Masters físicos | 3 | 3 |
+| Workers físicos | 6 | 6 |
+| Hosted Clusters | 0 | 20 |
+| VMs workers | 0 | 120 |
+| HostedControlPlanes | 0 | 20 |
+| NodePools | 0 | 40 |
+
+Embora possuam a mesma quantidade de servidores físicos, os ambientes possuem quantidades diferentes de recursos administrativos.
+
+Além disso, os componentes dos Hosted Control Planes geram workloads adicionais dentro do Management Cluster.
+
+Precisamos distinguir:
+
+- O consumo de recursos dos próprios masters do Management Cluster.
+- O consumo dos pods dos control planes hospedados.
+- O consumo administrativo adicional causado pelo gerenciamento de todos esses objetos.
+
+Um Hosted Cluster com seis workers virtuais não deve ser contabilizado como seis novos nodes físicos diretamente registrados na API do Management Cluster.
+
+Ele adiciona objetos de virtualização e gerenciamento à API administrativa, enquanto seus nodes Kubernetes pertencem à API do Hosted Cluster correspondente.
+
+---
+
+## 6.3. Proposta inicial de hardware para produção
+
+Para um ambiente com múltiplos Hosted Clusters e expectativa de crescimento, eu adotaria a seguinte configuração como ponto de partida para avaliação:
+
+| Recurso | Configuração proposta por master |
+|---|---|
+| Quantidade | 3 servidores |
+| CPU | 16 cores físicos |
+| RAM | 64 a 128 GiB |
+| Disco do sistema | SSD ou NVMe com redundância |
+| Capacidade de disco | 480 GB ou superior |
+| Rede | Interfaces redundantes |
+| BMC | Dedicado e acessível |
+| Alimentação | Fontes redundantes |
+
+Essa é uma recomendação preliminar de engenharia para o cenário estudado.
+
+A definição final dependerá da densidade de objetos, do número de Hosted Clusters, da taxa de operações na API e das medições realizadas durante a homologação.
+
+---
+
+## 6.4. Dimensionamento considerando a perda de um master
+
+A documentação alerta que, em clusters grandes e densos, o consumo de CPU e memória dos control plane nodes restantes aumenta quando um dos masters é interrompido.
+
+Considere três masters com utilização distribuída uniformemente.
+
+| Master | Consumo hipotético |
+|---|---:|
+| Master 01 | 8 cores |
+| Master 02 | 8 cores |
+| Master 03 | 8 cores |
+| Total | 24 cores |
+
+Se essa demanda pudesse ser redistribuída uniformemente após uma falha:
+
+| Master | Consumo estimado |
+|---|---:|
+| Master 01 | Indisponível |
+| Master 02 | 12 cores |
+| Master 03 | 12 cores |
+
+Nesse exemplo simplificado, o consumo dos servidores restantes aumentaria 50%.
+
+O comportamento real depende de quais componentes estavam sendo executados, da carga de trabalho e dos mecanismos de recuperação.
+
+Esse é o motivo pelo qual não devemos dimensionar os masters considerando somente a operação normal com três servidores disponíveis.
+
+---
+
+# 7. Requisitos e dimensionamento de CPU para virtualização
+
+## 7.1. CPU física, core, thread e vCPU
+
+Essa distinção será importante durante a aquisição dos servidores.
+
+Considere um servidor com:
+
+- 2 sockets.
+- 32 cores físicos por processador.
+- 2 threads por core.
+
+A documentação de recursos mínimos do OpenShift utiliza a seguinte relação para a contabilização de CPUs lógicas quando SMT está habilitado:
+
+\[
+CPU_{lógica} =
+Sockets \times CoresPorSocket \times ThreadsPorCore
+\]
+
+Aplicando os valores:
+
+\[
+2 \times 32 \times 2 = 128
+\]
+
+O servidor possui:
+
+| Recurso | Quantidade |
+|---|---:|
+| Sockets | 2 |
+| Cores físicos por socket | 32 |
+| Cores físicos totais | 64 |
+| Threads por core | 2 |
+| CPUs lógicas | 128 |
+
+É importante evitar tratar duas threads de um mesmo core como garantia de desempenho equivalente a dois cores físicos independentes.
+
+Para planejamento conservador de desempenho, podemos utilizar os cores físicos como referência inicial e validar os benefícios do SMT com testes representativos.
+
+---
+
+## 7.2. Compatibilidade de CPU entre servidores
+
+Esse é um requisito especialmente importante quando pensamos em Live Migration.
+
+A documentação do OpenShift Virtualization 4.22 estabelece que, por padrão, uma VMI utiliza a configuração de CPU `host-model`.
+
+Essa configuração seleciona um modelo próximo ao processador físico do servidor e pode disponibilizar recursos adicionais daquela CPU.
+
+Em um ambiente homogêneo, essa abordagem é adequada.
+
+Entretanto, considere:
+
+| Servidor | Processador |
+|---|---|
+| BM-01 | Geração A |
+| BM-02 | Geração A |
+| BM-03 | Geração B |
+| BM-04 | Geração C |
+
+Uma VM inicializada em um servidor mais recente poderá apresentar requisitos de CPU incompatíveis com servidores antigos.
+
+Isso reduz o conjunto de destinos possíveis para migração.
+
+```mermaid
+flowchart LR
+
+    VM["VM iniciada com recursos da CPU mais recente"]
+
+    H1["Host com CPU antiga"]
+
+    H2["Host com CPU compatível"]
+
+    H3["Host com CPU compatível"]
+
+    VM -.->|"Possível incompatibilidade"| H1
+
+    VM -->|"Destino elegível"| H2
+
+    VM -->|"Destino elegível"| H3
+
+    style H1 fill:#ffcdd2,stroke:#c62828,color:#111
+    style H2 fill:#c8e6c9,stroke:#2e7d32,color:#111
+    style H3 fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+## 7.3. Named CPU Models
+
+A documentação permite utilizar modelos nomeados de CPU para estabelecer um conjunto comum de recursos entre servidores heterogêneos.
+
+Cada servidor precisa disponibilizar os recursos necessários ao modelo utilizado.
+
+O OpenShift Virtualization identifica essa compatibilidade por meio de labels como:
+
+```text
+cpu-model.node.kubevirt.io/
+```
+
+É possível inspecionar as informações disponíveis em um node:
+
+```bash
+oc get node bm-worker-01 -o yaml
+```
+
+Ou filtrar as labels relacionadas aos modelos:
+
+```bash
+oc get node bm-worker-01 -o yaml \
+  | grep 'cpu-model.node.kubevirt.io'
+```
+
+Em termos de planejamento, essa funcionalidade possui finalidade semelhante à necessidade que você já conhece de manter compatibilidade de CPU entre hosts VMware para operações de mobilidade.
+
+Os mecanismos específicos são diferentes dos utilizados pelo EVC do VMware.
+
+### Recomendação para aquisição
+
+Para o primeiro conjunto de servidores de virtualização, eu priorizaria:
+
+- Mesmo fabricante de CPU.
+- Mesma geração de processadores.
+- Configurações de firmware consistentes.
+- Mesma quantidade de sockets.
+- Configurações de memória equivalentes.
+- Homogeneidade das funcionalidades necessárias às VMs.
+
+Isso simplifica o planejamento de Live Migration e reduz as restrições de scheduling durante uma contingência.
+
+📖 [Host-model CPU for homogeneous clusters — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_about_host_model)
+
+📖 [Named CPU models for heterogeneous clusters — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_about_named_cpu_models)
+
+---
+
+# 8. Overhead de CPU do OpenShift Virtualization
+
+A documentação específica do OpenShift Virtualization 4.22 apresenta estimativas de recursos adicionais que devem ser consideradas no dimensionamento.
+
+Esse é um dos documentos mais importantes para a construção do sizing da plataforma.
+
+## 8.1. Overhead de CPU da infraestrutura
+
+A Red Hat estima a necessidade de aproximadamente quatro cores adicionais distribuídos entre os nodes que hospedam componentes de infraestrutura.
+
+```text
+Overhead total de infraestrutura ≈ 4 cores
+```
+
+Esse consumo adicional está associado ao impacto da virtualização em serviços compartilhados, como:
+
+- Logging.
+- Routing.
+- Monitoring.
+
+Os quatro cores são uma estimativa distribuída entre os servidores de infraestrutura.
+
+## 8.2. Overhead por worker de virtualização
+
+Para cada worker que hospeda máquinas virtuais, a documentação estabelece uma estimativa adicional de:
+
+```text
+2 cores por worker físico
+```
+
+Esses recursos são utilizados pelos workloads administrativos do OpenShift Virtualization.
+
+Considerando seis servidores físicos:
+
+\[
+6 \times 2 = 12\ cores
+\]
+
+Somando a estimativa de infraestrutura:
+
+\[
+12 + 4 = 16\ cores
+\]
+
+| Componente | CPU adicional estimada |
+|---|---:|
+| Infraestrutura compartilhada | 4 cores |
+| Seis workers de virtualização | 12 cores |
+| **Total** | **16 cores** |
+
+Esse valor deve ser contabilizado adicionalmente aos recursos do OpenShift e aos workloads das VMs, evitando contagem duplicada quando forem utilizadas medições reais de consumo e requests.
+
+## 8.3. CPU dedicada para máquinas virtuais
+
+A documentação informa que, quando são solicitadas CPUs dedicadas, o impacto de CPU é de 1:1.
+
+Para VMs sem CPU dedicada, a Red Hat não estabelece uma regra universal sobre quantas CPUs físicas cada VM deve exigir.
+
+Consequentemente, não existe uma taxa universal de overcommit adequada para todas as aplicações.
+
+📖 [Physical resource overhead requirements — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cluster_resource_requirements)
+
+---
+
+# 9. CPU overcommit
+
+Considere um cluster de virtualização com:
+
+- Seis servidores físicos.
+- 64 cores físicos por servidor.
+- 384 cores físicos totais.
+
+O ambiente hospeda:
+
+- 60 VMs.
+- 8 vCPUs por VM.
+
+A capacidade virtual configurada será:
+
+\[
+60 \times 8 = 480\ vCPUs
+\]
+
+A relação entre vCPUs configuradas e cores físicos será:
+
+\[
+\frac{480}{384} = 1{,}25
+\]
+
+Temos uma relação nominal de:
+
+```text
+1,25 vCPU para cada core físico
+```
+
+Essa relação ainda desconsidera:
+
+- Recursos utilizados pelo próprio OpenShift.
+- Overhead de virtualização.
+- Componentes de infraestrutura.
+- Capacidade reservada para falhas.
+- Diferenças entre requests, limites e consumo efetivo.
+- Configurações de CPU dedicada.
+
+## 9.1. Comparação de diferentes relações
+
+| vCPUs configuradas | Cores físicos | Relação nominal |
+|---:|---:|---:|
+| 192 | 384 | 0,5:1 |
+| 384 | 384 | 1:1 |
+| 480 | 384 | 1,25:1 |
+| 768 | 384 | 2:1 |
+| 1.152 | 384 | 3:1 |
+| 1.536 | 384 | 4:1 |
+
+Essa tabela representa uma relação matemática entre recursos configurados.
+
+Ela não representa uma matriz de suporte nem uma recomendação de overcommit da Red Hat.
+
+## 9.2. Minha abordagem para o dimensionamento inicial
+
+Para a primeira implantação de uma infraestrutura corporativa, eu trabalharia inicialmente com uma política conservadora de CPU, utilizando 1:1 entre vCPU configurada e core físico disponível como referência de planejamento de desempenho.
+
+Posteriormente, avaliaria alterações com base em:
+
+- Utilização efetiva de CPU.
+- Perfil das aplicações.
+- Picos simultâneos.
+- Desempenho durante manutenção.
+- Desempenho durante falhas.
+- Necessidade de CPU dedicada.
+- Comportamento real dos workloads dentro das VMs.
+
+Uma infraestrutura que hospeda clusters de desenvolvimento pode admitir uma política diferente daquela utilizada para workloads de produção sensíveis à latência.
+
+---
+
+# 10. Dimensionamento de memória RAM
+
+O dimensionamento de memória possui uma particularidade importante.
+
+Uma VM configurada com 32 GiB de RAM gera consumo adicional relacionado à sua execução no OpenShift Virtualization.
+
+A documentação da versão 4.22 fornece uma fórmula específica para estimar esse impacto.
+
+## 10.1. Overhead de memória por VM
+
+A estimativa documentada é:
+
+\[
+Overhead_{VM} \approx
+0{,}002 \times M +
+218 +
+8 \times V +
+16 \times G +
+A
+\]
+
+Onde:
+
+| Variável | Significado |
+|---|---|
+| \(M\) | Memória solicitada pela VM em MiB |
+| \(V\) | Número de vCPUs |
+| \(G\) | Número de dispositivos gráficos virtuais |
+| \(A\) | Overheads adicionais em MiB |
+
+Os componentes da fórmula representam:
+
+| Componente | Overhead estimado |
+|---|---:|
+| Proporcional à memória solicitada | 0,2% |
+| Processos do virt-launcher | 218 MiB |
+| Por vCPU | 8 MiB |
+| Por dispositivo gráfico virtual | 16 MiB |
+
+Existem também recursos adicionais que podem aumentar o consumo.
+
+| Configuração adicional | Memória adicional |
+|---|---:|
+| Dispositivo SR-IOV | 1 GiB por dispositivo |
+| GPU | 1 GiB por dispositivo |
+| Secure Encrypted Virtualization — SEV | 256 MiB |
+| Trusted Platform Module — TPM | 53 MiB |
+
+Os valores são estimativas obtidas segundo a metodologia de testes da Red Hat e podem variar conforme o ambiente.
+
+📖 [Physical resource overhead requirements — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cluster_resource_requirements)
+
+---
+
+## 10.2. Exemplo 1 — Worker com 8 vCPUs e 32 GiB de RAM
+
+Considere:
+
+```text
+Memória solicitada: 32 GiB
+vCPUs: 8
+Dispositivos gráficos virtuais: 1
+GPU: Não
+SR-IOV: Não
+SEV: Não
+TPM: Não
+```
+
+Primeiramente, convertemos a memória:
+
+\[
+32 \times 1024 = 32768\ MiB
+\]
+
+Aplicando a fórmula:
+
+\[
+0{,}002 \times 32768 = 65{,}536
+\]
+
+\[
+8 \times 8 = 64
+\]
+
+\[
+16 \times 1 = 16
+\]
+
+Somando os componentes:
+
+\[
+65{,}536 + 218 + 64 + 16 = 363{,}536\ MiB
+\]
+
+O overhead estimado será de aproximadamente:
+
+```text
+363,54 MiB
+```
+
+Consumo total estimado:
+
+\[
+32768 + 363{,}536 = 33131{,}536\ MiB
+\]
+
+Equivalente a:
+
+```text
+32,355 GiB por VM
+```
+
+| Recurso | Memória |
+|---|---:|
+| Memória configurada na VM | 32 GiB |
+| Overhead estimado | 0,355 GiB |
+| **Total estimado** | **32,355 GiB** |
+
+---
+
+## 10.3. Exemplo 2 — Worker com 16 vCPUs e 128 GiB de RAM
+
+Considerando um dispositivo gráfico virtual e nenhum recurso adicional:
+
+\[
+128 \times 1024 = 131072\ MiB
+\]
+
+\[
+0{,}002 \times 131072 + 218 + 128 + 16
+\]
+
+\[
+=624{,}144\ MiB
+\]
+
+Consumo total estimado:
+
+```text
+128,610 GiB
+```
+
+## 10.4. Tabela comparativa de memória por VM
+
+Considerando um dispositivo gráfico virtual por VM e sem dispositivos adicionais:
+
+| Perfil | vCPUs | RAM configurada | Overhead estimado | Total estimado |
+|---|---:|---:|---:|---:|
+| Pequeno | 2 | 8 GiB | 266,38 MiB | 8,260 GiB |
+| Geral | 4 | 16 GiB | 298,77 MiB | 16,292 GiB |
+| Produção | 8 | 32 GiB | 363,54 MiB | 32,355 GiB |
+| Avançado | 16 | 64 GiB | 493,07 MiB | 64,482 GiB |
+| Alta memória | 16 | 128 GiB | 624,14 MiB | 128,610 GiB |
+| Grande porte | 32 | 256 GiB | 1.014,29 MiB | 256,991 GiB |
+
+Embora o overhead individual possa parecer pequeno, seu impacto aumenta conforme cresce a quantidade de máquinas virtuais.
+
+---
+
+# 11. Overhead de memória da infraestrutura de virtualização
+
+Além do consumo individual das VMs, a documentação apresenta estimativas adicionais para o cluster.
+
+| Componente | Overhead estimado |
+|---|---:|
+| Cada node de infraestrutura | 150 MiB |
+| Cada worker de virtualização | 360 MiB |
+| Recursos compartilhados da virtualização | 2.179 MiB distribuídos entre os nodes de infraestrutura |
+
+Para nosso ambiente:
+
+- 3 nodes de infraestrutura.
+- 6 workers de virtualização.
+
+### Infraestrutura
+
+\[
+3 \times 150 = 450\ MiB
+\]
+
+### Workers
+
+\[
+6 \times 360 = 2160\ MiB
+\]
+
+### Recursos compartilhados
+
+\[
+2179\ MiB
+\]
+
+### Total
+
+\[
+450 + 2160 + 2179 = 4789\ MiB
+\]
+
+Ou aproximadamente:
+
+```text
+4,68 GiB
+```
+
+| Componente | Overhead |
+|---|---:|
+| Infra nodes | 450 MiB |
+| Workers físicos | 2.160 MiB |
+| Recursos compartilhados | 2.179 MiB |
+| **Total adicional da virtualização** | **4.789 MiB** |
+
+Esse valor representa o overhead adicional da infraestrutura de OpenShift Virtualization conforme a fórmula documentada.
+
+Ainda precisamos contabilizar o próprio OpenShift, o monitoramento, os Hosted Control Planes e as VMs individualmente.
+
+---
+
+# 12. Dimensionamento dos Hosted Control Planes
+
+Esta é uma das principais diferenças em relação ao dimensionamento de uma infraestrutura de virtualização convencional.
+
+No VMware tradicional, cada cluster OpenShift utiliza máquinas virtuais dedicadas aos masters.
+
+Em nossa arquitetura, seus componentes são executados como pods no Management Cluster.
+
+Isso reduz a necessidade de máquinas virtuais dedicadas ao control plane, mas continua existindo consumo de CPU, memória, armazenamento e rede.
+
+## 12.1. Componentes que precisam ser contabilizados
+
+Entre os componentes associados aos Hosted Control Planes estão:
+
+| Componente | Recursos relevantes |
+|---|---|
+| Kubernetes API Server | CPU, memória e rede |
+| etcd | Memória, CPU, latência de disco e rede |
+| Scheduler | CPU e memória |
+| Controller Manager | CPU e memória |
+| Control Plane Operator | CPU e memória |
+| Cluster Version Operator | CPU, memória e acesso a imagens |
+| Cluster Network Operator | CPU e memória |
+| Cluster Ingress Operator | CPU e memória |
+| Konnectivity Server | CPU, memória e rede |
+| Ignition Server | CPU, memória e rede |
+| Cluster API e provider | CPU e memória |
+| Componentes adicionais | Dependentes das funcionalidades habilitadas |
+
+## 12.2. Quanto consome cada Hosted Control Plane?
+
+As referências 4.22 utilizadas nesta aula não estabeleceram uma tabela universal de CPU e memória por Hosted Cluster KubeVirt.
+
+Não seria adequado afirmar que todo Hosted Control Plane exige uma quantidade fixa de cores e memória.
+
+O consumo depende de fatores como:
+
+- Quantidade de workers.
+- Quantidade de objetos Kubernetes.
+- Número de namespaces.
+- Quantidade de Operators.
+- Taxa de operações na API.
+- Volume de eventos.
+- Tamanho do etcd.
+- Configuração de alta disponibilidade.
+- Funcionalidades habilitadas.
+- Operações de atualização e provisionamento.
+
+Portanto, precisamos estabelecer um orçamento preliminar e posteriormente validá-lo por meio de medições.
+
+---
+
+## 12.3. Modelo de orçamento para os Hosted Control Planes
+
+Para fins de simulação de capacidade, utilizaremos os seguintes valores hipotéticos.
+
+| Perfil | Reserva de CPU por Hosted Control Plane | Reserva de RAM |
+|---|---:|---:|
+| Desenvolvimento | 4 cores | 16 GiB |
+| Homologação | 6 cores | 24 GiB |
+| Produção | 8 cores | 32 GiB |
+| Produção de maior densidade | 16 cores | 64 GiB |
+
+> **Esses valores são premissas de engenharia para demonstrar o cálculo. Não são requisitos mínimos, valores padrão de requests ou recomendações oficiais da Red Hat.**
+
+Considere nosso ambiente inicial:
+
+| Hosted Cluster | Perfil | CPU reservada | RAM reservada |
+|---|---|---:|---:|
+| `hcp-prod-01` | Produção | 8 | 32 GiB |
+| `hcp-prod-02` | Produção | 8 | 32 GiB |
+| `hcp-hml-01` | Homologação | 6 | 24 GiB |
+| `hcp-dev-01` | Desenvolvimento | 4 | 16 GiB |
+| **Total** | | **26 cores** | **104 GiB** |
+
+Esse orçamento será utilizado para demonstrar a capacidade necessária na camada de infraestrutura.
+
+Ele deverá incluir todos os componentes efetivamente executados pelos control planes considerados, conforme sua distribuição real.
+
+---
+
+## 12.4. Como medir o consumo real
+
+Após a implantação de um Hosted Cluster de referência, podemos identificar seus recursos:
+
+```bash
+oc --context=mgmt-01 get hostedclusters -A
+```
+
+```bash
+oc --context=mgmt-01 get hostedcontrolplanes -A
+```
+
+Depois de identificar o namespace de um control plane:
+
+```bash
+oc --context=mgmt-01 adm top pods \
+  -n <namespace-do-control-plane> \
+  --containers
+```
+
+Esse comando permite observar o consumo atual dos containers, desde que a infraestrutura de métricas esteja disponível.
+
+Para inspecionar os recursos solicitados:
+
+```bash
+oc --context=mgmt-01 get pods \
+  -n <namespace-do-control-plane> \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{range .spec.containers[*]}{"  "}{.name}{" CPU="}{.resources.requests.cpu}{" RAM="}{.resources.requests.memory}{"\n"}{end}{end}'
+```
+
+O objetivo é identificar os requests estabelecidos em cada componente.
+
+A soma simples dos containers não substitui uma análise completa dos recursos utilizados pelo scheduler, especialmente quando existem init containers e outros overheads.
+
+### Métricas que devemos acompanhar
+
+| Medida | Finalidade |
+|---|---|
+| CPU média | Consumo habitual |
+| CPU p95 e p99 | Comportamento em períodos de maior demanda |
+| Memória utilizada | Demanda operacional |
+| Requests | Capacidade solicitada ao scheduler |
+| Limites | Restrições configuradas |
+| Quantidade de objetos | Crescimento administrativo |
+| Consumo do etcd | Evolução do estado do cluster |
+| Latência da API | Desempenho administrativo |
+
+Também será necessário medir o comportamento durante:
+
+- Criação de um Hosted Cluster.
+- Atualizações.
+- Expansão de NodePools.
+- Reinicialização de componentes.
+- Falha de um node de infraestrutura.
+- Retorno após uma manutenção.
+
+---
+
+# 13. Dimensionamento de armazenamento
+
+A arquitetura possui diferentes consumidores de armazenamento.
+
+Misturar todos em um único cálculo de capacidade pode esconder requisitos importantes de desempenho e disponibilidade.
+
+## 13.1. Categorias de armazenamento
+
+```mermaid
+flowchart TB
+
+    STORAGE["Infraestrutura de armazenamento"]
+
+    STORAGE --> LOCAL["Discos locais dos servidores"]
+
+    STORAGE --> HCP["Volumes dos Hosted Control Planes"]
+
+    STORAGE --> VM["Discos das VMs workers"]
+
+    STORAGE --> APP["PVCs das aplicações"]
+
+    STORAGE --> SHARED["Serviços compartilhados"]
+
+    LOCAL --> OS["RHCOS"]
+
+    LOCAL --> METCD["etcd do Management Cluster"]
+
+    HCP --> HETCD["etcd dos Hosted Clusters"]
+
+    VM --> ROOT["Discos raiz das VMs"]
+
+    APP --> DATA["Dados persistentes"]
+
+    SHARED --> MON["Monitoramento e demais serviços"]
+```
+
+Os discos locais dos servidores podem pertencer a uma infraestrutura diferente daquela utilizada para os volumes persistentes compartilhados.
+
+Cada categoria precisa ser dimensionada individualmente.
+
+---
+
+## 13.2. Armazenamento dos masters do Management Cluster
+
+O etcd é particularmente sensível ao desempenho do armazenamento.
+
+A documentação de requisitos do OpenShift estabelece como referência uma duração de `fsync` no percentil 99 de até 10 ms para os nodes de control plane.
+
+A documentação de desempenho do etcd também identifica como fatores relevantes:
+
+- Latência de disco.
+- Latência de rede.
+- Jitter.
+- Tempo de consenso.
+- Tamanho do banco de dados.
+- Taxa de transações da API Kubernetes.
+
+Portanto, um disco que forneça capacidade suficiente em gigabytes pode ainda apresentar desempenho inadequado para o funcionamento do etcd.
+
+### Recomendação de engenharia
+
+Para os servidores de control plane, eu priorizaria:
+
+- SSDs ou NVMe de classe corporativa.
+- Redundância de disco apropriada.
+- Baixa latência de escrita.
+- Desempenho consistente em operações síncronas.
+- Monitoramento de latência.
+- Capacidade de expansão e substituição.
+
+O valor de IOPS mínimo de instalação não deve ser utilizado como objetivo exclusivo de desempenho.
+
+📖 [Factors that affect etcd performance — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-understand_etcd_performance)
+
+---
+
+## 13.3. Armazenamento local dos servidores de virtualização
+
+A documentação de OpenShift Virtualization estima um impacto adicional de aproximadamente:
+
+```text
+10 GiB por node do cluster
+```
+
+Esse valor corresponde ao overhead agregado de instalação da virtualização.
+
+Para um Management Cluster com 12 servidores:
+
+\[
+12 \times 10 = 120\ GiB
+\]
+
+Essa capacidade está distribuída pelos discos dos servidores.
+
+Além desse valor, deverão ser considerados:
+
+- Sistema operacional.
+- Imagens de containers.
+- Armazenamento efêmero.
+- Logs locais.
+- Atualizações.
+- Espaço temporário.
+- Demais componentes executados localmente.
+
+A documentação também indica que o overhead de armazenamento por VM depende dos recursos de armazenamento solicitados pela própria máquina virtual.
+
+📖 [Physical resource overhead requirements — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cluster_resource_requirements)
+
+---
+
+## 13.4. Armazenamento dos discos das VMs workers
+
+Considere 18 workers virtuais com discos raiz de 120 GiB.
+
+\[
+18 \times 120 = 2160\ GiB
+\]
+
+Equivalente a aproximadamente:
+
+```text
+2,11 TiB
+```
+
+Essa capacidade representa somente os discos provisionados para as máquinas virtuais workers.
+
+Ainda não contempla:
+
+- PVCs das aplicações.
+- Volumes de etcd dos Hosted Clusters.
+- Snapshots.
+- Backups.
+- Réplicas internas do storage.
+- Capacidade de crescimento.
+- Reservas operacionais.
+
+### Requisito de mobilidade
+
+Para o fluxo documentado de Live Migration dos workers KubeVirt, devemos considerar armazenamento compartilhado com acesso RWX para o volume raiz e para as StorageClasses mapeadas ao KubeVirt CSI.
+
+Esse requisito deve ser avaliado durante a seleção da solução de armazenamento.
+
+📖 [Live migration for compute nodes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_live_migration)
+
+---
+
+## 13.5. Armazenamento do etcd dos Hosted Clusters
+
+Cada Hosted Cluster necessita de persistência para seu próprio estado.
+
+Como exercício de dimensionamento, considere quatro Hosted Clusters, cada um com três volumes de etcd de 20 GiB.
+
+\[
+4 \times 3 \times 20 = 240\ GiB
+\]
+
+Essa é uma configuração hipotética utilizada para demonstrar a fórmula.
+
+O número de réplicas e o tamanho dos volumes devem ser definidos segundo a configuração de disponibilidade e os requisitos efetivos do ambiente.
+
+O fator mais importante é que esses volumes também exigem desempenho compatível com as operações de consenso e persistência do etcd.
+
+Se diversos Hosted Clusters utilizarem o mesmo backend de armazenamento, será necessário verificar o comportamento durante picos simultâneos de escrita.
+
+---
+
+## 13.6. Armazenamento das aplicações
+
+Considere a seguinte demanda de dados persistentes:
+
+| Hosted Cluster | Capacidade lógica de PVCs |
+|---|---:|
+| Produção 01 | 10 TiB |
+| Produção 02 | 8 TiB |
+| Homologação | 3 TiB |
+| Desenvolvimento | 2 TiB |
+| **Total** | **23 TiB** |
+
+Agora podemos consolidar o exemplo.
+
+| Consumidor | Capacidade lógica |
+|---|---:|
+| Discos das VMs | 2,11 TiB |
+| Volumes do etcd hospedado | 0,23 TiB |
+| PVCs das aplicações | 23 TiB |
+| Serviços compartilhados — exemplo | 2 TiB |
+| **Total aproximado** | **27,34 TiB** |
+
+Se acrescentarmos 30% de previsão de crescimento:
+
+\[
+27{,}34375 \times 1{,}30 = 35{,}55\ TiB
+\]
+
+Portanto, precisaríamos planejar aproximadamente 35,55 TiB de capacidade lógica utilizável nesse exemplo.
+
+## 13.7. Capacidade lógica versus capacidade bruta
+
+Em uma solução hipotética de armazenamento com três cópias completas dos dados:
+
+\[
+35{,}55 \times 3 \approx 106{,}65\ TiB
+\]
+
+Esse valor ainda não contempla overhead interno do storage, metadados, espaço de reconstrução, snapshots, backups ou reservas de funcionamento.
+
+O cálculo final depende da tecnologia adotada, da política de replicação e das funcionalidades de eficiência de dados.
+
+> **Cuidado:** não utilize o exemplo de multiplicação por três como regra universal para dimensionar ODF, SAN, NAS ou qualquer outro backend. Cada solução possui mecanismos próprios de proteção e capacidade utilizável.
+
+📖 [Storage for hosted control planes on OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2)
+
+---
+
+# 14. Armazenamento externo versus hiperconvergente
+
+Essa decisão terá grande influência sobre o hardware que será adquirido.
+
+## 14.1. Arquitetura com armazenamento externo
+
+```mermaid
+flowchart TB
+
+    subgraph COMPUTE["Servidores de virtualização"]
+
+        BM1["BM-01"]
+
+        BM2["BM-02"]
+
+        BM3["BM-03"]
+
+        BM4["BM-04"]
+
+    end
+
+    subgraph STORAGE["Infraestrutura de armazenamento externa"]
+
+        CTRL1["Controladora A"]
+
+        CTRL2["Controladora B"]
+
+        DATA["Volumes persistentes"]
+
+        CTRL1 --> DATA
+        CTRL2 --> DATA
+
+    end
+
+    BM1 --> STORAGE
+    BM2 --> STORAGE
+    BM3 --> STORAGE
+    BM4 --> STORAGE
+```
+
+### Consequências para o dimensionamento
+
+- A capacidade computacional pode ser expandida independentemente do backend de armazenamento.
+- Os servidores de virtualização precisam de conectividade suficiente com o storage.
+- A disponibilidade depende também da infraestrutura externa.
+- A compatibilidade do CSI e dos modos de acesso torna-se fundamental.
+
+---
+
+## 14.2. Arquitetura hiperconvergente
+
+```mermaid
+flowchart TB
+
+    subgraph BM1["Servidor físico 01"]
+
+        CPU1["CPU e RAM"]
+
+        VM1["VMs"]
+
+        D1["Discos de dados"]
+
+    end
+
+    subgraph BM2["Servidor físico 02"]
+
+        CPU2["CPU e RAM"]
+
+        VM2["VMs"]
+
+        D2["Discos de dados"]
+
+    end
+
+    subgraph BM3["Servidor físico 03"]
+
+        CPU3["CPU e RAM"]
+
+        VM3["VMs"]
+
+        D3["Discos de dados"]
+
+    end
+
+    D1 <--> D2
+    D2 <--> D3
+    D3 <--> D1
+```
+
+Nesse modelo, os servidores compartilham as responsabilidades de computação e armazenamento.
+
+Será necessário contabilizar adicionalmente:
+
+- CPU utilizada pela solução de armazenamento.
+- Memória utilizada pelos componentes de storage.
+- Discos de dados.
+- Tráfego de replicação.
+- Capacidade de reconstrução.
+- Redundância dos domínios de armazenamento.
+- Impacto combinado de falhas físicas.
+
+### Um requisito importante para hardware
+
+Como vimos na aula anterior, a documentação do OpenShift Virtualization 4.22 estabelece que ambientes com armazenamento hiperconvergente devem utilizar Fence Agents Remediation.
+
+O FAR exige conectividade com a interface BMC a partir da rede de pods Kubernetes.
+
+Portanto, a escolha da arquitetura de armazenamento já interfere no planejamento das interfaces de gerenciamento dos servidores físicos.
+
+📖 [Node remediation strategies for OpenShift Virtualization — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_node_remediation_strategies)
+
+---
+
+# 15. Dimensionamento das interfaces de rede
+
+A infraestrutura de virtualização introduz vários consumidores de largura de banda que precisam compartilhar ou utilizar interfaces físicas dedicadas.
+
+Entre eles:
+
+- Tráfego administrativo do Management Cluster.
+- Tráfego de pods.
+- Comunicação entre VMs workers.
+- Comunicação com os Hosted Control Planes.
+- Acesso ao armazenamento.
+- Live Migration.
+- Provisionamento de servidores.
+- Comunicação com BMCs.
+- Acesso às aplicações.
+- Backup e recuperação.
+
+## 15.1. Modelo de interfaces físicas
+
+Uma alternativa de projeto para servidores de produção seria:
+
+| Interface | Velocidade proposta | Finalidade |
+|---|---:|---|
+| BMC | Conforme hardware | Gerenciamento físico e fencing |
+| NIC 1 | 25 GbE | Rede principal |
+| NIC 2 | 25 GbE | Redundância da rede principal |
+| NIC 3 | 25 GbE | Storage e/ou migração |
+| NIC 4 | 25 GbE | Redundância de storage e/ou migração |
+
+Esse desenho representa uma proposta inicial de engenharia para ambientes corporativos.
+
+As referências 4.22 utilizadas não estabelecem que quatro interfaces de 25 GbE sejam obrigatórias para HCP sobre KubeVirt.
+
+A velocidade necessária dependerá da densidade das VMs, do perfil de rede, do backend de armazenamento e das janelas de manutenção.
+
+```mermaid
+flowchart TB
+
+    subgraph HOST["Servidor físico"]
+
+        BMC["BMC"]
+
+        N1["NIC 01<br/>25 GbE"]
+
+        N2["NIC 02<br/>25 GbE"]
+
+        N3["NIC 03<br/>25 GbE"]
+
+        N4["NIC 04<br/>25 GbE"]
+
+    end
+
+    BMC --> OOB["Rede de gerenciamento"]
+
+    N1 --> SW1["Switch A"]
+
+    N2 --> SW2["Switch B"]
+
+    N3 --> SW3["Switch Storage A"]
+
+    N4 --> SW4["Switch Storage B"]
+
+    SW1 --> PROD["Rede de produção"]
+
+    SW2 --> PROD
+
+    SW3 --> STG["Rede de armazenamento e mobilidade"]
+
+    SW4 --> STG
+```
+
+---
+
+## 15.2. Impacto da Live Migration na largura de banda
+
+Considere uma VM com 64 GiB de memória.
+
+Para uma estimativa teórica simplificada da transferência dessa quantidade de dados, podemos utilizar:
+
+\[
+Tempo =
+\frac{VolumeEmBits}{LarguraDeBanda}
+\]
+
+### Tempo teórico de transferência de 64 GiB
+
+| Velocidade disponível | Tempo mínimo teórico aproximado |
+|---|---:|
+| 1 Gb/s | 550 segundos |
+| 10 Gb/s | 55 segundos |
+| 25 Gb/s | 22 segundos |
+| 40 Gb/s | 14 segundos |
+| 100 Gb/s | 5,5 segundos |
+
+Essa tabela representa apenas a transferência matemática do volume de memória indicado.
+
+Ela não prevê o tempo real de uma Live Migration, pois desconsidera:
+
+- Alterações de memória durante a transferência.
+- Overhead dos protocolos.
+- Concorrência com outros fluxos de rede.
+- Limitações da política de migração.
+- Desempenho dos servidores de origem e destino.
+- Paralelismo de múltiplas migrações.
+
+Agora imagine um servidor com oito VMs de 64 GiB:
+
+\[
+8 \times 64 = 512\ GiB
+\]
+
+Uma manutenção física poderá exigir a movimentação de um volume significativo de memória.
+
+Por isso, o planejamento de rede deve considerar o tráfego durante manutenção e contingência, além do consumo habitual das aplicações.
+
+---
+
+# 16. BMC, firmware e requisitos físicos para IPI bare metal
+
+Uma infraestrutura OpenShift IPI bare metal depende da capacidade de gerenciamento dos servidores físicos durante a instalação.
+
+A documentação 4.22 apresenta requisitos específicos relacionados a:
+
+- Hardware dos nodes.
+- Interfaces de gerenciamento.
+- Compatibilidade de firmware.
+- Redfish Virtual Media.
+- Configuração de rede.
+- Provisioning network.
+- Baremetal network.
+- NC-SI, quando utilizado.
+
+## 16.1. Interface BMC
+
+O Baseboard Management Controller é uma interface administrativa do servidor físico que permite realizar operações de gerenciamento independentemente do sistema operacional principal.
+
+Entre os exemplos de implementações conhecidas estão:
+
+- Dell iDRAC.
+- HPE iLO.
+- Lenovo XClarity Controller.
+
+Esses nomes são exemplos de famílias de interfaces de gerenciamento. A compatibilidade dos modelos e versões de firmware deverá ser validada individualmente antes da aquisição.
+
+```mermaid
+flowchart LR
+
+    INSTALLER["Infraestrutura de instalação"]
+
+    NETWORK["Rede de gerenciamento"]
+
+    BMC["BMC do servidor"]
+
+    SERVER["Servidor Bare Metal"]
+
+    MEDIA["Virtual Media"]
+
+    INSTALLER --> NETWORK
+
+    NETWORK --> BMC
+
+    BMC --> SERVER
+
+    BMC --> MEDIA
+```
+
+## 16.2. Compatibilidade de firmware
+
+A documentação alerta que a instalação IPI depende da compatibilidade do hardware e do firmware com Redfish Virtual Media quando esse mecanismo é utilizado.
+
+Uma incompatibilidade pode impedir a conclusão da instalação.
+
+Isso significa que o levantamento de hardware precisa incluir:
+
+| Informação | Exemplo de inventário |
+|---|---|
+| Fabricante | Fabricante do servidor |
+| Modelo | Modelo comercial completo |
+| Processadores | Modelo e geração |
+| BIOS/UEFI | Versão instalada |
+| BMC | Modelo |
+| Firmware do BMC | Versão |
+| NIC | Fabricante e modelo |
+| Firmware da NIC | Versão |
+| Controladora de discos | Modelo e firmware |
+| Virtual Media | Capacidade e compatibilidade |
+| Endereço BMC | IP de gerenciamento |
+| Endereços MAC | Identificação das interfaces |
+
+A documentação também estabelece que, para utilização de NC-SI, tanto os BMCs quanto as NICs precisam fornecer suporte a essa funcionalidade.
+
+### Pontos que ainda exigem validação específica
+
+As referências utilizadas nesta aula não recuperaram a lista completa de:
+
+- Extensões obrigatórias de virtualização por arquitetura de processador.
+- Configurações específicas de BIOS/UEFI.
+- Versões mínimas de firmware por modelo de servidor.
+- Requisitos numéricos completos do provisioner para o IPI 4.22.
+- Matriz detalhada de compatibilidade de cada BMC.
+
+Esses requisitos deverão ser aprofundados antes da instalação física. Não devemos emitir uma especificação definitiva de aquisição sem essa validação.
+
+📖 [Verify bare metal IPI prerequisites — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-verify_bare_metal_ipi_prerequisites_intro_verify_bare_metal_ipi_prerequisites)
+
+📖 [Bare-metal cluster installation requirements for OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_prepare_to_install_on_bare_metal)
+
+---
+
+# 17. Dimensionamento completo de um ambiente com quatro Hosted Clusters
+
+Agora vamos aplicar os conceitos anteriores em um projeto de referência.
+
+## 17.1. Levantamento da demanda
+
+Consideraremos os quatro clusters utilizados na aula anterior.
+
+| Hosted Cluster | Workers | vCPU por worker | RAM por worker | Disco por worker |
+|---|---:|---:|---:|---:|
+| `hcp-prod-01` | 6 | 8 | 32 GiB | 120 GiB |
+| `hcp-prod-02` | 6 | 8 | 32 GiB | 120 GiB |
+| `hcp-hml-01` | 3 | 4 | 16 GiB | 120 GiB |
+| `hcp-dev-01` | 3 | 4 | 16 GiB | 120 GiB |
+
+## 17.2. Demanda total das VMs
+
+| Hosted Cluster | vCPU total | RAM total | Disco total |
+|---|---:|---:|---:|
+| Produção 01 | 48 | 192 GiB | 720 GiB |
+| Produção 02 | 48 | 192 GiB | 720 GiB |
+| Homologação | 12 | 48 GiB | 360 GiB |
+| Desenvolvimento | 12 | 48 GiB | 360 GiB |
+| **Total** | **120** | **480 GiB** | **2.160 GiB** |
+
+Essa tabela representa somente os recursos configurados dentro das máquinas virtuais.
+
+---
+
+## 17.3. Acrescentando o overhead das máquinas virtuais
+
+Temos:
+
+- 12 VMs com 8 vCPUs e 32 GiB.
+- 6 VMs com 4 vCPUs e 16 GiB.
+
+Considerando um dispositivo gráfico virtual em cada VM e nenhum dispositivo adicional:
+
+| Perfil | Quantidade | Overhead unitário | Overhead total |
+|---|---:|---:|---:|
+| 8 vCPU / 32 GiB | 12 | 363,54 MiB | 4.362,43 MiB |
+| 4 vCPU / 16 GiB | 6 | 298,77 MiB | 1.792,61 MiB |
+| **Total** | **18** | | **6.155,04 MiB** |
+
+Equivalente a aproximadamente:
+
+```text
+6,01 GiB de overhead das VMs
+```
+
+O consumo estimado passa a ser:
+
+\[
+480 + 6{,}01 = 486{,}01\ GiB
+\]
+
+---
+
+## 17.4. Acrescentando os Hosted Control Planes
+
+Utilizando o orçamento hipotético definido anteriormente:
+
+| Camada | CPU | Memória |
+|---|---:|---:|
+| VMs workers | 120 vCPUs | 480 GiB |
+| Overhead das VMs | Dependente da configuração | 6,01 GiB |
+| Hosted Control Planes | 26 cores reservados | 104 GiB |
+| Overhead da infraestrutura de virtualização | 16 cores | 4,68 GiB |
+| **Subtotal de planejamento** | **162 unidades de CPU sob hipótese 1:1** | **594,69 GiB** |
+
+Esse subtotal ainda não contempla completamente:
+
+- Recursos básicos do Management Cluster.
+- MCE e demais Operators.
+- Monitoramento adicional.
+- Logging.
+- Ingress e serviços complementares.
+- Soluções de armazenamento hiperconvergente.
+- Reservas para manutenção.
+- Crescimento futuro.
+- Capacidade para recuperação após falhas.
+
+Os componentes acima devem ser contabilizados conforme sua localização física, evitando somar novamente recursos já incluídos nos orçamentos de infraestrutura e virtualização.
+
+---
+
+# 18. Dimensionamento considerando crescimento e N+1
+
+Agora vamos dimensionar especificamente o conjunto de servidores que executará as VMs.
+
+Para esse exercício, adotaremos as seguintes premissas de engenharia:
+
+| Premissa | Valor |
+|---|---:|
+| Servidores de virtualização | 6 |
+| Tolerância planejada | Perda de 1 servidor |
+| Crescimento previsto das VMs | 30% |
+| Política conservadora de CPU | 1:1 em cores físicos para planejamento |
+| Reserva adicional por host para sistema e componentes locais | 4 cores e 16 GiB |
+| Overhead documentado de CPU do OpenShift Virtualization | 2 cores por host |
+| Overhead documentado de memória do OpenShift Virtualization | 360 MiB por host |
+
+As reservas de quatro cores e 16 GiB para o sistema são hipóteses adicionais do exercício e precisam ser ajustadas após medições.
+
+---
+
+## 18.1. CPU necessária
+
+Demanda atual das VMs:
+
+\[
+120\ vCPUs
+\]
+
+Com crescimento de 30%:
+
+\[
+120 \times 1{,}30 = 156
+\]
+
+Após a perda de um servidor, restarão cinco hosts.
+
+Distribuindo a capacidade:
+
+\[
+\frac{156}{5} = 31{,}2
+\]
+
+Somando os recursos administrativos por servidor:
+
+\[
+31{,}2 + 4 + 2 = 37{,}2
+\]
+
+Portanto, o requisito matemático médio seria de aproximadamente 38 cores físicos por host.
+
+Esse cálculo ainda precisa considerar o encaixe das VMs individuais.
+
+Como nossos perfis possuem quatro ou oito vCPUs, escolher um servidor com 40 cores físicos deixaria uma margem pequena para determinados cenários de distribuição.
+
+Uma configuração com 48 cores físicos por servidor oferece maior flexibilidade para esse exercício.
+
+---
+
+## 18.2. Memória necessária
+
+Demanda atual das VMs incluindo overhead:
+
+\[
+486{,}01\ GiB
+\]
+
+Com crescimento de 30%:
+
+\[
+486{,}01 \times 1{,}30 = 631{,}81\ GiB
+\]
+
+Distribuição entre cinco servidores:
+
+\[
+\frac{631{,}81}{5} = 126{,}36\ GiB
+\]
+
+Acrescentando a reserva administrativa de 16 GiB e o overhead de 360 MiB:
+
+\[
+126{,}36 + 16 + 0{,}352 = 142{,}71\ GiB
+\]
+
+Nesse exercício, aproximadamente 143 GiB por servidor atendem ao cálculo médio de capacidade.
+
+Escolher servidores com 256 GiB oferece espaço adicional para crescimento, restrições de distribuição e evolução dos perfis de VMs.
+
+---
+
+## 18.3. Configuração proposta para os workers físicos
+
+| Recurso | Configuração por servidor |
+|---|---:|
+| Quantidade de servidores | 6 |
+| Cores físicos | 48 |
+| Memória RAM | 256 GiB |
+| Disco local para RHCOS | 2 SSDs de 480 GB, com redundância |
+| Rede principal | 2 interfaces de 25 GbE |
+| Rede adicional | 2 interfaces de 25 GbE |
+| BMC | Dedicado |
+| Fontes | Redundantes |
+
+Essa é uma configuração inicial de referência para o exercício com storage externo.
+
+A adoção de armazenamento hiperconvergente exigirá acrescentar os recursos necessários à solução de storage.
+
+---
+
+## 18.4. Validando a capacidade N+1
+
+### Capacidade normal
+
+| Recurso | Capacidade |
+|---|---:|
+| Cores físicos | 288 |
+| Memória | 1.536 GiB |
+
+### Capacidade após perda de um servidor
+
+| Recurso | Capacidade |
+|---|---:|
+| Cores físicos | 240 |
+| Memória | 1.280 GiB |
+
+### Capacidade estimada utilizável pelas VMs após reservas locais
+
+CPU:
+
+\[
+240 - (5 \times 6) = 210\ cores
+\]
+
+Memória:
+
+\[
+1280 - (5 \times 16{,}352) = 1198{,}24\ GiB
+\]
+
+### Comparação com a demanda planejada
+
+| Recurso | Disponível após falha | Demanda com crescimento | Margem |
+|---|---:|---:|---:|
+| CPU | 210 cores | 156 | 54 cores |
+| Memória | 1.198,24 GiB | 631,81 GiB | 566,43 GiB |
+
+Nesse exemplo, a CPU é o recurso que se aproxima primeiro do limite de capacidade.
+
+A disponibilidade de memória isoladamente não permitiria concluir que novos Hosted Clusters podem ser adicionados com segurança.
+
+---
+
+# 19. Como calcular a quantidade máxima de VMs por servidor
+
+Podemos utilizar um cálculo inicial baseado no recurso mais restritivo.
+
+Considere o servidor proposto:
+
+```text
+48 cores físicos
+256 GiB de memória
+```
+
+Descontando as reservas do exercício:
+
+```text
+CPU disponível: 42 cores
+RAM disponível: aproximadamente 239,65 GiB
+```
+
+## 19.1. VMs de produção
+
+Cada VM possui:
+
+```text
+8 vCPUs
+32,355 GiB incluindo overhead
+```
+
+### Limite calculado por CPU
+
+\[
+\left\lfloor \frac{42}{8} \right\rfloor = 5
+\]
+
+### Limite calculado por memória
+
+\[
+\left\lfloor \frac{239{,}65}{32{,}355} \right\rfloor = 7
+\]
+
+### Limite inicial
+
+\[
+VMsPorHost = \min(5,7)=5
+\]
+
+Nesse modelo, o servidor poderia acomodar cinco VMs desse perfil sob a política conservadora de CPU.
+
+## 19.2. Comparação de perfis
+
+| Perfil | Limite por CPU | Limite por memória | Limite inicial por host |
+|---|---:|---:|---:|
+| 4 vCPU / 16 GiB | 10 | 14 | 10 |
+| 8 vCPU / 32 GiB | 5 | 7 | 5 |
+| 16 vCPU / 64 GiB | 2 | 3 | 2 |
+| 16 vCPU / 128 GiB | 2 | 1 | 1 |
+
+Esses números representam limites aritméticos preliminares.
+
+O posicionamento real poderá ser restringido por:
+
+- Afinidade e antiafinidade.
+- Compatibilidade de CPU.
+- Disponibilidade de dispositivos.
+- NUMA.
+- Políticas de distribuição.
+- Recursos solicitados pelos pods.
+- Capacidade de armazenamento e rede.
+- Necessidade de Live Migration.
+
+## 19.3. Quantidade de VMs com tolerância N+1
+
+Se utilizarmos exclusivamente o perfil de produção com cinco VMs por host:
+
+```text
+6 servidores × 5 VMs = 30 VMs
+```
+
+Para preservar a capacidade de perder um servidor:
+
+```text
+5 servidores × 5 VMs = 25 VMs
+```
+
+Portanto, o limite preliminar de planejamento seria de 25 VMs desse perfil.
+
+O resultado não constitui o limite oficial do OpenShift Virtualization. É consequência das premissas de hardware e capacidade adotadas neste exercício.
+
+---
+
+# 20. N+1 versus perda de um rack completo
+
+O planejamento de N+1 pode ser insuficiente quando o domínio de falha envolve mais de um servidor.
+
+Considere os seis servidores distribuídos entre três racks.
+
+| Rack | Servidores |
+|---|---|
+| Rack 01 | BM-01 e BM-02 |
+| Rack 02 | BM-03 e BM-04 |
+| Rack 03 | BM-05 e BM-06 |
+
+```mermaid
+flowchart TB
+
+    subgraph R1["Rack 01"]
+        H1["BM-01"]
+        H2["BM-02"]
+    end
+
+    subgraph R2["Rack 02"]
+        H3["BM-03"]
+        H4["BM-04"]
+    end
+
+    subgraph R3["Rack 03"]
+        H5["BM-05"]
+        H6["BM-06"]
+    end
+
+    FAILURE["Falha elétrica do Rack 01"] --> R1
+
+    style R1 fill:#ffcdd2,stroke:#c62828,color:#111
+```
+
+A perda de um rack representa a indisponibilidade de dois servidores.
+
+Restariam quatro hosts.
+
+### Capacidade de CPU após reservas
+
+\[
+4 \times (48-6)=168\ cores
+\]
+
+### Capacidade de memória após reservas
+
+\[
+4 \times (256-16{,}352)=958{,}59\ GiB
+\]
+
+Comparando com a demanda projetada:
+
+| Recurso | Disponível após perda do rack | Demanda com crescimento |
+|---|---:|---:|
+| CPU | 168 cores | 156 |
+| Memória | 958,59 GiB | 631,81 GiB |
+
+O cálculo agregado indica 12 cores de margem.
+
+Entretanto, ainda precisamos verificar se o conjunto de VMs pode ser distribuído individualmente entre os quatro servidores e se as demais dependências físicas sobreviverão à falha.
+
+> **O projeto deve ser dimensionado pelo maior domínio de falha que a organização pretende suportar. Se a exigência for sobreviver à perda de um rack inteiro, validar somente N+1 será insuficiente.**
+
+---
+
+# 21. Dimensionamento da camada de infraestrutura e HCP
+
+Agora precisamos dimensionar os servidores destinados aos componentes de infraestrutura.
+
+Voltando ao nosso orçamento inicial:
+
+| Consumidor | CPU | Memória |
+|---|---:|---:|
+| Quatro Hosted Control Planes | 26 cores | 104 GiB |
+| Overhead compartilhado de virtualização | 4 cores | Aproximadamente 2,57 GiB |
+| Demais serviços compartilhados — hipótese | 12 cores | 48 GiB |
+| **Total estimado** | **42 cores** | **154,57 GiB** |
+
+O overhead de memória de infraestrutura corresponde aos três nodes de 150 MiB mais os 2.179 MiB distribuídos.
+
+Aplicando crescimento de 30% ao conjunto dos Hosted Control Planes e dos demais serviços compartilhados:
+
+### CPU
+
+\[
+(26 + 12)\times1{,}30 + 4 = 53{,}4\ cores
+\]
+
+### Memória
+
+\[
+(104 + 48)\times1{,}30 + 2{,}57 = 200{,}17\ GiB
+\]
+
+Com três servidores e tolerância à perda de um:
+
+\[
+\frac{53{,}4}{2}=26{,}7\ cores
+\]
+
+\[
+\frac{200{,}17}{2}=100{,}085\ GiB
+\]
+
+Uma configuração inicial a ser avaliada seria:
+
+| Recurso | Configuração proposta por servidor |
+|---|---|
+| Quantidade | 3 |
+| CPU | 32 cores físicos |
+| RAM | 192 GiB |
+| Armazenamento local | SSD ou NVMe redundante |
+| Rede | Interfaces redundantes de alta velocidade |
+| BMC | Dedicado |
+
+Nesse exemplo, os dois servidores restantes após uma falha forneceriam 64 cores físicos e 384 GiB de memória bruta.
+
+A margem de CPU antes das reservas locais seria de aproximadamente 10,6 cores no conjunto. Precisamos validar os recursos efetivamente alocáveis e o comportamento de distribuição dos pods antes de considerar o desenho aprovado.
+
+---
+
+# 22. Arquitetura de hardware consolidada
+
+Com base nas premissas anteriores, chegamos à seguinte proposta preliminar.
+
+## 22.1. Configuração de referência
+
+| Recurso | Masters | Infra/HCP | Virtualização |
+|---|---:|---:|---:|
+| Quantidade | 3 | 3 | 6 |
+| Cores físicos por servidor | 16 | 32 | 48 |
+| RAM por servidor | 128 GiB | 192 GiB | 256 GiB |
+| Discos locais | 2 × 480 GB | 2 × 480 GB | 2 × 480 GB |
+| Rede principal | 2 × 25 GbE | 2 × 25 GbE | 2 × 25 GbE |
+| Rede adicional | Conforme projeto | Conforme projeto | 2 × 25 GbE |
+| BMC | Sim | Sim | Sim |
+| Fontes redundantes | Sim | Sim | Sim |
+
+## 22.2. Capacidade física total
+
+| Perfil | Servidores | Cores físicos | Memória RAM |
+|---|---:|---:|---:|
+| Control Plane | 3 | 48 | 384 GiB |
+| Infraestrutura | 3 | 96 | 576 GiB |
+| Virtualização | 6 | 288 | 1.536 GiB |
+| **Total** | **12** | **432** | **2.496 GiB** |
+
+Equivalente a aproximadamente:
+
+```text
+432 cores físicos
+2,44 TiB de memória RAM
+```
+
+### Armazenamento compartilhado do exercício
+
+```text
+Capacidade lógica estimada: 35,55 TiB
+```
+
+O exemplo assume utilização de armazenamento externo. A infraestrutura de armazenamento, a máquina de provisionamento, os equipamentos de rede e a infraestrutura de backup não estão incluídos na quantidade de 12 servidores.
+
+### Distribuição arquitetural
+
+```mermaid
+flowchart TB
+
+    subgraph R1["Rack 01"]
+
+        M1["Master 01<br/>16 cores / 128 GiB"]
+
+        I1["Infra 01<br/>32 cores / 192 GiB"]
+
+        W1["Virt 01<br/>48 cores / 256 GiB"]
+
+        W2["Virt 02<br/>48 cores / 256 GiB"]
+
+    end
+
+    subgraph R2["Rack 02"]
+
+        M2["Master 02<br/>16 cores / 128 GiB"]
+
+        I2["Infra 02<br/>32 cores / 192 GiB"]
+
+        W3["Virt 03<br/>48 cores / 256 GiB"]
+
+        W4["Virt 04<br/>48 cores / 256 GiB"]
+
+    end
+
+    subgraph R3["Rack 03"]
+
+        M3["Master 03<br/>16 cores / 128 GiB"]
+
+        I3["Infra 03<br/>32 cores / 192 GiB"]
+
+        W5["Virt 05<br/>48 cores / 256 GiB"]
+
+        W6["Virt 06<br/>48 cores / 256 GiB"]
+
+    end
+
+    STORAGE["Storage compartilhado<br/>35,55 TiB lógicos no exemplo"]
+
+    NETWORK["Rede redundante"]
+
+    R1 --> STORAGE
+    R2 --> STORAGE
+    R3 --> STORAGE
+
+    R1 --> NETWORK
+    R2 --> NETWORK
+    R3 --> NETWORK
+
+    style R1 fill:#e3f2fd,stroke:#1565c0,color:#111
+    style R2 fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style R3 fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+Essa arquitetura foi calculada para um cenário hipotético de quatro Hosted Clusters e 18 workers iniciais, considerando margem de crescimento.
+
+Ela não deve ser interpretada como a quantidade mínima de servidores necessária para instalar a solução.
+
+---
+
+# 23. Alternativas de topologia física
+
+Dependendo do orçamento e da quantidade de Hosted Clusters, poderemos trabalhar com outras arquiteturas.
+
+## 23.1. Modelo A — Laboratório
+
+| Perfil | Quantidade |
+|---|---:|
+| Masters | 3 |
+| Workers compartilhados | 3 |
+| **Total** | **6 servidores** |
+
+Nesse ambiente, os workers físicos permitem compartilhar:
+
+- Componentes de infraestrutura.
+- Hosted Control Planes.
+- OpenShift Virtualization.
+- VMs workers.
+
+```mermaid
+flowchart TB
+
+    CP["3 Masters"]
+
+    subgraph WORKERS["3 Workers físicos compartilhados"]
+
+        HCP["Hosted Control Planes"]
+
+        INFRA["Serviços compartilhados"]
+
+        VIRT["VMs KubeVirt"]
+
+    end
+
+    CP --> WORKERS
+```
+
+### Aplicabilidade
+
+- Laboratórios.
+- Provas de conceito.
+- Desenvolvimento.
+- Estudos de arquitetura.
+- Validação de procedimentos.
+
+A capacidade dos servidores precisa ser suficiente para todas as funções compartilhadas.
+
+---
+
+## 23.2. Modelo B — Produção com infraestrutura compartilhada
+
+| Perfil | Quantidade |
+|---|---:|
+| Masters | 3 |
+| Workers compartilhados | 6 |
+| **Total** | **9 servidores** |
+
+```mermaid
+flowchart TB
+
+    CP["3 Masters"]
+
+    subgraph WORKERS["6 Workers físicos"]
+
+        HCP["Hosted Control Planes"]
+
+        INFRA["Ingress, Monitoring e Operators"]
+
+        VIRT["OpenShift Virtualization"]
+
+        VM["Workers virtuais"]
+
+        VIRT --> VM
+
+    end
+
+    CP --> WORKERS
+```
+
+### Vantagens
+
+- Menor quantidade inicial de servidores.
+- Maior compartilhamento de capacidade.
+- Flexibilidade na distribuição de workloads.
+- Possibilidade de expansão horizontal.
+
+### Cuidados
+
+- Competição por CPU e memória.
+- Distribuição dos control planes hospedados.
+- Impacto combinado de manutenção e falhas.
+- Necessidade de reservas adequadas.
+
+O hardware precisará ser redimensionado para absorver também os recursos da camada de infraestrutura.
+
+---
+
+## 23.3. Modelo C — Produção com funções segregadas
+
+| Perfil | Quantidade |
+|---|---:|
+| Masters | 3 |
+| Infraestrutura/HCP | 3 |
+| Virtualização | 6 |
+| **Total** | **12 servidores** |
+
+Esse foi o modelo utilizado no cálculo principal da aula.
+
+### Vantagens
+
+- Maior previsibilidade de capacidade.
+- Separação dos recursos de infraestrutura.
+- Organização dos domínios de manutenção.
+- Expansão independente dos grupos.
+- Melhor identificação dos consumidores de recursos.
+
+### Cuidados
+
+- Cada grupo precisa manter capacidade de recuperação própria.
+- A distribuição dos pods deve ser configurada e validada.
+- Recursos ociosos em um grupo podem não estar imediatamente disponíveis para outro.
+- Maior custo inicial.
+
+A escolha entre as topologias precisa considerar as metas de disponibilidade e o perfil real de utilização.
+
+---
+
+# 24. Como acompanhar o dimensionamento depois da instalação
+
+O dimensionamento realizado antes da compra representa uma estimativa inicial.
+
+Na operação, precisaremos validar três conceitos distintos:
+
+- Capacidade física.
+- Capacidade alocável.
+- Consumo efetivo.
+
+## 24.1. Consultando capacidade e recursos alocáveis
+
+```bash
+oc --context=mgmt-01 get nodes \
+  -o custom-columns='NODE:.metadata.name,CPU:.status.capacity.cpu,CPU-ALLOCATABLE:.status.allocatable.cpu,RAM:.status.capacity.memory,RAM-ALLOCATABLE:.status.allocatable.memory'
+```
+
+O objetivo é comparar os recursos físicos identificados pelo cluster com os recursos alocáveis aos workloads.
+
+Exemplo hipotético com SMT desabilitado:
+
+```text
+NODE           CPU   CPU-ALLOCATABLE   RAM           RAM-ALLOCATABLE
+bm-worker-01   48    46500m            268435456Ki   258000000Ki
+bm-worker-02   48    46500m            268435456Ki   258000000Ki
+bm-worker-03   48    46500m            268435456Ki   258000000Ki
+```
+
+Os valores são ilustrativos.
+
+## 24.2. Consultando utilização atual
+
+```bash
+oc --context=mgmt-01 adm top nodes
+```
+
+Exemplo:
+
+```text
+NAME           CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+bm-worker-01   18400m       39%    128432Mi       51%
+bm-worker-02   20100m       43%    139450Mi       55%
+bm-worker-03   17200m       36%    119330Mi       47%
+```
+
+Esse comando fornece uma perspectiva do consumo observado.
+
+## 24.3. Analisando recursos já solicitados
+
+```bash
+oc --context=mgmt-01 describe node bm-worker-01
+```
+
+Procure a seção:
+
+```text
+Allocated resources:
+```
+
+O resultado apresenta informações relacionadas aos recursos solicitados e limites dos workloads posicionados naquele node.
+
+Precisamos comparar essa informação com a utilização efetiva.
+
+Considere:
+
+| Métrica | Estado do servidor |
+|---|---:|
+| CPU utilizada | 40% |
+| CPU solicitada | 95% |
+| Memória utilizada | 50% |
+| Memória solicitada | 90% |
+
+Embora o consumo atual seja relativamente baixo, a capacidade de receber novos workloads poderá estar comprometida pelos recursos já solicitados.
+
+Essa diferença é particularmente importante em ambientes que utilizam VMs de grande porte.
+
+---
+
+## 24.4. Identificando a distribuição das VMs
+
+```bash
+oc --context=mgmt-01 get vmi -A -o wide
+```
+
+```bash
+oc --context=mgmt-01 get pods -A -o wide \
+  | grep virt-launcher
+```
+
+Para examinar a distribuição de pods em um servidor específico:
+
+```bash
+oc --context=mgmt-01 get pods -A \
+  --field-selector spec.nodeName=bm-worker-01 \
+  -o wide
+```
+
+Essas consultas ajudam a correlacionar:
+
+- Capacidade alocável.
+- Quantidade de máquinas virtuais.
+- Distribuição dos Hosted Clusters.
+- Concentração de workloads.
+- Impacto potencial de uma falha física.
+
+---
+
+# 25. Indicadores que deverão ser monitorados em produção
+
+O acompanhamento de capacidade deverá considerar as diferentes camadas da arquitetura.
+
+| Camada | Indicadores |
+|---|---|
+| Servidores físicos | CPU, memória, falhas de hardware e disponibilidade |
+| Management Cluster | API, etcd, recursos alocáveis e quantidade de objetos |
+| Infraestrutura | Consumo de Ingress, monitoramento e Operators |
+| Virtualização | Quantidade de VMs, consumo dos virt-launchers e migrabilidade |
+| Hosted Control Planes | CPU, memória, API, etcd e reconciliação |
+| Workers virtuais | Recursos alocáveis, consumo e condições dos nodes |
+| Storage | IOPS, throughput, latência e capacidade disponível |
+| Rede | Throughput, latência, erros e saturação |
+| Recuperação | Capacidade N+1, tempo de remediação e Live Migration |
+
+O objetivo é conseguir responder antecipadamente:
+
+- Quantos Hosted Clusters adicionais podemos criar?
+- Quantos workers adicionais podemos provisionar?
+- Ainda conseguimos retirar um servidor para manutenção?
+- Ainda conseguimos suportar a perda de um rack?
+- Qual servidor representa o maior impacto potencial?
+- Qual recurso será esgotado primeiro?
+- Qual camada precisa ser expandida?
+
+Essa visão transforma o dimensionamento em uma atividade contínua de gerenciamento de capacidade.
+
+---
+
+# 26. Checklist de planejamento antes da aquisição dos servidores
+
+## 26.1. Processamento
+
+- [ ] Definir quantidade de sockets por servidor.
+- [ ] Definir quantidade de cores físicos.
+- [ ] Definir utilização de SMT.
+- [ ] Validar compatibilidade da arquitetura de CPU.
+- [ ] Validar os recursos de virtualização exigidos.
+- [ ] Planejar compatibilidade de CPU para Live Migration.
+- [ ] Identificar workloads que exigem CPU dedicada.
+- [ ] Definir política de overcommit.
+- [ ] Verificar impacto de NUMA e dispositivos dedicados.
+
+## 26.2. Memória
+
+- [ ] Inventariar memória solicitada pelas VMs.
+- [ ] Calcular overhead individual das VMs.
+- [ ] Acrescentar overhead de OpenShift Virtualization.
+- [ ] Reservar memória para o Management Cluster.
+- [ ] Reservar memória para Hosted Control Planes.
+- [ ] Considerar memória para armazenamento hiperconvergente.
+- [ ] Planejar crescimento.
+- [ ] Validar N+1 e demais domínios de falha.
+
+## 26.3. Armazenamento
+
+- [ ] Definir discos locais dos servidores.
+- [ ] Validar latência do etcd.
+- [ ] Definir StorageClasses para control planes hospedados.
+- [ ] Definir StorageClasses para discos das VMs.
+- [ ] Validar suporte a RWX.
+- [ ] Validar integração com KubeVirt CSI.
+- [ ] Calcular capacidade lógica e física.
+- [ ] Planejar snapshots e backups.
+- [ ] Dimensionar IOPS e throughput.
+- [ ] Considerar reconstrução e falhas do backend.
+
+## 26.4. Rede
+
+- [ ] Definir quantidade e velocidade das NICs.
+- [ ] Planejar redundância física.
+- [ ] Planejar switches e caminhos alternativos.
+- [ ] Definir VLANs.
+- [ ] Planejar bonds.
+- [ ] Definir MTU.
+- [ ] Planejar rede de provisioning.
+- [ ] Planejar rede baremetal.
+- [ ] Planejar rede de armazenamento.
+- [ ] Dimensionar tráfego de Live Migration.
+- [ ] Planejar acesso à rede BMC.
+
+## 26.5. Gerenciamento físico
+
+- [ ] Validar modelos de BMC.
+- [ ] Validar firmware.
+- [ ] Validar Redfish Virtual Media.
+- [ ] Registrar endereços MAC.
+- [ ] Registrar endereços IP dos BMCs.
+- [ ] Validar conectividade dos mecanismos de fencing.
+- [ ] Planejar inventário e gerenciamento de credenciais.
+- [ ] Validar compatibilidade das controladoras de discos.
+- [ ] Confirmar requisitos específicos do provisioner.
+
+## 26.6. Disponibilidade
+
+- [ ] Distribuir os três masters entre domínios independentes.
+- [ ] Garantir capacidade de recuperação das VMs.
+- [ ] Planejar Node Health Check.
+- [ ] Selecionar o mecanismo de remediação.
+- [ ] Validar os requisitos de Live Migration.
+- [ ] Planejar distribuição das VMs dos NodePools.
+- [ ] Avaliar perda de um servidor.
+- [ ] Avaliar perda de um rack.
+- [ ] Avaliar falha de armazenamento.
+- [ ] Avaliar falha de rede.
+- [ ] Definir objetivos de recuperação RTO e RPO.
+
+---
+
+# 27. Conclusões para o projeto de infraestrutura
+
+O dimensionamento de um Management Cluster bare metal com OpenShift Virtualization e Hosted Control Planes precisa considerar sete grandes componentes de capacidade.
+
+\[
+\begin{aligned}
+CapacidadeTotal =\;& OpenShift \\
+&+ Virtualização \\
+&+ HostedControlPlanes \\
+&+ MáquinasVirtuais \\
+&+ ServiçosCompartilhados \\
+&+ Crescimento \\
+&+ Contingência
+\end{aligned}
+\]
+
+Para o cenário estudado nesta aula, construímos uma proposta inicial de infraestrutura composta por:
+
+| Componente | Dimensionamento de referência |
+|---|---|
+| Masters | 3 servidores |
+| Infraestrutura/HCP | 3 servidores |
+| Virtualização | 6 servidores |
+| Cores físicos totais | 432 |
+| Memória RAM total | 2.496 GiB |
+| Hosted Clusters iniciais | 4 |
+| Workers virtuais iniciais | 18 |
+| vCPUs configuradas nos workers | 120 |
+| RAM configurada nos workers | 480 GiB |
+| Overhead estimado das VMs | 6,01 GiB |
+| Armazenamento compartilhado lógico | 35,55 TiB |
+| Crescimento considerado | 30% |
+| Contingência calculada | N+1, com avaliação adicional da perda de um rack |
+
+Os valores representam um exercício de planejamento com armazenamento externo e pressupostos conservadores. Ainda precisam de validação por testes de carga, compatibilidade de hardware e medições dos Hosted Control Planes.
+
+O principal aprendizado desta aula é que **a capacidade útil de uma plataforma de produção deve ser calculada considerando os recursos que permanecerão disponíveis quando ela estiver degradada**.
+
+Um ambiente capaz de executar todas as VMs em condições normais, mas incapaz de absorver a indisponibilidade de um único servidor físico, possui uma limitação operacional que precisa ser resolvida antes de receber workloads críticos.
+
+---
+
+# 28. Referências oficiais consultadas
+
+## Red Hat OpenShift Container Platform 4.22
+
+| Assunto | Documentação oficial |
+|---|---|
+| Pré-requisitos de instalação IPI bare metal | [Verify bare metal IPI prerequisites](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-verify_bare_metal_ipi_prerequisites_intro_verify_bare_metal_ipi_prerequisites) |
+| Requisitos mínimos gerais de CPU, memória e disco | [Minimum resource requirements for cluster installation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_minimum_resource_requirements_install_on_any_platform_upi) |
+| Quantidade de máquinas para instalação bare metal | [Required machines for cluster installation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_machine_requirements_installing_bare_metal) |
+| Requisitos de instalação para virtualização | [Bare-metal cluster installation requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_prepare_to_install_on_bare_metal) |
+| Alta disponibilidade da virtualização | [High availability requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_ha_prepare_to_install_on_bare_metal) |
+| Requisitos de Live Migration | [Live migration requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_lm_verify_bare_metal_ipi_prerequisites) |
+| Dimensionamento do control plane | [Control plane node sizing](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-master_node_sizing_2) |
+| Planejamento da infraestrutura de control plane | [Size control plane infrastructure](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-size_control_plane_infrastructure_con) |
+| Desempenho do etcd | [Factors that affect etcd performance](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-understand_etcd_performance) |
+| Requisitos de HCP sobre KubeVirt | [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs) |
+| Implantação de Hosted Control Planes | [Deploying hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro) |
+| Matriz de suporte do HyperShift e MCE | [Support matrix for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/discover-hcp_support_matrix) |
+| Armazenamento de Hosted Clusters | [Storage for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2) |
+| Mobilidade das VMs dos NodePools | [Live migration for compute nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_live_migration) |
+| Distribuição das VMs entre servidores | [Spreading node pool VMs by using topologySpreadConstraint](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_topology_spread_constraint) |
+| Impacto das falhas do Management Cluster | [Impact of the failed management cluster component](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-hcp_mgmt_component_loss_impact_2) |
+
+## Red Hat OpenShift Virtualization 4.22
+
+| Assunto | Documentação oficial |
+|---|---|
+| Fórmulas de dimensionamento de CPU, memória e armazenamento | [Physical resource overhead requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cluster_resource_requirements) |
+| Compatibilidade de CPU em ambientes homogêneos | [Host-model CPU for homogeneous clusters](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_about_host_model) |
+| Compatibilidade de CPU em ambientes heterogêneos | [Named CPU models for heterogeneous clusters](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_about_named_cpu_models) |
+| Proteção e recuperação das VMs | [Node health monitoring for protection of virtual machines](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_recommended_node_practices) |
+| Estratégias de remediação e fencing | [Node remediation strategies for OpenShift Virtualization](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_node_remediation_strategies) |
+| Componentes da virtualização | [OpenShift Virtualization Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator) |
+
+---
+
