@@ -20392,3 +20392,3599 @@ Com essas definições, já possuímos uma visão mais completa das dependência
 | Implantação posterior de HCP sobre KubeVirt | [Deploying hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro) |
 
 ---
+
+# Fase 2 — Bare Metal e instalação do Management Cluster
+
+## Aula 5 — Elaboração do install-config.yaml para IPI Bare Metal com Redfish Virtual Media, IPs estáticos e bonds
+
+**Versão de referência — Red Hat OpenShift Container Platform 4.22**
+
+---
+
+# 1. Introdução
+
+Nas aulas anteriores, estudamos os principais elementos necessários para instalar um Management Cluster OpenShift sobre servidores físicos:
+
+- Dimensionamento de hardware.
+- Arquitetura IPI Bare Metal.
+- Provisioner e Bootstrap VM.
+- Ironic e Bare Metal Operator.
+- Redfish, Virtual Media e IPMI.
+- Provisioning Network e Baremetal Network.
+- VLANs, bonds e MTU.
+- DNS, DHCP, API VIP e Ingress VIP.
+- Balanceamento dos serviços de infraestrutura.
+
+Agora vamos reunir esses conhecimentos em um dos principais artefatos da implantação do OpenShift:
+
+```text
+install-config.yaml
+```
+
+Para quem já possui experiência com IPI no VMware, a estrutura geral desse arquivo será familiar.
+
+Entretanto, a seção `platform.baremetal` introduz responsabilidades que anteriormente estavam associadas ao gerenciamento da infraestrutura VMware.
+
+Precisaremos informar ao instalador:
+
+- Quais servidores físicos serão utilizados.
+- Como acessar seus BMCs.
+- Qual mecanismo de inicialização será utilizado.
+- Qual interface de rede identifica cada servidor.
+- Em qual disco instalar o RHCOS.
+- Quais endereços IP serão configurados.
+- Como criar os bonds das interfaces físicas.
+- Como configurar a Bootstrap VM sem DHCP.
+- Quais certificados serão utilizados para estabelecer confiança com os BMCs.
+- Quais VIPs serão disponibilizados pelo Management Cluster.
+
+O objetivo desta aula é que você consiga construir, interpretar, revisar e diagnosticar um `install-config.yaml` para essa arquitetura.
+
+> **Atenção:** os exemplos desta aula utilizam endereços, interfaces, identificadores de discos e credenciais fictícios. O modelo consolidado precisa ser validado com o inventário físico e com o instalador da release efetivamente utilizada antes de qualquer provisionamento.
+
+---
+
+# 2. Arquitetura que vamos implementar
+
+Para facilitar o aprendizado, utilizaremos uma instalação inicial com seis servidores físicos.
+
+Posteriormente, poderemos expandir essa infraestrutura para o modelo de 12 servidores estudado na Aula 1.
+
+## 2.1. Características do ambiente
+
+| Componente | Configuração |
+|---|---|
+| Nome do cluster | `mgmt-01` |
+| Domínio base | `example.com` |
+| Domínio completo | `mgmt-01.example.com` |
+| Plataforma | IPI Bare Metal |
+| OpenShift | 4.22 |
+| Arquitetura | amd64 |
+| Fabricante utilizado no exemplo | Dell |
+| Gerenciamento físico | iDRAC |
+| Método de boot | Redfish Virtual Media |
+| Provisioning Network | Disabled |
+| DHCP | Não utilizado |
+| Endereçamento | IPv4 estático |
+| Network plugin | OVN-Kubernetes |
+| Bond principal | `bond0` |
+| Modo de bonding | `active-backup` |
+| MTU física | 1500 |
+| Masters | 3 |
+| Workers | 3 |
+| Balanceamento inicial | Padrão do IPI |
+| Storage das futuras VMs | Compartilhado, a definir posteriormente |
+
+O objetivo dessa configuração é estabelecer um Management Cluster preparado para receber:
+
+- OpenShift Virtualization.
+- Multicluster Engine.
+- HyperShift.
+- MetalLB.
+- Hosted Control Planes.
+
+Esses componentes serão instalados em etapas posteriores.
+
+---
+
+## 2.2. Diagrama da infraestrutura
+
+```mermaid
+flowchart TB
+
+    subgraph CORP["Infraestrutura corporativa"]
+
+        DNS1["DNS 01<br/>192.168.10.2"]
+
+        DNS2["DNS 02<br/>192.168.10.3"]
+
+        NTP["NTP<br/>192.168.10.4"]
+
+        GW["Gateway<br/>192.168.10.1"]
+
+        REG["Registries"]
+
+    end
+
+    subgraph PROVISIONER["Provisioner — RHEL 9.8"]
+
+        INST["openshift-baremetal-install"]
+
+        CONFIG["install-config.yaml"]
+
+        BR["Bridge baremetal"]
+
+        BOOT["Bootstrap VM<br/>192.168.10.8"]
+
+        CONFIG --> INST
+        INST --> BOOT
+        BOOT --> BR
+
+    end
+
+    subgraph BM["Baremetal Network — VLAN 10"]
+
+        API["API VIP<br/>192.168.10.5"]
+
+        INGRESS["Ingress VIP<br/>192.168.10.6"]
+
+        subgraph MASTERS["Control Plane"]
+
+            M1["Master 01<br/>192.168.10.11"]
+
+            M2["Master 02<br/>192.168.10.12"]
+
+            M3["Master 03<br/>192.168.10.13"]
+
+        end
+
+        subgraph WORKERS["Workers físicos"]
+
+            W1["Worker 01<br/>192.168.10.31"]
+
+            W2["Worker 02<br/>192.168.10.32"]
+
+            W3["Worker 03<br/>192.168.10.33"]
+
+        end
+
+    end
+
+    subgraph OOB["BMC Network — VLAN 30"]
+
+        B1["iDRAC Master 01"]
+
+        B2["iDRAC Master 02"]
+
+        B3["iDRAC Master 03"]
+
+        B4["iDRAC Worker 01"]
+
+        B5["iDRAC Worker 02"]
+
+        B6["iDRAC Worker 03"]
+
+    end
+
+    CORP --> BM
+
+    BR --> BM
+
+    BOOT <-->|"Redfish e Virtual Media"| OOB
+
+    B1 --> M1
+    B2 --> M2
+    B3 --> M3
+    B4 --> W1
+    B5 --> W2
+    B6 --> W3
+
+    API --> MASTERS
+
+    INGRESS --> WORKERS
+
+    style BM fill:#e3f2fd,stroke:#1565c0,color:#111
+    style OOB fill:#fff3e0,stroke:#ef6c00,color:#111
+    style PROVISIONER fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+Observe que não existe uma rede exclusiva para PXE.
+
+Os servidores serão inicializados utilizando Virtual Media através de suas interfaces iDRAC.
+
+A rede operacional será configurada utilizando endereços estáticos declarados por meio do NMState.
+
+---
+
+# 3. Inventário físico antes de elaborar o YAML
+
+Uma instalação IPI Bare Metal começa pelo inventário dos equipamentos.
+
+No VMware, normalmente definimos parâmetros como datastore, template, resource pool e rede virtual.
+
+No Bare Metal, precisamos identificar precisamente cada equipamento que será provisionado.
+
+## 3.1. Endereçamento operacional
+
+| Servidor | Função | IP operacional | IP BMC |
+|---|---|---|---|
+| `master-01` | master | `192.168.10.11` | `192.168.100.11` |
+| `master-02` | master | `192.168.10.12` | `192.168.100.12` |
+| `master-03` | master | `192.168.10.13` | `192.168.100.13` |
+| `worker-01` | worker | `192.168.10.31` | `192.168.100.31` |
+| `worker-02` | worker | `192.168.10.32` | `192.168.100.32` |
+| `worker-03` | worker | `192.168.10.33` | `192.168.100.33` |
+
+## 3.2. Endereços administrativos
+
+| Componente | Endereço |
+|---|---|
+| Baremetal Network | `192.168.10.0/24` |
+| Gateway | `192.168.10.1` |
+| DNS 01 | `192.168.10.2` |
+| DNS 02 | `192.168.10.3` |
+| NTP | `192.168.10.4` |
+| API VIP | `192.168.10.5` |
+| Ingress VIP | `192.168.10.6` |
+| Provisioner | `192.168.10.7` |
+| Bootstrap VM | `192.168.10.8` |
+| Reserva adicional para provisionamento | `192.168.10.9–10` |
+| BMC Network | `192.168.100.0/24` |
+
+Os endereços `.9` e `.10` foram reservados preventivamente no plano de IPs. A documentação exige dois endereços disponíveis na rede baremetal para serviços de provisionamento quando a provisioning network está desabilitada. O mapeamento definitivo desses endereços deve ser conferido na configuração efetiva da instalação, evitando duplicidade com o endereço do bootstrap.
+
+---
+
+## 3.3. Inventário das interfaces físicas
+
+Para o exemplo, cada servidor terá duas interfaces de rede operacional.
+
+| Servidor | Interface | Endereço MAC |
+|---|---|---|
+| Master 01 | `eno1` | `00:11:22:33:11:01` |
+| Master 01 | `eno2` | `00:11:22:33:11:02` |
+| Master 02 | `eno1` | `00:11:22:33:12:01` |
+| Master 02 | `eno2` | `00:11:22:33:12:02` |
+| Master 03 | `eno1` | `00:11:22:33:13:01` |
+| Master 03 | `eno2` | `00:11:22:33:13:02` |
+| Worker 01 | `eno1` | `00:11:22:33:31:01` |
+| Worker 01 | `eno2` | `00:11:22:33:31:02` |
+| Worker 02 | `eno1` | `00:11:22:33:32:01` |
+| Worker 02 | `eno2` | `00:11:22:33:32:02` |
+| Worker 03 | `eno1` | `00:11:22:33:33:01` |
+| Worker 03 | `eno2` | `00:11:22:33:33:02` |
+
+No nosso modelo:
+
+```text
+eno1 ─┐
+      ├── bond0 ── Endereço IP operacional
+eno2 ─┘
+```
+
+A interface `eno1` será utilizada como referência de `bootMACAddress`.
+
+Essa associação é uma premissa do laboratório. No ambiente real, deverá ser confirmada pela identificação física das interfaces durante a instalação.
+
+---
+
+## 3.4. Inventário dos discos
+
+A identificação do disco de instalação é uma das informações mais críticas do projeto.
+
+Exemplo:
+
+| Servidor | Identificador WWN do disco de sistema |
+|---|---|
+| Master 01 | `0x64cd98f04fde100024684cf3034da501` |
+| Master 02 | `0x64cd98f04fde100024684cf3034da502` |
+| Master 03 | `0x64cd98f04fde100024684cf3034da503` |
+| Worker 01 | `0x64cd98f04fde100024684cf3034da511` |
+| Worker 02 | `0x64cd98f04fde100024684cf3034da512` |
+| Worker 03 | `0x64cd98f04fde100024684cf3034da513` |
+
+Esses valores são fictícios.
+
+> **Alerta crítico:** um erro no inventário dos discos pode ocasionar a instalação do RHCOS em um dispositivo incorreto ou a perda de dados. O processo de provisionamento também contempla operações de limpeza dos discos. A validação precisa ocorrer antes de iniciar o deployment.
+
+---
+
+# 4. Estrutura geral do install-config.yaml
+
+O arquivo pode ser dividido em oito grandes blocos.
+
+```yaml
+apiVersion:
+
+baseDomain:
+
+metadata:
+
+networking:
+
+controlPlane:
+
+compute:
+
+platform:
+
+pullSecret:
+
+sshKey:
+```
+
+Alguns blocos possuem diversos níveis de configuração.
+
+```mermaid
+flowchart TB
+
+    FILE["install-config.yaml"]
+
+    FILE --> ID["Identidade do cluster"]
+
+    FILE --> NETWORK["Networking"]
+
+    FILE --> CP["Control Plane"]
+
+    FILE --> COMPUTE["Compute"]
+
+    FILE --> PLATFORM["Platform Baremetal"]
+
+    FILE --> AUTH["Autenticação"]
+
+    PLATFORM --> VIP["API e Ingress VIPs"]
+
+    PLATFORM --> PROV["Provisioning Network"]
+
+    PLATFORM --> BOOT["Bootstrap Static Network"]
+
+    PLATFORM --> CA["BMC CA"]
+
+    PLATFORM --> HOSTS["Inventário de Hosts"]
+
+    HOSTS --> BMC["Redfish / iDRAC"]
+
+    HOSTS --> MAC["bootMACAddress"]
+
+    HOSTS --> DISK["rootDeviceHints"]
+
+    HOSTS --> NM["networkConfig"]
+
+    NM --> BOND["Bonds"]
+
+    NM --> IP["IPs estáticos"]
+
+    NM --> DNS["DNS"]
+
+    NM --> ROUTES["Rotas"]
+```
+
+📖 [Configuring the install-config.yaml file — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_the_install_config_file_install_a_bare_metal_ipi_cluster)
+
+📖 [Additional installation configuration parameters — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 5. Identidade do cluster
+
+O primeiro bloco define a identidade administrativa do cluster.
+
+```yaml
+apiVersion: v1
+
+baseDomain: example.com
+
+metadata:
+  name: mgmt-01
+```
+
+## 5.1. apiVersion
+
+```yaml
+apiVersion: v1
+```
+
+Identifica a versão da estrutura de configuração utilizada pelo instalador.
+
+Esse arquivo será interpretado pelo programa de instalação.
+
+Embora utilize YAML e uma estrutura semelhante à dos objetos Kubernetes, o `install-config.yaml` não deve ser aplicado diretamente com:
+
+```bash
+oc apply -f install-config.yaml
+```
+
+## 5.2. baseDomain
+
+```yaml
+baseDomain: example.com
+```
+
+Define o domínio base utilizado para formar os nomes DNS do cluster.
+
+## 5.3. metadata.name
+
+```yaml
+metadata:
+  name: mgmt-01
+```
+
+Define o nome do cluster.
+
+A combinação resultará em:
+
+```text
+mgmt-01.example.com
+```
+
+### Endpoints resultantes
+
+| Serviço | Endereço |
+|---|---|
+| API | `api.mgmt-01.example.com` |
+| API interna | `api-int.mgmt-01.example.com` |
+| Wildcard de aplicações | `*.apps.mgmt-01.example.com` |
+| Console | `console-openshift-console.apps.mgmt-01.example.com` |
+| OAuth | `oauth-openshift.apps.mgmt-01.example.com` |
+
+Essas informações precisam estar coerentes com a infraestrutura DNS estudada na aula anterior.
+
+---
+
+# 6. Configuração das redes do OpenShift
+
+O bloco `networking` define as redes lógicas principais do cluster.
+
+```yaml
+networking:
+  networkType: OVNKubernetes
+
+  machineNetwork:
+    - cidr: 192.168.10.0/24
+
+  clusterNetwork:
+    - cidr: 10.128.0.0/14
+      hostPrefix: 23
+
+  serviceNetwork:
+    - 172.30.0.0/16
+```
+
+## 6.1. networkType
+
+```yaml
+networkType: OVNKubernetes
+```
+
+Em nosso projeto, utilizaremos OVN-Kubernetes.
+
+Essa escolha também atende ao pré-requisito documentado para implantação de Hosted Control Planes sobre OpenShift Virtualization.
+
+## 6.2. machineNetwork
+
+```yaml
+machineNetwork:
+  - cidr: 192.168.10.0/24
+```
+
+Representa a rede operacional dos servidores físicos do Management Cluster.
+
+Nela estarão:
+
+- Masters.
+- Workers.
+- VIPs do exemplo.
+- Interfaces operacionais do ambiente de instalação.
+
+O `machineNetwork` não configura individualmente os endereços dos servidores.
+
+Essa configuração será realizada posteriormente por host, por meio do campo `networkConfig`.
+
+---
+
+## 6.3. clusterNetwork
+
+```yaml
+clusterNetwork:
+  - cidr: 10.128.0.0/14
+    hostPrefix: 23
+```
+
+Define o espaço de endereçamento da rede de pods do Management Cluster.
+
+Com essa configuração, o CIDR `/14` pode ser dividido matematicamente em redes `/23`.
+
+\[
+QuantidadeDeSubRedes = 2^{23-14}
+\]
+
+\[
+QuantidadeDeSubRedes = 512
+\]
+
+Cada bloco `/23` possui:
+
+\[
+2^{32-23} = 512
+\]
+
+endereços IPv4 brutos.
+
+Isso não representa uma capacidade garantida de 512 pods por servidor nem um limite suportado de 512 nodes. Existem outras restrições relacionadas à plataforma, ao CNI, à configuração dos nodes e à escalabilidade.
+
+Na nossa arquitetura, essa rede será utilizada pelos workloads do Management Cluster, incluindo componentes de virtualização e Hosted Control Planes.
+
+---
+
+## 6.4. serviceNetwork
+
+```yaml
+serviceNetwork:
+  - 172.30.0.0/16
+```
+
+Define o espaço de endereçamento utilizado pelos Services internos do Management Cluster.
+
+## 6.5. Separação das redes
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        MACHINE["Machine Network<br/>192.168.10.0/24"]
+
+        POD["Cluster Network<br/>10.128.0.0/14"]
+
+        SERVICE["Service Network<br/>172.30.0.0/16"]
+
+        HOST["Servidores físicos"]
+
+        HCP["Pods dos Hosted Control Planes"]
+
+        VIRT["Componentes KubeVirt"]
+
+        SVC["Services do Management Cluster"]
+
+        MACHINE --> HOST
+
+        POD --> HCP
+        POD --> VIRT
+
+        SERVICE --> SVC
+
+    end
+
+    subgraph FUTURE["Hosted Clusters futuros"]
+
+        HCPNET["Redes próprias dos Hosted Clusters"]
+
+    end
+
+    VIRT -.-> FUTURE
+```
+
+As redes dos futuros Hosted Clusters serão administradas em suas próprias configurações.
+
+O `install-config.yaml` que estamos construindo estabelece a infraestrutura de rede do Management Cluster.
+
+---
+
+# 7. Configuração de control plane e compute
+
+## 7.1. Control Plane
+
+```yaml
+controlPlane:
+  name: master
+  replicas: 3
+```
+
+Essa definição estabelece a quantidade de servidores que formarão o control plane permanente.
+
+Como planejamos utilizar os recursos de alta disponibilidade do OpenShift Virtualization, utilizaremos três control plane nodes desde a instalação.
+
+## 7.2. Compute
+
+```yaml
+compute:
+  - name: worker
+    replicas: 3
+```
+
+Define a quantidade inicial de workers físicos do cluster.
+
+A documentação de configuração do Bare Metal 4.22 estabelece que os valores possíveis incluem:
+
+- `0`, para um cluster de três nodes contendo apenas o control plane.
+- Números inteiros iguais ou superiores a `2`, para uma instalação com compute nodes.
+
+A instalação com apenas um compute node não é permitida nesse procedimento.
+
+Para nossa infraestrutura, optaremos por três workers físicos, alinhados à recomendação de pelo menos três workers para o planejamento de Live Migration.
+
+📖 [High availability requirements for OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_ha_prepare_to_install_on_bare_metal)
+
+📖 [Live migration requirements for OpenShift Virtualization — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_lm_verify_bare_metal_ipi_prerequisites)
+
+---
+
+## 7.3. Como essa configuração evoluiria para 12 servidores?
+
+Na arquitetura de produção estudada anteriormente, tínhamos:
+
+- 3 masters.
+- 3 servidores destinados à infraestrutura.
+- 6 workers destinados à virtualização.
+
+Para uma implantação inicial que provisionasse os nove servidores de computação sob o papel de worker, a estrutura de réplicas seria:
+
+```yaml
+controlPlane:
+  name: master
+  replicas: 3
+
+compute:
+  - name: worker
+    replicas: 9
+```
+
+O inventário de hosts precisaria conter os 12 equipamentos correspondentes.
+
+A classificação posterior de determinados workers como nodes de infraestrutura e a configuração do posicionamento dos componentes serão tratadas na etapa de pós-instalação.
+
+---
+
+# 8. Configuração da plataforma bare metal
+
+Chegamos ao principal bloco de diferenciação em relação ao VMware.
+
+```yaml
+platform:
+  baremetal:
+
+    provisioningNetwork: Disabled
+
+    externalBridge: baremetal
+
+    apiVIPs:
+      - 192.168.10.5
+
+    ingressVIPs:
+      - 192.168.10.6
+
+    bootstrapExternalStaticIP: "192.168.10.8/24"
+
+    bootstrapExternalStaticGateway: "192.168.10.1"
+
+    bootstrapExternalStaticDNS: "192.168.10.2"
+
+    additionalNTPServers:
+      - 192.168.10.4
+```
+
+Vamos analisar individualmente cada configuração.
+
+---
+
+# 9. provisioningNetwork: Disabled
+
+```yaml
+provisioningNetwork: Disabled
+```
+
+Define que a instalação acontecerá sem uma provisioning network dedicada.
+
+Na arquitetura selecionada:
+
+- Não utilizaremos PXE.
+- Não configuraremos uma rede isolada `172.22.0.0/24`.
+- Não utilizaremos o DHCP de provisionamento do Ironic.
+- Utilizaremos Redfish Virtual Media.
+- A infraestrutura de provisionamento dependerá da baremetal network.
+
+A documentação estabelece que o modo `Disabled` exige o uso de Virtual Media no fluxo IPI estudado.
+
+Também estabelece que os BMCs precisam estar acessíveis pela rede baremetal quando utilizados mecanismos de controle de energia.
+
+## 9.1. Parâmetros que serão omitidos
+
+Para evitar misturar os dois modelos de instalação, não incluiremos os parâmetros relacionados à rede dedicada de provisionamento.
+
+```yaml
+provisioningNetworkCIDR:
+provisioningDHCPRange:
+provisioningBridge:
+bootstrapProvisioningIP:
+clusterProvisioningIP:
+```
+
+Esses campos foram apresentados aqui somente para identificar quais configurações pertencem ao modelo com provisioning network.
+
+Não devem ser copiados como chaves vazias para o exemplo consolidado.
+
+## 9.2. Comparação visual
+
+```mermaid
+flowchart LR
+
+    subgraph WITH["Com Provisioning Network"]
+
+        B1["Bootstrap VM"]
+
+        P1["Provisioning Network"]
+
+        N1["NIC PXE"]
+
+        H1["Servidor físico"]
+
+        B1 --> P1 --> N1 --> H1
+
+    end
+
+    subgraph WITHOUT["Sem Provisioning Network"]
+
+        B2["Bootstrap VM"]
+
+        BM["Baremetal Network"]
+
+        BMC["BMC Virtual Media"]
+
+        H2["Servidor físico"]
+
+        B2 --> BM --> BMC --> H2
+
+    end
+```
+
+A inicialização pela mídia virtual é acompanhada da necessidade de conectividade do ambiente Live com os serviços de provisionamento.
+
+📖 [Deploying with no provisioning network — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-modifying_install_config_for_no_provisioning_network_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 10. externalBridge — Integração com o provisioner
+
+```yaml
+externalBridge: baremetal
+```
+
+Esse parâmetro identifica a bridge do hypervisor do provisioner conectada à baremetal network.
+
+O valor padrão documentado é `baremetal`.
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner RHEL"]
+
+        subgraph BOOT["Bootstrap VM"]
+
+            VNIC["Interface virtual"]
+
+        end
+
+        BR["Linux Bridge<br/>baremetal"]
+
+        NIC["Interface física ou bond do provisioner"]
+
+        VNIC --> BR
+
+        BR --> NIC
+
+    end
+
+    NIC --> NETWORK["VLAN 10<br/>192.168.10.0/24"]
+```
+
+É importante distinguir a configuração do provisioner daquela aplicada aos servidores que formarão o cluster.
+
+O `externalBridge` referencia uma bridge que precisa existir no ambiente em que a Bootstrap VM será executada.
+
+Exemplo de verificação:
+
+```bash
+sudo nmcli connection show
+```
+
+```bash
+ip -br address
+```
+
+```bash
+ip link show baremetal
+```
+
+Se o provisioner utilizar seu próprio bond físico, será necessário configurar sua bridge de acordo com a topologia daquele servidor.
+
+Os campos `networkConfig` dos hosts físicos não configuram automaticamente as interfaces do provisioner.
+
+📖 [Configuring networking — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 11. Configuração dos VIPs
+
+## 11.1. API VIP
+
+```yaml
+apiVIPs:
+  - 192.168.10.5
+```
+
+Define o endereço virtual da API Kubernetes.
+
+Registro DNS correspondente:
+
+```text
+api.mgmt-01.example.com    A    192.168.10.5
+```
+
+Esse endereço será utilizado para acesso administrativo à API:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+## 11.2. Ingress VIP
+
+```yaml
+ingressVIPs:
+  - 192.168.10.6
+```
+
+Define o endereço virtual destinado ao acesso às aplicações.
+
+Registro DNS correspondente:
+
+```text
+*.apps.mgmt-01.example.com    A    192.168.10.6
+```
+
+## 11.3. Por que os parâmetros são listas?
+
+A documentação 4.22 estabelece a utilização dos parâmetros:
+
+```yaml
+apiVIPs:
+ingressVIPs:
+```
+
+No formato de lista.
+
+Os parâmetros singulares:
+
+```yaml
+apiVIP:
+ingressVIP:
+```
+
+Estão depreciados desde o OpenShift 4.12.
+
+A estrutura em lista também permite representar configurações dual-stack.
+
+Mesmo utilizando exclusivamente IPv4, devemos utilizar o formato atual.
+
+## 11.4. Checklist de consistência
+
+| Verificação | Resultado esperado |
+|---|---|
+| API VIP pertence à machineNetwork | Sim |
+| Ingress VIP pertence à machineNetwork | Sim |
+| API VIP e Ingress VIP são distintos no modelo escolhido | Sim |
+| Endereços estão reservados | Sim |
+| Endereços estão fora de pools DHCP conflitantes | Sim |
+| Endereços estão fora de pools MetalLB futuros | Sim |
+| DNS aponta para os endereços corretos | Sim |
+
+---
+
+# 12. Configuração estática da Bootstrap VM
+
+Esta é uma das seções mais importantes para nossa instalação.
+
+É comum configurar todos os servidores físicos com IPs estáticos e esquecer que a Bootstrap VM também precisa de conectividade.
+
+No modelo selecionado, não há um servidor DHCP disponível para atribuir automaticamente seu endereço operacional.
+
+A documentação 4.22 identifica três parâmetros necessários nessa situação.
+
+```yaml
+bootstrapExternalStaticIP: "192.168.10.8/24"
+
+bootstrapExternalStaticGateway: "192.168.10.1"
+
+bootstrapExternalStaticDNS: "192.168.10.2"
+```
+
+## 12.1. bootstrapExternalStaticIP
+
+Define o endereço IP estático da Bootstrap VM na rede externa.
+
+No nosso planejamento:
+
+```text
+192.168.10.8
+```
+
+O exemplo utiliza a representação com prefixo `/24`. O conteúdo documental recuperado confirma a obrigatoriedade do campo, mas não apresentou integralmente um exemplo preenchido que permita confirmar o formato exato do valor para todas as builds 4.22. Esse formato deverá ser conferido com o schema do instalador utilizado.
+
+## 12.2. bootstrapExternalStaticGateway
+
+```yaml
+bootstrapExternalStaticGateway: "192.168.10.1"
+```
+
+Define o gateway utilizado pela Bootstrap VM.
+
+Essa configuração permite alcançar redes diferentes da sub-rede local, conforme as rotas disponibilizadas pela infraestrutura.
+
+No nosso exemplo, isso inclui potencialmente:
+
+- Rede BMC.
+- Serviços DNS externos.
+- Servidores NTP.
+- Registries.
+- Outros serviços necessários à instalação.
+
+## 12.3. bootstrapExternalStaticDNS
+
+```yaml
+bootstrapExternalStaticDNS: "192.168.10.2"
+```
+
+Define o endereço DNS da Bootstrap VM.
+
+A documentação apresenta uma particularidade importante.
+
+Quando esse campo não é definido, o instalador pode utilizar o endereço configurado em `bootstrapExternalStaticGateway` como DNS.
+
+Considere:
+
+```text
+Gateway: 192.168.10.1
+DNS:     192.168.10.2
+```
+
+Nesse cenário, omitir o DNS pode fazer a Bootstrap VM tentar resolver nomes utilizando o gateway.
+
+Se o gateway não fornecer resolução DNS, a instalação poderá apresentar falhas.
+
+> **Recomendação:** em uma instalação sem DHCP, declare explicitamente os três parâmetros do bootstrap e confirme separadamente o formato esperado de cada campo.
+
+---
+
+## 12.4. A rede da Bootstrap VM e a rede dos servidores são independentes
+
+```mermaid
+flowchart TB
+
+    subgraph P["Provisioner"]
+
+        BOOT["Bootstrap VM"]
+
+        BIP["192.168.10.8"]
+
+        BGW["Gateway 192.168.10.1"]
+
+        BDNS["DNS 192.168.10.2"]
+
+        BOOT --> BIP
+        BOOT --> BGW
+        BOOT --> BDNS
+
+    end
+
+    subgraph PHYSICAL["Servidor Master 01"]
+
+        NM["networkConfig"]
+
+        BOND["bond0"]
+
+        MIP["192.168.10.11"]
+
+        MGW["Gateway 192.168.10.1"]
+
+        MDNS["DNS 192.168.10.2 e .3"]
+
+        NM --> BOND
+
+        BOND --> MIP
+        BOND --> MGW
+        BOND --> MDNS
+
+    end
+```
+
+Os parâmetros do bootstrap são definidos diretamente em `platform.baremetal`.
+
+Os parâmetros dos servidores físicos são definidos individualmente em:
+
+```yaml
+platform:
+  baremetal:
+    hosts:
+      - networkConfig:
+```
+
+Essa distinção é fundamental para localizar problemas de conectividade.
+
+---
+
+# 13. Configuração de NTP
+
+A documentação do instalador permite configurar servidores NTP adicionais por meio de:
+
+```yaml
+additionalNTPServers:
+  - 192.168.10.4
+```
+
+Também é possível utilizar nomes de servidores, desde que a infraestrutura de DNS esteja disponível para resolvê-los.
+
+Exemplo:
+
+```yaml
+additionalNTPServers:
+  - ntp01.example.com
+  - ntp02.example.com
+```
+
+O parâmetro representa servidores adicionais de sincronização de horário.
+
+Durante a preparação da instalação, devemos garantir que o ambiente consiga alcançar os servidores de tempo necessários.
+
+Na operação, uma consulta útil nos hosts que utilizam chrony é:
+
+```bash
+chronyc sources
+```
+
+E:
+
+```bash
+chronyc tracking
+```
+
+O objetivo é verificar a disponibilidade das referências e o estado da sincronização.
+
+Para um ambiente corporativo, eu utilizaria referências de tempo redundantes disponíveis internamente.
+
+---
+
+# 14. Configuração do Redfish Virtual Media
+
+Agora chegamos ao mecanismo que permitirá ao instalador administrar os servidores físicos.
+
+## 14.1. Identificando o driver correto
+
+O esquema de endereço utilizado depende do fabricante e do mecanismo de inicialização.
+
+| Fabricante | Mecanismo | Esquema documentado |
+|---|---|---|
+| Dell iDRAC | Redfish Virtual Media | `idrac-virtualmedia://` |
+| HPE iLO | Redfish Virtual Media | `redfish-virtualmedia://` |
+| Dell iDRAC | Redfish Network Boot | `redfish://` |
+| BMC compatível com IPMI | IPMI com PXE | `ipmi://` |
+
+Para nossa instalação, utilizaremos servidores Dell.
+
+## 14.2. Exemplo para Dell iDRAC
+
+```yaml
+bmc:
+  address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+  username: "<usuario-bmc>"
+  password: "<senha-bmc>"
+  disableCertificateVerification: false
+```
+
+O endereço pode ser dividido em quatro partes.
+
+```text
+idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+│                    │              │                   │
+│                    │              │                   └─ System ID
+│                    │              └─ Caminho da API Redfish
+│                    └─ Endereço BMC
+└─ Driver de gerenciamento e Virtual Media
+```
+
+A documentação estabelece explicitamente que servidores Dell utilizando Redfish Virtual Media devem utilizar o esquema `idrac-virtualmedia://`.
+
+O esquema genérico `redfish-virtualmedia://` não funciona nesse cenário Dell.
+
+Além disso, deverá ser verificada a configuração de Virtual Media no iDRAC:
+
+```text
+Configuration
+    └── Virtual Media
+        └── Attach Mode
+            └── AutoAttach
+```
+
+📖 [Redfish virtual media for Dell iDRAC — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac)
+
+---
+
+## 14.3. Exemplo equivalente para HPE iLO
+
+Caso o ambiente utilize servidores HPE, a estrutura documentada é semelhante a:
+
+```yaml
+bmc:
+  address: redfish-virtualmedia://192.168.100.11/redfish/v1/Systems/1
+  username: "<usuario-bmc>"
+  password: "<senha-bmc>"
+  disableCertificateVerification: false
+```
+
+Observe as diferenças:
+
+| Elemento | Dell | HPE |
+|---|---|---|
+| Driver | `idrac-virtualmedia` | `redfish-virtualmedia` |
+| System ID do exemplo | `System.Embedded.1` | `1` |
+
+O System ID real deverá ser confirmado no equipamento.
+
+📖 [Redfish virtual media for HPE iLO — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_hpe_ilo)
+
+---
+
+# 15. Configuração de certificados dos BMCs
+
+Os controladores de gerenciamento físico possuem interfaces que permitem executar operações administrativas críticas sobre o hardware.
+
+O ideal é estabelecer uma cadeia de confiança válida entre o mecanismo de provisionamento e os BMCs.
+
+A documentação do OpenShift 4.22 apresenta a configuração:
+
+```yaml
+bmcCACert:
+```
+
+Em conjunto com:
+
+```yaml
+disableCertificateVerification: false
+```
+
+## 15.1. Estrutura no install-config.yaml
+
+```yaml
+platform:
+  baremetal:
+
+    bmcCACert: |
+      -----BEGIN CERTIFICATE-----
+      <CONTEUDO-PEM-DA-CA-DOS-BMCS>
+      -----END CERTIFICATE-----
+
+    hosts:
+      - name: master-01
+        role: master
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+          disableCertificateVerification: false
+```
+
+O certificado informado precisa representar a cadeia de confiança aplicável aos BMCs.
+
+O conteúdo entre os delimitadores PEM deve ser substituído pelo certificado verdadeiro.
+
+## 15.2. Como ocorre a validação de confiança?
+
+```mermaid
+flowchart LR
+
+    CA["Autoridade certificadora"]
+
+    CERT["Certificado do iDRAC"]
+
+    IR["Ironic"]
+
+    BMC["BMC do servidor"]
+
+    CONFIG["bmcCACert"]
+
+    CA --> CERT
+
+    CONFIG --> IR
+
+    IR <-->|"Comunicação TLS"| BMC
+
+    BMC --> CERT
+```
+
+O provisionamento precisa confiar no certificado apresentado pelo controlador de gerenciamento.
+
+Como o exemplo utiliza um endereço IP na URL, a identidade apresentada pelo certificado deve ser compatível com esse endereço. Caso a infraestrutura de certificados utilize nomes DNS, o desenho do acesso deverá refletir essa configuração.
+
+## 15.3. E se os BMCs utilizarem certificados self-signed?
+
+A documentação apresenta exemplos com a desativação da validação de certificados e também com a utilização de uma CA configurada.
+
+Para o nosso modelo de produção, adotaremos:
+
+```yaml
+disableCertificateVerification: false
+```
+
+Com uma infraestrutura de confiança válida configurada em `bmcCACert`.
+
+Desabilitar a verificação reduz as garantias de identidade do controlador administrativo e não será o padrão adotado nesta arquitetura.
+
+---
+
+# 16. Definição dos hosts físicos
+
+Cada servidor será representado por uma entrada dentro da lista:
+
+```yaml
+platform:
+  baremetal:
+    hosts:
+```
+
+Exemplo:
+
+```yaml
+- name: master-01
+  role: master
+
+  bmc:
+    address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+    username: "<usuario-bmc>"
+    password: "<senha-bmc>"
+    disableCertificateVerification: false
+
+  bootMACAddress: "00:11:22:33:11:01"
+
+  bootMode: UEFI
+
+  rootDeviceHints:
+    wwnWithExtension: "0x64cd98f04fde100024684cf3034da501"
+
+  networkConfig:
+    interfaces: []
+```
+
+## 16.1. name
+
+```yaml
+name: master-01
+```
+
+Identifica o servidor no inventário de instalação.
+
+O nome deve estar consistente com a estratégia de hostname e os registros DNS utilizados no ambiente.
+
+No exemplo:
+
+```text
+master-01.mgmt-01.example.com
+```
+
+Não devemos depender exclusivamente desse campo para resolver os requisitos de identidade do RHCOS em instalações estáticas. Os registros PTR permanecem relevantes.
+
+## 16.2. role
+
+```yaml
+role: master
+```
+
+Ou:
+
+```yaml
+role: worker
+```
+
+Define a função do servidor na implantação inicial.
+
+## 16.3. bootMACAddress
+
+```yaml
+bootMACAddress: "00:11:22:33:11:01"
+```
+
+Identifica a interface física utilizada como referência de boot e identificação do equipamento.
+
+Em nosso exemplo, escolhemos o endereço MAC da primeira interface que participará do bond operacional.
+
+É importante não utilizar acidentalmente:
+
+- O MAC do BMC.
+- O MAC de uma interface desconectada.
+- O endereço de outro servidor.
+- Um endereço virtual gerado sem validação.
+- O endereço de uma interface de armazenamento sem função no provisionamento.
+
+A associação deverá refletir a configuração física real do host.
+
+---
+
+## 16.4. bootMode
+
+```yaml
+bootMode: UEFI
+```
+
+A documentação identifica os seguintes valores:
+
+| Valor | Significado |
+|---|---|
+| `legacy` | Inicialização em modo legado |
+| `UEFI` | Inicialização UEFI |
+| `UEFISecureBoot` | Inicialização UEFI com Secure Boot |
+
+A referência apresenta `UEFI` como o valor padrão.
+
+Também estabelece que equipamentos com a configuração BootMode somente leitura, como determinadas implementações HP ou Cisco, precisam ser configurados manualmente em modo UEFI antes da instalação, com o parâmetro explicitamente declarado.
+
+Para o nosso laboratório, utilizaremos UEFI sem introduzir ainda as dependências adicionais do Secure Boot.
+
+---
+
+# 17. rootDeviceHints — Selecionando corretamente o disco do RHCOS
+
+Esse parâmetro merece uma seção própria devido ao impacto operacional de uma seleção incorreta.
+
+## 17.1. Seleção utilizando o nome do dispositivo
+
+Uma configuração simples seria:
+
+```yaml
+rootDeviceHints:
+  deviceName: "/dev/sda"
+```
+
+Entretanto, a documentação do OpenShift 4.22 alerta que a ordem de identificação dos discos não é garantida.
+
+Em equipamentos com múltiplos dispositivos:
+
+```text
+/dev/sda
+/dev/sdb
+/dev/sdc
+```
+
+O mesmo dispositivo físico pode receber um nome diferente dependendo da inicialização e da forma como o hardware é identificado.
+
+Um dispositivo anteriormente chamado `/dev/sda` pode aparecer como `/dev/sdb`.
+
+---
+
+## 17.2. Seleção utilizando um caminho persistente
+
+A Red Hat recomenda a utilização de atributos persistentes, como um caminho:
+
+```text
+/dev/disk/by-path/
+```
+
+Exemplo estrutural:
+
+```yaml
+rootDeviceHints:
+  deviceName: "/dev/disk/by-path/<caminho-persistente-do-disco>"
+```
+
+O caminho deverá ser obtido no equipamento.
+
+Uma consulta de inventário:
+
+```bash
+ls -l /dev/disk/by-path/
+```
+
+Exemplo hipotético:
+
+```text
+pci-0000:18:00.0-scsi-0:2:0:0 -> ../../sda
+pci-0000:18:00.0-scsi-0:2:1:0 -> ../../sdb
+```
+
+A identificação por caminho é particularmente útil quando a intenção é selecionar uma posição específica na infraestrutura de armazenamento do servidor.
+
+---
+
+## 17.3. Seleção utilizando WWN
+
+Outra opção documentada é:
+
+```yaml
+rootDeviceHints:
+  wwnWithExtension: "0x64cd98f04fde100024684cf3034da501"
+```
+
+O identificador deve estar entre aspas para que o valor seja tratado como uma string.
+
+A documentação alerta que declarar um WWN de forma inadequada pode provocar erros semelhantes a:
+
+```text
+No disks satisfied root device hints
+```
+
+Para inventariar os discos em um ambiente Linux disponível no servidor:
+
+```bash
+lsblk -d -o NAME,SIZE,MODEL,SERIAL,WWN,TYPE
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME   SIZE MODEL          SERIAL       WWN
+sda    447G SYSTEM-RAID    SYS001       0x64cd98f04fde100024684cf3034da501
+sdb    3.5T DATA-DISK-01   DATA001      0x64cd98f04fde100024684cf3034da601
+sdc    3.5T DATA-DISK-02   DATA002      0x64cd98f04fde100024684cf3034da602
+```
+
+A intenção é selecionar o disco lógico de sistema.
+
+```mermaid
+flowchart TB
+
+    IPA["Ironic Python Agent"]
+
+    HINT["rootDeviceHints"]
+
+    MATCH["Identificação do dispositivo correspondente"]
+
+    SYS["Disco de sistema<br/>RHCOS"]
+
+    DATA1["Disco de dados 01"]
+
+    DATA2["Disco de dados 02"]
+
+    IPA --> HINT
+
+    HINT --> MATCH
+
+    MATCH --> SYS
+
+    MATCH -.-> DATA1
+
+    MATCH -.-> DATA2
+
+    style SYS fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+## 17.4. Comparação das estratégias
+
+| Estratégia | Campo | Consideração |
+|---|---|---|
+| Nome do kernel | `deviceName: /dev/sda` | Pode variar entre inicializações |
+| Caminho persistente | `deviceName: /dev/disk/by-path/...` | Recomendado pela documentação |
+| WWN | `wwnWithExtension` | Identificação persistente do dispositivo |
+
+### Cuidado com ambientes hiperconvergentes
+
+Quando os servidores possuem discos destinados ao armazenamento distribuído, a seleção incorreta pode comprometer o planejamento do storage.
+
+Além disso, o `rootDeviceHints` seleciona o destino da instalação. Ele não deve ser interpretado como um mecanismo de proteção ou exclusão dos demais discos durante todas as operações de limpeza do Ironic.
+
+📖 [Configuring the install-config.yaml file — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_the_install_config_file_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 18. networkConfig — Configuração declarativa de rede por servidor
+
+O bloco `networkConfig` permite incorporar configurações NMState diretamente na definição dos hosts.
+
+A documentação do IPI Bare Metal 4.22 apresenta suporte a recursos como:
+
+- Configuração estática de IP.
+- Ethernet.
+- VLAN.
+- VXLAN.
+- Bridges.
+- Bonds.
+- MTU.
+- DNS.
+- Rotas.
+
+Essa funcionalidade é fundamental para nosso projeto.
+
+## 18.1. Estrutura
+
+```yaml
+networkConfig:
+
+  interfaces:
+    - name: eno1
+
+    - name: eno2
+
+    - name: bond0
+
+  dns-resolver:
+    config:
+      server: []
+
+  routes:
+    config: []
+```
+
+O NMState descreve o estado de rede desejado para aquele servidor.
+
+É importante observar que o campo está dentro da definição de cada host.
+
+```yaml
+platform:
+  baremetal:
+    hosts:
+      - name: master-01
+        networkConfig: {}
+
+      - name: master-02
+        networkConfig: {}
+
+      - name: master-03
+        networkConfig: {}
+```
+
+Cada servidor possui seu próprio endereço IP, inventário de interfaces e demais configurações individuais.
+
+📖 [Configuring host network interfaces — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 19. Configuração do bond active-backup
+
+Na aula anterior, vimos que o OpenShift Virtualization suporta os seguintes modos de bonding:
+
+| Modo | Nome |
+|---:|---|
+| 1 | `active-backup` |
+| 2 | `balance-xor` |
+| 4 | `802.3ad` |
+
+Para o nosso primeiro ambiente, utilizaremos `active-backup`.
+
+A escolha reduz a dependência de uma negociação LACP durante as diferentes fases da instalação.
+
+## 19.1. Configuração física esperada
+
+```mermaid
+flowchart TB
+
+    subgraph SERVER["Master 01"]
+
+        RHCOS["RHCOS"]
+
+        BOND["bond0<br/>192.168.10.11/24"]
+
+        E1["eno1<br/>Interface preferencial"]
+
+        E2["eno2<br/>Interface de backup"]
+
+        RHCOS --> BOND
+
+        BOND --> E1
+
+        BOND -.-> E2
+
+    end
+
+    E1 --> SW1["Switch A<br/>Access VLAN 10"]
+
+    E2 --> SW2["Switch B<br/>Access VLAN 10"]
+
+    SW1 --> NET["Baremetal Network"]
+
+    SW2 --> NET
+
+    style E1 fill:#c8e6c9,stroke:#2e7d32,color:#111
+    style E2 fill:#eeeeee,stroke:#616161,color:#111
+```
+
+Os switches devem fornecer conectividade à mesma rede operacional pelas duas portas.
+
+O exemplo pressupõe que a VLAN 10 seja apresentada sem tag ao servidor.
+
+---
+
+## 19.2. Declaração das interfaces físicas
+
+```yaml
+interfaces:
+
+  - name: eno1
+    type: ethernet
+    state: up
+    mtu: 1500
+    mac-address: "00:11:22:33:11:01"
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+
+  - name: eno2
+    type: ethernet
+    state: up
+    mtu: 1500
+    mac-address: "00:11:22:33:11:02"
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+```
+
+### Explicação dos campos
+
+| Campo | Finalidade |
+|---|---|
+| `name` | Nome da interface no servidor |
+| `type: ethernet` | Interface Ethernet |
+| `state: up` | Interface administrativamente ativa |
+| `mtu: 1500` | MTU configurada |
+| `mac-address` | Endereço MAC utilizado na configuração da interface |
+| `ipv4.enabled: false` | Ausência de endereçamento IPv4 individual |
+| `ipv6.enabled: false` | IPv6 desabilitado no perfil IPv4 deste exemplo |
+
+O endereço IP operacional será configurado na interface lógica do bond.
+
+O campo `mac-address` precisa ser tratado com cuidado. Ele representa um endereço configurado pelo NMState e não deve ser utilizado indiscriminadamente como substituto de um mecanismo de descoberta ou renomeação automática de interfaces.
+
+No modelo consolidado, utilizaremos os nomes reais esperados das interfaces e omitiremos a redefinição de seus endereços MAC nas portas físicas.
+
+---
+
+## 19.3. Declaração do bond
+
+```yaml
+- name: bond0
+  type: bond
+  state: up
+  mtu: 1500
+
+  link-aggregation:
+
+    mode: active-backup
+
+    options:
+      primary: eno1
+
+    port:
+      - eno1
+      - eno2
+```
+
+### Explicação
+
+| Campo | Valor | Finalidade |
+|---|---|---|
+| `name` | `bond0` | Identificação da interface lógica |
+| `type` | `bond` | Agregação de interfaces |
+| `mode` | `active-backup` | Redundância ativo/reserva |
+| `primary` | `eno1` | Interface preferencial |
+| `port` | `eno1`, `eno2` | Participantes do bond |
+| `mtu` | `1500` | MTU operacional |
+
+A política de monitoramento dos enlaces também deverá ser validada na configuração final.
+
+Nos exemplos consolidados, acrescentaremos `miimon: "150"` como parâmetro ilustrativo de monitoramento, baseado na estrutura de configuração NMState apresentada pela documentação 4.22 de bonds e VLANs.
+
+O valor de 150 ms é uma premissa do exemplo e não constitui um requisito específico do IPI.
+
+---
+
+## 19.4. Configurando o IP estático no bond
+
+```yaml
+- name: bond0
+  type: bond
+  state: up
+  mtu: 1500
+
+  link-aggregation:
+    mode: active-backup
+
+    options:
+      primary: eno1
+      miimon: "150"
+
+    port:
+      - eno1
+      - eno2
+
+  ipv4:
+    enabled: true
+    dhcp: false
+
+    address:
+      - ip: 192.168.10.11
+        prefix-length: 24
+
+  ipv6:
+    enabled: false
+```
+
+O resultado desejado será:
+
+```text
+eno1
+  └── Participante de bond0
+
+eno2
+  └── Participante de bond0
+
+bond0
+  └── 192.168.10.11/24
+```
+
+O endereço IPv4 pertence à interface lógica utilizada pelo servidor.
+
+Posteriormente, a integração com Open vSwitch e OVN-Kubernetes deverá ser considerada durante a análise da configuração efetiva do node.
+
+📖 [Configuring host network interfaces for dual-port NIC — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_dual_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 20. Configuração de DNS e rota padrão
+
+## 20.1. Servidores DNS
+
+```yaml
+dns-resolver:
+  config:
+    server:
+      - 192.168.10.2
+      - 192.168.10.3
+```
+
+Os servidores DNS utilizados pelos hosts precisam resolver os nomes envolvidos na instalação.
+
+Entre eles:
+
+```text
+api.mgmt-01.example.com
+
+*.apps.mgmt-01.example.com
+
+Nomes dos servidores físicos
+
+Registries
+
+Serviços externos necessários
+```
+
+A documentação apresenta uma restrição específica:
+
+> Não configure a opção `rotate` nos parâmetros do DNS resolver do cluster. Essa opção pode interromper a resolução DNS da API interna.
+
+---
+
+## 20.2. Rota padrão
+
+```yaml
+routes:
+  config:
+    - destination: 0.0.0.0/0
+      next-hop-address: 192.168.10.1
+      next-hop-interface: bond0
+      table-id: 254
+```
+
+### Interpretação
+
+| Parâmetro | Significado |
+|---|---|
+| `destination: 0.0.0.0/0` | Rota padrão IPv4 |
+| `next-hop-address` | Gateway da rede |
+| `next-hop-interface` | Interface utilizada para a saída |
+| `table-id: 254` | Tabela principal de roteamento utilizada no exemplo |
+
+O resultado operacional esperado é equivalente a uma rota:
+
+```text
+default via 192.168.10.1 dev bond0
+```
+
+Essa informação influencia também o processo de identificação do endereço operacional do servidor, conforme estudamos com o `baremetal-runtimecfg`.
+
+---
+
+# 21. Configuração completa de um servidor físico
+
+Antes de construir o arquivo integral, vamos consolidar todas as informações de um master.
+
+```yaml
+- name: master-01
+  role: master
+
+  bmc:
+    address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+    username: "<usuario-bmc>"
+    password: "<senha-bmc>"
+    disableCertificateVerification: false
+
+  bootMACAddress: "00:11:22:33:11:01"
+
+  bootMode: UEFI
+
+  rootDeviceHints:
+    wwnWithExtension: "0x64cd98f04fde100024684cf3034da501"
+
+  networkConfig:
+
+    interfaces:
+
+      - name: eno1
+        type: ethernet
+        state: up
+        mtu: 1500
+        ipv4:
+          enabled: false
+        ipv6:
+          enabled: false
+
+      - name: eno2
+        type: ethernet
+        state: up
+        mtu: 1500
+        ipv4:
+          enabled: false
+        ipv6:
+          enabled: false
+
+      - name: bond0
+        type: bond
+        state: up
+        mtu: 1500
+
+        link-aggregation:
+
+          mode: active-backup
+
+          options:
+            primary: eno1
+            miimon: "150"
+
+          port:
+            - eno1
+            - eno2
+
+        ipv4:
+          enabled: true
+          dhcp: false
+
+          address:
+            - ip: 192.168.10.11
+              prefix-length: 24
+
+        ipv6:
+          enabled: false
+
+    dns-resolver:
+      config:
+        server:
+          - 192.168.10.2
+          - 192.168.10.3
+
+    routes:
+      config:
+        - destination: 0.0.0.0/0
+          next-hop-address: 192.168.10.1
+          next-hop-interface: bond0
+          table-id: 254
+```
+
+Essa entrada define quatro dimensões do servidor:
+
+| Dimensão | Configuração |
+|---|---|
+| Identidade administrativa | Nome e role |
+| Gerenciamento físico | Redfish, credenciais e BMC |
+| Instalação do sistema operacional | BootMode e disco |
+| Conectividade operacional | NMState, bond, IP, DNS e rota |
+
+Os demais hosts seguirão o mesmo padrão, alterando os parâmetros específicos de cada equipamento.
+
+---
+
+# 22. Pull Secret e chave SSH
+
+## 22.1. pullSecret
+
+```yaml
+pullSecret: '<CONTEUDO-JSON-DO-PULL-SECRET>'
+```
+
+O pull secret contém as credenciais utilizadas para acesso aos registries necessários à instalação.
+
+O conteúdo real normalmente possui uma estrutura JSON semelhante a:
+
+```json
+{
+  "auths": {
+    "registry.example.com": {
+      "auth": "<credencial>"
+    }
+  }
+}
+```
+
+No `install-config.yaml`, o JSON precisa ser representado como uma string válida.
+
+O exemplo acima é meramente estrutural e não representa o conteúdo suficiente para uma instalação da Red Hat.
+
+---
+
+## 22.2. sshKey
+
+```yaml
+sshKey: 'ssh-ed25519 <CHAVE-PUBLICA> administrador@provisioner'
+```
+
+A chave pública será utilizada para permitir o acesso administrativo por SSH aos nodes conforme o processo de instalação.
+
+Essa possibilidade é especialmente importante durante o troubleshooting do IPI Bare Metal.
+
+Quando a API ainda não está disponível, a investigação pode depender do acesso ao console físico e ao sistema operacional dos servidores.
+
+### Cuidados
+
+- Informar somente a chave pública.
+- Manter a chave privada protegida.
+- Evitar inserir credenciais reais em exemplos compartilhados.
+- Proteger o diretório de instalação.
+- Evitar versionar o `install-config.yaml` contendo segredos em texto aberto.
+
+---
+
+# 23. Exemplo consolidado do install-config.yaml
+
+Agora podemos reunir os componentes estudados em um único modelo de configuração.
+
+O exemplo considera:
+
+- 3 masters.
+- 3 workers.
+- Dell iDRAC.
+- Redfish Virtual Media.
+- IPv4 estático.
+- Ausência de DHCP.
+- Ausência de provisioning network dedicada.
+- Bond active-backup.
+- MTU de 1500.
+- Dois servidores DNS.
+- Um servidor NTP.
+- Discos identificados por WWN.
+- Certificados BMC validados por CA.
+
+Para reduzir a repetição, determinadas estruturas YAML simples foram escritas em formato compacto, mantendo a declaração individual de cada host.
+
+> **Modelo de referência para revisão e homologação.** Os placeholders precisam ser substituídos. A configuração não foi executada contra hardware real nem validada por um binário do instalador 4.22. A representação exata do IP estático do bootstrap e a alocação dos serviços de provisionamento sem rede dedicada são pontos de validação obrigatória antes do deployment.
+
+```yaml
+apiVersion: v1
+
+baseDomain: example.com
+
+metadata:
+  name: mgmt-01
+
+networking:
+  networkType: OVNKubernetes
+
+  machineNetwork:
+    - cidr: 192.168.10.0/24
+
+  clusterNetwork:
+    - cidr: 10.128.0.0/14
+      hostPrefix: 23
+
+  serviceNetwork:
+    - 172.30.0.0/16
+
+controlPlane:
+  name: master
+  replicas: 3
+
+compute:
+  - name: worker
+    replicas: 3
+
+platform:
+  baremetal:
+
+    provisioningNetwork: Disabled
+
+    externalBridge: baremetal
+
+    apiVIPs:
+      - 192.168.10.5
+
+    ingressVIPs:
+      - 192.168.10.6
+
+    bootstrapExternalStaticIP: "192.168.10.8/24"
+    bootstrapExternalStaticGateway: "192.168.10.1"
+    bootstrapExternalStaticDNS: "192.168.10.2"
+
+    additionalNTPServers:
+      - 192.168.10.4
+
+    bmcCACert: |
+      -----BEGIN CERTIFICATE-----
+      <CONTEUDO-PEM-DA-CA-DOS-BMCS>
+      -----END CERTIFICATE-----
+
+    hosts:
+
+      # ==================================================
+      # MASTER 01
+      # ==================================================
+
+      - name: master-01
+        role: master
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+          username: "<USUARIO-BMC-MASTER-01>"
+          password: "<SENHA-BMC-MASTER-01>"
+          disableCertificateVerification: false
+
+        bootMACAddress: "00:11:22:33:11:01"
+        bootMode: UEFI
+
+        rootDeviceHints:
+          wwnWithExtension: "0x64cd98f04fde100024684cf3034da501"
+
+        networkConfig:
+          interfaces:
+
+            - name: eno1
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: eno2
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: bond0
+              type: bond
+              state: up
+              mtu: 1500
+
+              link-aggregation:
+                mode: active-backup
+                options:
+                  primary: eno1
+                  miimon: "150"
+                port:
+                  - eno1
+                  - eno2
+
+              ipv4:
+                enabled: true
+                dhcp: false
+                address:
+                  - ip: 192.168.10.11
+                    prefix-length: 24
+
+              ipv6: {enabled: false}
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: bond0
+                table-id: 254
+
+      # ==================================================
+      # MASTER 02
+      # ==================================================
+
+      - name: master-02
+        role: master
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.12/redfish/v1/Systems/System.Embedded.1
+          username: "<USUARIO-BMC-MASTER-02>"
+          password: "<SENHA-BMC-MASTER-02>"
+          disableCertificateVerification: false
+
+        bootMACAddress: "00:11:22:33:12:01"
+        bootMode: UEFI
+
+        rootDeviceHints:
+          wwnWithExtension: "0x64cd98f04fde100024684cf3034da502"
+
+        networkConfig:
+          interfaces:
+
+            - name: eno1
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: eno2
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: bond0
+              type: bond
+              state: up
+              mtu: 1500
+
+              link-aggregation:
+                mode: active-backup
+                options:
+                  primary: eno1
+                  miimon: "150"
+                port:
+                  - eno1
+                  - eno2
+
+              ipv4:
+                enabled: true
+                dhcp: false
+                address:
+                  - ip: 192.168.10.12
+                    prefix-length: 24
+
+              ipv6: {enabled: false}
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: bond0
+                table-id: 254
+
+      # ==================================================
+      # MASTER 03
+      # ==================================================
+
+      - name: master-03
+        role: master
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.13/redfish/v1/Systems/System.Embedded.1
+          username: "<USUARIO-BMC-MASTER-03>"
+          password: "<SENHA-BMC-MASTER-03>"
+          disableCertificateVerification: false
+
+        bootMACAddress: "00:11:22:33:13:01"
+        bootMode: UEFI
+
+        rootDeviceHints:
+          wwnWithExtension: "0x64cd98f04fde100024684cf3034da503"
+
+        networkConfig:
+          interfaces:
+
+            - name: eno1
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: eno2
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: bond0
+              type: bond
+              state: up
+              mtu: 1500
+
+              link-aggregation:
+                mode: active-backup
+                options:
+                  primary: eno1
+                  miimon: "150"
+                port:
+                  - eno1
+                  - eno2
+
+              ipv4:
+                enabled: true
+                dhcp: false
+                address:
+                  - ip: 192.168.10.13
+                    prefix-length: 24
+
+              ipv6: {enabled: false}
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: bond0
+                table-id: 254
+
+      # ==================================================
+      # WORKER 01
+      # ==================================================
+
+      - name: worker-01
+        role: worker
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.31/redfish/v1/Systems/System.Embedded.1
+          username: "<USUARIO-BMC-WORKER-01>"
+          password: "<SENHA-BMC-WORKER-01>"
+          disableCertificateVerification: false
+
+        bootMACAddress: "00:11:22:33:31:01"
+        bootMode: UEFI
+
+        rootDeviceHints:
+          wwnWithExtension: "0x64cd98f04fde100024684cf3034da511"
+
+        networkConfig:
+          interfaces:
+
+            - name: eno1
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: eno2
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: bond0
+              type: bond
+              state: up
+              mtu: 1500
+
+              link-aggregation:
+                mode: active-backup
+                options:
+                  primary: eno1
+                  miimon: "150"
+                port:
+                  - eno1
+                  - eno2
+
+              ipv4:
+                enabled: true
+                dhcp: false
+                address:
+                  - ip: 192.168.10.31
+                    prefix-length: 24
+
+              ipv6: {enabled: false}
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: bond0
+                table-id: 254
+
+      # ==================================================
+      # WORKER 02
+      # ==================================================
+
+      - name: worker-02
+        role: worker
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.32/redfish/v1/Systems/System.Embedded.1
+          username: "<USUARIO-BMC-WORKER-02>"
+          password: "<SENHA-BMC-WORKER-02>"
+          disableCertificateVerification: false
+
+        bootMACAddress: "00:11:22:33:32:01"
+        bootMode: UEFI
+
+        rootDeviceHints:
+          wwnWithExtension: "0x64cd98f04fde100024684cf3034da512"
+
+        networkConfig:
+          interfaces:
+
+            - name: eno1
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: eno2
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: bond0
+              type: bond
+              state: up
+              mtu: 1500
+
+              link-aggregation:
+                mode: active-backup
+                options:
+                  primary: eno1
+                  miimon: "150"
+                port:
+                  - eno1
+                  - eno2
+
+              ipv4:
+                enabled: true
+                dhcp: false
+                address:
+                  - ip: 192.168.10.32
+                    prefix-length: 24
+
+              ipv6: {enabled: false}
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: bond0
+                table-id: 254
+
+      # ==================================================
+      # WORKER 03
+      # ==================================================
+
+      - name: worker-03
+        role: worker
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.33/redfish/v1/Systems/System.Embedded.1
+          username: "<USUARIO-BMC-WORKER-03>"
+          password: "<SENHA-BMC-WORKER-03>"
+          disableCertificateVerification: false
+
+        bootMACAddress: "00:11:22:33:33:01"
+        bootMode: UEFI
+
+        rootDeviceHints:
+          wwnWithExtension: "0x64cd98f04fde100024684cf3034da513"
+
+        networkConfig:
+          interfaces:
+
+            - name: eno1
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: eno2
+              type: ethernet
+              state: up
+              mtu: 1500
+              ipv4: {enabled: false}
+              ipv6: {enabled: false}
+
+            - name: bond0
+              type: bond
+              state: up
+              mtu: 1500
+
+              link-aggregation:
+                mode: active-backup
+                options:
+                  primary: eno1
+                  miimon: "150"
+                port:
+                  - eno1
+                  - eno2
+
+              ipv4:
+                enabled: true
+                dhcp: false
+                address:
+                  - ip: 192.168.10.33
+                    prefix-length: 24
+
+              ipv6: {enabled: false}
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: bond0
+                table-id: 254
+
+pullSecret: '<CONTEUDO-JSON-DO-PULL-SECRET>'
+
+sshKey: 'ssh-ed25519 <CHAVE-PUBLICA> administrador@provisioner'
+```
+
+---
+
+# 24. Como adaptar o arquivo para LACP — 802.3ad
+
+Caso a infraestrutura física de rede esteja configurada para agregação dinâmica de enlaces, podemos avaliar a utilização do modo `802.3ad`.
+
+Esse modo está entre aqueles suportados pelo OpenShift Virtualization na documentação 4.22.
+
+A alteração principal ocorrerá dentro da configuração `link-aggregation`.
+
+## 24.1. Configuração atual
+
+```yaml
+link-aggregation:
+  mode: active-backup
+
+  options:
+    primary: eno1
+    miimon: "150"
+
+  port:
+    - eno1
+    - eno2
+```
+
+## 24.2. Exemplo para LACP
+
+```yaml
+link-aggregation:
+  mode: 802.3ad
+
+  options:
+    miimon: "150"
+
+  port:
+    - eno1
+    - eno2
+```
+
+A configuração final deverá considerar os parâmetros de agregação exigidos pelo desenho de switching.
+
+A opção de interface preferencial utilizada pelo `active-backup` foi retirada do exemplo de LACP.
+
+## 24.3. Dependências externas
+
+```mermaid
+flowchart TB
+
+    subgraph NODE["Servidor físico"]
+
+        BOND["bond0<br/>802.3ad"]
+
+        E1["eno1"]
+
+        E2["eno2"]
+
+        BOND --> E1
+        BOND --> E2
+
+    end
+
+    subgraph SWITCHING["Infraestrutura de switching"]
+
+        S1["Switch A"]
+
+        S2["Switch B"]
+
+        LAG["Agregação LACP lógica"]
+
+        S1 --> LAG
+
+        S2 --> LAG
+
+    end
+
+    E1 --> S1
+
+    E2 --> S2
+
+    LAG --> NETWORK["Baremetal Network"]
+```
+
+Antes de utilizar essa configuração, precisamos validar:
+
+- Compatibilidade dos switches.
+- Configuração da agregação multichassis, quando aplicável.
+- VLANs disponibilizadas pelo agregado.
+- Configurações de MTU.
+- Comportamento durante a inicialização do ambiente Live.
+- Recuperação após falha de uma interface.
+- Funcionamento após reboot do RHCOS.
+
+O uso de Virtual Media elimina a dependência do PXE para inicializar o servidor. A conectividade do ambiente Live continua necessária para o provisionamento.
+
+---
+
+# 25. Como adaptar o arquivo para VLAN sobre bond
+
+Em alguns ambientes, a rede principal do OpenShift será fornecida por uma VLAN tagged, em vez de uma VLAN apresentada sem tag ao servidor.
+
+Considere:
+
+```text
+eno1 + eno2
+     │
+     ▼
+   bond0
+     │
+     ▼
+  bond0.10
+     │
+     ▼
+192.168.10.11/24
+```
+
+A configuração de endereçamento deverá ser movida para a interface VLAN.
+
+## 25.1. Exemplo NMState
+
+```yaml
+networkConfig:
+
+  interfaces:
+
+    - name: eno1
+      type: ethernet
+      state: up
+      mtu: 1500
+      ipv4:
+        enabled: false
+      ipv6:
+        enabled: false
+
+    - name: eno2
+      type: ethernet
+      state: up
+      mtu: 1500
+      ipv4:
+        enabled: false
+      ipv6:
+        enabled: false
+
+    - name: bond0
+      type: bond
+      state: up
+      mtu: 1500
+
+      link-aggregation:
+        mode: active-backup
+
+        options:
+          primary: eno1
+          miimon: "150"
+
+        port:
+          - eno1
+          - eno2
+
+      ipv4:
+        enabled: false
+
+      ipv6:
+        enabled: false
+
+    - name: bond0.10
+      type: vlan
+      state: up
+      mtu: 1500
+
+      vlan:
+        base-iface: bond0
+        id: 10
+
+      ipv4:
+        enabled: true
+        dhcp: false
+
+        address:
+          - ip: 192.168.10.11
+            prefix-length: 24
+
+      ipv6:
+        enabled: false
+
+  dns-resolver:
+    config:
+      server:
+        - 192.168.10.2
+        - 192.168.10.3
+
+  routes:
+    config:
+      - destination: 0.0.0.0/0
+        next-hop-address: 192.168.10.1
+        next-hop-interface: bond0.10
+        table-id: 254
+```
+
+## 25.2. Diferença entre os dois modelos
+
+| Característica | Rede sem tag | VLAN tagged |
+|---|---|---|
+| Interface com IP | `bond0` | `bond0.10` |
+| Interface da rota padrão | `bond0` | `bond0.10` |
+| VLAN definida no NMState | Não | Sim |
+| Porta do switch | Access ou apresentação equivalente sem tag | Trunk compatível |
+| Identificação da VLAN no host | Não necessária | Necessária |
+
+O exemplo combina estruturas NMState de bonds e VLANs com o mecanismo `networkConfig` do IPI.
+
+A documentação de bonds e VLANs utilizada como apoio apresenta também exemplos do Agent-based Installer. A estrutura externa `agent-config.yaml` desse método não deve ser transferida para uma instalação IPI. O que estamos reaproveitando é a estrutura interna de configuração NMState.
+
+O desenho de VLAN sobre bond como interface principal, incluindo sua integração com `br-ex` e o ambiente de bootstrap, deverá ser homologado antes da utilização em produção.
+
+---
+
+# 26. O que acontece quando o instalador processa esse arquivo?
+
+Vamos acompanhar o comportamento esperado da arquitetura.
+
+```mermaid
+sequenceDiagram
+
+    autonumber
+
+    participant A as Administrador
+
+    participant I as Instalador
+
+    participant P as Provisioner
+
+    participant B as Bootstrap VM
+
+    participant R as Ironic
+
+    participant D as iDRAC
+
+    participant H as Servidor físico
+
+    participant C as Control Plane definitivo
+
+    A->>I: Fornece install-config.yaml
+
+    I->>I: Interpreta inventário e parâmetros do cluster
+
+    I->>P: Solicita criação da Bootstrap VM
+
+    P->>B: Inicializa VM pela bridge baremetal
+
+    B->>B: Configura IP, gateway e DNS do bootstrap
+
+    B->>R: Inicializa serviços de provisionamento
+
+    R->>D: Valida acesso Redfish e certificados
+
+    R->>D: Solicita associação da mídia virtual
+
+    D->>H: Inicializa imagem de provisionamento
+
+    H->>H: Disponibiliza configuração de rede do host
+
+    H->>R: Estabelece comunicação de provisionamento
+
+    R->>H: Inspeção e preparação
+
+    H->>H: Seleciona disco conforme rootDeviceHints
+
+    H->>H: Instala RHCOS
+
+    H->>C: Formação do control plane
+
+    B->>C: Transferência do gerenciamento
+
+    I->>P: Remove Bootstrap VM
+```
+
+A figura representa o fluxo funcional das operações.
+
+A aplicação específica das configurações de rede aos diferentes artefatos de boot e ao RHCOS permanente envolve mecanismos internos adicionais. A sequência detalhada de geração de cada artefato não foi estabelecida integralmente pelas referências desta aula.
+
+---
+
+# 27. Como validar o install-config.yaml antes da instalação
+
+Uma configuração dessa complexidade precisa ser validada em diferentes níveis.
+
+Não devemos considerar um arquivo pronto para provisionamento apenas porque ele possui indentação YAML válida.
+
+Existem pelo menos seis camadas de validação.
+
+| Camada | Verificação |
+|---|---|
+| Sintaxe YAML | Estrutura e indentação |
+| Schema do instalador | Campos e tipos reconhecidos pela release |
+| NMState | Configuração das interfaces de rede |
+| Inventário físico | MACs, BMCs, discos e roles |
+| Infraestrutura externa | DNS, gateway, NTP e conectividade |
+| Comportamento real | Teste controlado de provisionamento |
+
+---
+
+## 27.1. Validação do NMState
+
+A documentação recomenda utilizar:
+
+```bash
+nmstatectl gc <arquivo-de-configuracao>
+```
+
+Por exemplo, podemos preparar um arquivo temporário contendo apenas a configuração NMState do primeiro master.
+
+```yaml
+interfaces:
+
+  - name: eno1
+    type: ethernet
+    state: up
+    mtu: 1500
+    ipv4: {enabled: false}
+    ipv6: {enabled: false}
+
+  - name: eno2
+    type: ethernet
+    state: up
+    mtu: 1500
+    ipv4: {enabled: false}
+    ipv6: {enabled: false}
+
+  - name: bond0
+    type: bond
+    state: up
+    mtu: 1500
+
+    link-aggregation:
+      mode: active-backup
+      options:
+        primary: eno1
+        miimon: "150"
+      port:
+        - eno1
+        - eno2
+
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: 192.168.10.11
+          prefix-length: 24
+
+    ipv6:
+      enabled: false
+
+dns-resolver:
+  config:
+    server:
+      - 192.168.10.2
+      - 192.168.10.3
+
+routes:
+  config:
+    - destination: 0.0.0.0/0
+      next-hop-address: 192.168.10.1
+      next-hop-interface: bond0
+      table-id: 254
+```
+
+O conteúdo deve começar em `interfaces`, e não incluir a chave externa `networkConfig`.
+
+Depois:
+
+```bash
+nmstatectl gc master-01-network.yaml
+```
+
+O objetivo é verificar se a estrutura pode ser processada pelo NMState.
+
+A documentação alerta que o instalador não verifica completamente a sintaxe YAML interna do NMState.
+
+Consequentemente, um arquivo pode passar pela interpretação inicial do instalador e apresentar falha posteriormente durante a configuração da rede do servidor.
+
+> Utilize `nmstatectl gc` para gerar e verificar a configuração. Não execute indiscriminadamente `nmstatectl apply` no provisioner com o perfil destinado a outro servidor, pois isso poderá alterar a conectividade da própria máquina administrativa.
+
+---
+
+## 27.2. Validação do DNS
+
+```bash
+dig +short api.mgmt-01.example.com
+```
+
+Resultado esperado:
+
+```text
+192.168.10.5
+```
+
+```bash
+dig +short test.apps.mgmt-01.example.com
+```
+
+Resultado esperado:
+
+```text
+192.168.10.6
+```
+
+Para os masters:
+
+```bash
+dig -x 192.168.10.11 +short
+```
+
+```bash
+dig -x 192.168.10.12 +short
+```
+
+```bash
+dig -x 192.168.10.13 +short
+```
+
+Resultados esperados:
+
+```text
+master-01.mgmt-01.example.com.
+master-02.mgmt-01.example.com.
+master-03.mgmt-01.example.com.
+```
+
+Faça a mesma validação para os workers.
+
+Além disso, confirme a resolução mediante os dois servidores DNS:
+
+```bash
+dig @192.168.10.2 api.mgmt-01.example.com +short
+```
+
+```bash
+dig @192.168.10.3 api.mgmt-01.example.com +short
+```
+
+---
+
+## 27.3. Validação das interfaces físicas
+
+A partir de um ambiente de inventário ou sistema operacional temporário disponível no equipamento:
+
+```bash
+ip -br link
+```
+
+Exemplo esperado:
+
+```text
+lo               UNKNOWN
+eno1             UP
+eno2             UP
+eno3             DOWN
+eno4             DOWN
+```
+
+Depois:
+
+```bash
+ip link show eno1
+```
+
+```bash
+ip link show eno2
+```
+
+Compare os endereços MAC apresentados com o inventário do projeto.
+
+Um dos erros mais comuns na preparação de servidores físicos é assumir que equipamentos aparentemente idênticos sempre apresentarão a mesma nomenclatura de interfaces.
+
+A confirmação deve ser feita individualmente ou pelo inventário de hardware qualificado para o projeto.
+
+---
+
+## 27.4. Validação dos discos
+
+```bash
+lsblk -d -o NAME,SIZE,MODEL,SERIAL,WWN,TYPE
+```
+
+```bash
+ls -l /dev/disk/by-path/
+```
+
+Para cada equipamento, confirme:
+
+- Identificador persistente.
+- Capacidade.
+- Controladora.
+- Disco destinado ao sistema operacional.
+- Discos reservados para outras funções.
+- Ausência de dados que precisem ser preservados.
+
+Essa validação deverá ser realizada também para servidores que utilizam volumes RAID apresentados ao sistema operacional como um único dispositivo lógico.
+
+---
+
+## 27.5. Validação do BMC e Virtual Media
+
+Para cada equipamento, devemos confirmar:
+
+| Verificação | Resultado esperado |
+|---|---|
+| Endereço IP do BMC | Corresponde ao inventário |
+| Conectividade com o BMC | Disponível |
+| Usuário administrativo | Autorizado |
+| Protocolo Redfish | Compatível |
+| Virtual Media | Funcional |
+| System ID | Confirmado |
+| Firmware | Compatível com o procedimento |
+| CA | Disponível e confiável |
+| AutoAttach no Dell | Habilitado |
+| Acesso às portas 6180 e 6183 | Conforme fluxo documentado |
+
+A documentação do Dell iDRAC exige que o usuário informado possua privilégios administrativos.
+
+Além da comunicação do instalador com o BMC, precisamos considerar o acesso dos controladores aos serviços de provisionamento.
+
+📖 [BMC addressing for Dell iDRAC — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmc_addressing_for_dell_idrac_install_a_bare_metal_ipi_cluster)
+
+📖 [Port access for the out-of-band management IP address — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_out_of_band_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 28. Organização e proteção dos arquivos de instalação
+
+Para um ambiente de produção, recomendo separar os artefatos de planejamento dos artefatos utilizados diretamente pelo instalador.
+
+Exemplo de organização administrativa:
+
+```text
+mgmt-01/
+│
+├── inventory/
+│   ├── hardware.yaml
+│   ├── network.yaml
+│   └── storage.yaml
+│
+├── nmstate/
+│   ├── master-01.yaml
+│   ├── master-02.yaml
+│   ├── master-03.yaml
+│   ├── worker-01.yaml
+│   ├── worker-02.yaml
+│   └── worker-03.yaml
+│
+├── certificates/
+│   └── bmc-ca.pem
+│
+├── templates/
+│   └── install-config.yaml.template
+│
+├── protected/
+│   └── install-config.yaml.original
+│
+└── clusterconfigs/
+    └── install-config.yaml
+```
+
+Essa é uma proposta de organização para o projeto.
+
+Somente o diretório de instalação deverá ser entregue ao comando do instalador.
+
+## 28.1. Proteção do arquivo
+
+O arquivo de configuração consolidado contém ou pode conter:
+
+- Senhas dos BMCs.
+- Pull secret.
+- Endereços administrativos.
+- Inventário dos servidores.
+- Informações de rede.
+- Certificados.
+- Configurações de infraestrutura.
+
+Uma prática administrativa seria criar o diretório com permissões restritas.
+
+```bash
+mkdir -p ~/mgmt-01/clusterconfigs
+```
+
+```bash
+chmod 700 ~/mgmt-01/clusterconfigs
+```
+
+```bash
+chmod 600 ~/mgmt-01/clusterconfigs/install-config.yaml
+```
+
+A cópia original contendo credenciais também precisa permanecer protegida.
+
+Em uma futura automatização utilizando GitOps, a recomendação é manter templates e inventários não sensíveis sob versionamento e tratar as credenciais por mecanismos apropriados de gerenciamento de segredos.
+
+---
+
+# 29. Execução do instalador
+
+Somente depois de concluir as validações anteriores, estaremos em condições de iniciar o procedimento.
+
+A documentação do OpenShift 4.22 apresenta o comando:
+
+```bash
+./openshift-baremetal-install \
+  --dir ~/mgmt-01/clusterconfigs \
+  --log-level debug \
+  create cluster
+```
+
+O diretório foi adaptado para a organização proposta nesta aula.
+
+## 29.1. O que pode acontecer após esse comando?
+
+O processo poderá:
+
+- Criar a Bootstrap VM.
+- Estabelecer comunicação com os BMCs.
+- Controlar a inicialização dos servidores.
+- Associar mídias virtuais.
+- Iniciar operações de inspeção.
+- Limpar discos.
+- Instalar o RHCOS.
+- Reinicializar os equipamentos.
+- Formar o Management Cluster.
+
+> **Este comando inicia operações reais de provisionamento e pode provocar perda de dados nos servidores físicos selecionados. Não deve ser utilizado como simples mecanismo de validação de YAML.**
+
+📖 [Deploying the cluster via the OpenShift Container Platform installer — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-deploying_the_cluster_via_the_openshift_installer_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 30. Acompanhamento e troubleshooting da configuração
+
+## 30.1. Verificar o log do instalador
+
+```bash
+tail -f ~/mgmt-01/clusterconfigs/.openshift_install.log
+```
+
+O objetivo é identificar a fase atual da instalação e as mensagens de erro relacionadas ao inventário, provisionamento e bootstrap.
+
+## 30.2. Verificar a Bootstrap VM
+
+```bash
+sudo virsh list --all
+```
+
+Exemplo esperado durante a fase temporária:
+
+```text
+ Id   Name                       State
+------------------------------------------
+ 10   mgmt-01-abcde-bootstrap    running
+```
+
+## 30.3. Verificar os componentes do bootstrap
+
+Quando o acesso SSH estiver disponível na rede do exemplo:
+
+```bash
+ssh core@192.168.10.8
+```
+
+Depois:
+
+```bash
+sudo podman ps -a
+```
+
+Para os logs do Ironic:
+
+```bash
+sudo podman logs -f ironic
+```
+
+O nome do container deve ser confirmado no ambiente.
+
+## 30.4. Verificar os recursos após a API estar disponível
+
+```bash
+oc get nodes -o wide
+```
+
+```bash
+oc get baremetalhosts -A
+```
+
+```bash
+oc get machines -A
+```
+
+```bash
+oc get clusteroperators
+```
+
+```bash
+oc get pods -n openshift-machine-api -o wide
+```
+
+O objetivo é correlacionar as configurações declaradas no inventário inicial com o estado efetivo dos hosts físicos e dos nodes Kubernetes.
+
+---
+
+# 31. Problemas frequentes relacionados ao install-config.yaml
+
+## 31.1. Problema — Bootstrap VM criada, mas sem acesso externo
+
+### Configuração
+
+```yaml
+bootstrapExternalStaticIP: "192.168.10.8/24"
+bootstrapExternalStaticGateway: "192.168.10.1"
+```
+
+O parâmetro de DNS está ausente.
+
+### Possível consequência
+
+O instalador poderá utilizar o gateway como referência DNS.
+
+Caso o gateway não forneça resolução de nomes, o ambiente temporário poderá apresentar falhas para alcançar serviços necessários.
+
+### Investigação
+
+Confirme:
+
+```yaml
+bootstrapExternalStaticDNS: "192.168.10.2"
+```
+
+E verifique se a bridge `baremetal` está corretamente conectada.
+
+---
+
+## 31.2. Problema — Falha ao utilizar Virtual Media em servidores Dell
+
+### Configuração inadequada para esse cenário
+
+```yaml
+bmc:
+  address: redfish-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+```
+
+### Configuração documentada para Dell
+
+```yaml
+bmc:
+  address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+```
+
+Também devem ser investigados:
+
+- AutoAttach.
+- Firmware.
+- Certificados.
+- System ID.
+- Permissões do usuário.
+- Conectividade de retorno do BMC.
+
+---
+
+## 31.3. Problema — Host não encontra o disco de instalação
+
+### Mensagem possível
+
+```text
+No disks satisfied root device hints
+```
+
+### Hipóteses
+
+- WWN incorreto.
+- Identificador registrado para outro servidor.
+- Nome do dispositivo alterado.
+- Valor hexadecimal YAML interpretado inadequadamente.
+- Disco lógico não apresentado pela controladora.
+
+### Configuração correta do tipo de dado
+
+```yaml
+rootDeviceHints:
+  wwnWithExtension: "0x64cd98f04fde100024684cf3034da501"
+```
+
+As aspas são importantes para preservar a representação textual do identificador.
+
+---
+
+## 31.4. Problema — Instalação aceita o YAML, mas a rede do host não funciona
+
+### Hipótese
+
+Erro na configuração interna do NMState.
+
+Exemplo:
+
+```yaml
+link-aggregation:
+  mode: active-backup
+  port:
+    - eno1
+    - eno3
+```
+
+Entretanto, o hardware possui:
+
+```text
+eno1
+eno2
+```
+
+O arquivo pode possuir uma estrutura YAML válida, mas referenciar uma interface inexistente ou inadequada ao desenho.
+
+### Investigação
+
+- Confirmar nomes das interfaces.
+- Comparar endereços MAC.
+- Verificar as portas do switch.
+- Verificar o modo de bonding.
+- Validar o NMState separadamente.
+- Consultar o console remoto do equipamento.
+
+---
+
+## 31.5. Problema — Servidor recebe endereço, mas apresenta erro de hostname
+
+### Possíveis causas
+
+- Registro PTR inexistente.
+- Registro PTR incorreto.
+- Falha de resolução DNS durante o bootstrap.
+- DNS configurado incorretamente no NMState.
+
+Exemplo de validação:
+
+```bash
+dig -x 192.168.10.31 +short
+```
+
+Resultado esperado:
+
+```text
+worker-01.mgmt-01.example.com.
+```
+
+---
+
+## 31.6. Problema — Bond funciona com uma interface, mas falha durante a perda do enlace
+
+Esse cenário pode ocorrer quando a configuração é aceita e o tráfego funciona inicialmente, mas a infraestrutura alternativa não possui conectividade equivalente.
+
+Pontos de investigação:
+
+- Associação correta dos membros.
+- VLAN disponível nas duas portas.
+- Cabeamento.
+- Estado dos links.
+- Estratégia de monitoramento.
+- Disponibilidade dos switches.
+- Acesso ao gateway pelo enlace alternativo.
+
+Depois da instalação, quando for possível acessar o node:
+
+```bash
+cat /proc/net/bonding/bond0
+```
+
+O objetivo é verificar os membros ativos, as interfaces participantes e o estado observado pelo mecanismo de bonding.
+
+Uma instalação concluída com sucesso não comprova que a redundância física funciona corretamente durante uma falha real.
+
+---
+
+# 32. O que acontece com o install-config.yaml após a instalação?
+
+Essa é uma diferença importante entre um artefato de instalação e uma configuração administrativa contínua.
+
+Depois que o cluster está implantado, não devemos esperar que alterações posteriores no arquivo original sejam reconciliadas automaticamente.
+
+A documentação é explícita em relação ao campo `networkConfig`.
+
+Após o deployment, alterações nas interfaces dos hosts devem utilizar o Kubernetes NMState Operator.
+
+## 32.1. Comparação entre instalação e operação
+
+| Necessidade | Durante a instalação | Após a instalação |
+|---|---|---|
+| Configurar IP estático | `networkConfig` | Kubernetes NMState Operator |
+| Configurar bond | `networkConfig` | Kubernetes NMState Operator |
+| Configurar VLAN | `networkConfig` | Kubernetes NMState Operator |
+| Configurar rota adicional | `networkConfig` | Kubernetes NMState Operator |
+| Configurar DNS dos hosts | Configuração inicial de rede | Procedimento de administração suportado |
+| Selecionar disco para provisionamento | `rootDeviceHints` | Gerenciamento do ciclo de vida bare metal |
+| Gerenciar servidor físico | Inventário `hosts` | BareMetalHost e mecanismos de gerenciamento |
+| Expandir infraestrutura | `compute.replicas` e inventário inicial | Procedimentos de expansão do cluster |
+
+```mermaid
+flowchart LR
+
+    subgraph INSTALL["Instalação — Day 0"]
+
+        CONFIG["install-config.yaml"]
+
+        HOSTS["Inventário físico"]
+
+        NM["networkConfig"]
+
+        CONFIG --> HOSTS
+        CONFIG --> NM
+
+    end
+
+    subgraph RUNNING["Cluster operacional — Day 2"]
+
+        BMH["BareMetalHost"]
+
+        NNCP["NodeNetworkConfigurationPolicy"]
+
+        OPS["Operators"]
+
+    end
+
+    INSTALL -->|"Provisionamento"| RUNNING
+```
+
+Isso terá consequências importantes quando começarmos a administrar redes adicionais de armazenamento, Live Migration e conectividade externa das VMs.
+
+---
+
+# 33. Checklist final de revisão do install-config.yaml
+
+## 33.1. Identidade do cluster
+
+- [ ] `apiVersion: v1` configurado.
+- [ ] `baseDomain` correto.
+- [ ] Nome do cluster validado.
+- [ ] Domínio completo compatível com o DNS.
+- [ ] Registros de API e Ingress existentes.
+
+## 33.2. Redes OpenShift
+
+- [ ] `networkType: OVNKubernetes`.
+- [ ] `machineNetwork` correspondente à rede operacional.
+- [ ] `clusterNetwork` dimensionada.
+- [ ] `serviceNetwork` planejada.
+- [ ] Ausência de conflitos de endereçamento.
+- [ ] Planejamento das redes futuras dos Hosted Clusters.
+
+## 33.3. Bootstrap e provisionamento
+
+- [ ] `provisioningNetwork: Disabled`.
+- [ ] Bridge `baremetal` existente no provisioner.
+- [ ] IP estático do bootstrap reservado.
+- [ ] Formato de `bootstrapExternalStaticIP` confirmado para a release utilizada.
+- [ ] Gateway do bootstrap configurado.
+- [ ] DNS do bootstrap explicitamente configurado.
+- [ ] Endereços dos serviços de provisionamento planejados.
+- [ ] Comunicação entre BMCs e infraestrutura de provisionamento validada.
+
+## 33.4. BMC e Redfish
+
+- [ ] Endereços BMC corretos.
+- [ ] Credenciais administrativas disponíveis.
+- [ ] Driver compatível com o fabricante.
+- [ ] System ID validado.
+- [ ] Virtual Media funcional.
+- [ ] AutoAttach habilitado quando necessário.
+- [ ] Firmware compatível.
+- [ ] `bmcCACert` válido.
+- [ ] Validação dos certificados habilitada.
+
+## 33.5. Inventário dos servidores
+
+- [ ] Três entradas com `role: master`.
+- [ ] Quantidade de workers coerente com `compute.replicas`.
+- [ ] Nomes únicos.
+- [ ] Endereços MAC únicos.
+- [ ] Endereços BMC únicos.
+- [ ] BootMode validado.
+- [ ] Discos identificados individualmente.
+- [ ] WWNs representados como strings.
+- [ ] Dados que precisam ser preservados protegidos.
+
+## 33.6. NMState
+
+- [ ] Interfaces físicas presentes no hardware.
+- [ ] Modo de bonding suportado.
+- [ ] Interfaces corretamente associadas ao bond.
+- [ ] Endereço IP configurado na interface lógica correta.
+- [ ] Gateway correto.
+- [ ] DNS configurado.
+- [ ] Registros PTR válidos.
+- [ ] MTU compatível com os switches.
+- [ ] Ausência da opção `rotate` no DNS.
+- [ ] Configurações testadas com `nmstatectl gc`.
+
+## 33.7. Segurança e operação
+
+- [ ] Pull secret válido.
+- [ ] Chave SSH pública correta.
+- [ ] Arquivos de instalação protegidos.
+- [ ] Credenciais ausentes dos repositórios em texto aberto.
+- [ ] Cópia original protegida.
+- [ ] Console remoto dos servidores disponível.
+- [ ] Procedimento de recuperação de uma instalação malsucedida planejado.
+- [ ] Validação final utilizando o binário da release 4.22 selecionada.
+
+---
+
+# 34. Conclusões arquiteturais
+
+O `install-config.yaml` de uma instalação IPI Bare Metal representa uma combinação de elementos que, em ambientes VMware, normalmente estão distribuídos entre diferentes ferramentas de gerenciamento.
+
+```mermaid
+flowchart TB
+
+    INSTALL["install-config.yaml"]
+
+    INSTALL --> CLUSTER["Identidade e configuração OpenShift"]
+
+    INSTALL --> HARDWARE["Inventário físico"]
+
+    INSTALL --> BMC["Gerenciamento Redfish"]
+
+    INSTALL --> DISK["Seleção dos discos"]
+
+    INSTALL --> BOOT["Rede do bootstrap"]
+
+    INSTALL --> NETWORK["Rede individual dos hosts"]
+
+    NETWORK --> BOND["Bonds"]
+
+    NETWORK --> IP["IPs estáticos"]
+
+    NETWORK --> ROUTE["Gateways e rotas"]
+
+    NETWORK --> DNS["DNS"]
+
+    HARDWARE --> DEPLOY["Provisionamento físico"]
+
+    BMC --> DEPLOY
+
+    DISK --> DEPLOY
+
+    BOOT --> DEPLOY
+
+    NETWORK --> DEPLOY
+
+    CLUSTER --> DEPLOY
+
+    DEPLOY --> MGMT["Management Cluster OpenShift 4.22"]
+
+    MGMT --> VIRT["OpenShift Virtualization"]
+
+    MGMT --> MCE["Multicluster Engine"]
+
+    MCE --> HCP["Hosted Control Planes"]
+
+    VIRT --> WORKERS["Workers virtuais dos Hosted Clusters"]
+```
+
+Os principais conhecimentos que devem permanecer consolidados são:
+
+1. O inventário físico é parte fundamental da configuração IPI Bare Metal.
+2. O uso de Virtual Media permite eliminar a dependência de uma provisioning network dedicada.
+3. Uma instalação sem DHCP exige configuração explícita da conectividade da Bootstrap VM.
+4. A escolha do driver Redfish depende da implementação do controlador BMC.
+5. A validação dos certificados BMC deve integrar o planejamento de segurança.
+6. Os discos de instalação devem ser identificados por atributos persistentes.
+7. Cada servidor pode possuir uma configuração NMState individual.
+8. O endereço IP operacional deve ser associado à interface lógica adequada ao projeto.
+9. A sintaxe do NMState precisa ser validada separadamente.
+10. A configuração de instalação não substitui os mecanismos de administração contínua do OpenShift.
+11. A validação do inventário deve ocorrer antes de qualquer operação capaz de limpar ou instalar sistemas operacionais nos discos físicos.
+
+A qualidade desse arquivo terá impacto direto na previsibilidade da instalação, na repetibilidade das expansões futuras e na estabilidade da infraestrutura que hospedará os Hosted Clusters.
+
+---
+
+# 35. Referências oficiais consultadas
+
+## Red Hat OpenShift Container Platform 4.22 — Configuração do instalador
+
+| Assunto | Documentação oficial |
+|---|---|
+| Estrutura do install-config.yaml para Bare Metal | [Configuring the install-config.yaml file](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_the_install_config_file_install_a_bare_metal_ipi_cluster) |
+| Parâmetros adicionais, VIPs, bootstrap e BootMode | [Additional installation configuration parameters](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster) |
+| Instalação sem provisioning network | [Deploying with no provisioning network](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-modifying_install_config_for_no_provisioning_network_install_a_bare_metal_ipi_cluster) |
+| Pré-requisitos de instalação | [Verify bare metal IPI prerequisites](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-verify_bare_metal_ipi_prerequisites_intro_verify_bare_metal_ipi_prerequisites) |
+| Arquitetura e fluxo do provisionamento | [Installation overview](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites) |
+| Procedimento de implantação Bare Metal | [Install a bare metal IPI cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-install_a_bare_metal_ipi_cluster_intro_install_a_bare_metal_ipi_cluster) |
+| Execução do instalador | [Deploying the cluster via the OpenShift Container Platform installer](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-deploying_the_cluster_via_the_openshift_installer_install_a_bare_metal_ipi_cluster) |
+
+## Red Hat OpenShift Container Platform 4.22 — Redfish e BMC
+
+| Assunto | Documentação oficial |
+|---|---|
+| Endereçamento BMC para Dell | [BMC addressing for Dell iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmc_addressing_for_dell_idrac_install_a_bare_metal_ipi_cluster) |
+| Virtual Media, certificados e AutoAttach no Dell | [Redfish virtual media for Dell iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac) |
+| Virtual Media e certificados no HPE | [Redfish virtual media for HPE iLO](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_hpe_ilo) |
+| Redfish Network Boot | [Redfish network boot for iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_network_boot_for_idrac) |
+| IPMI e dependência de PXE | [IPMI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipmi) |
+| Portas de comunicação out-of-band | [Port access for the out-of-band management IP address](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_out_of_band_verify_bare_metal_ipi_prerequisites) |
+
+## Red Hat OpenShift Container Platform 4.22 — NMState, bonds e endereçamento
+
+| Assunto | Documentação oficial |
+|---|---|
+| Configuração de interfaces pelo install-config.yaml | [Configuring host network interfaces](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster) |
+| Configuração de NICs de duas portas e modos de bonding suportados | [Configuring host network interfaces for dual-port NIC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_dual_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster) |
+| Configuração das bridges do provisioner | [Configuring networking](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster) |
+| Configuração de interfaces físicas | [Configuring NICs](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_nics) |
+| Exemplo de interface VLAN com NMState | [Example: VLAN interface node network configuration policy](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_example_vlan_nncp) |
+| Requisitos de DNS | [DNS requirements](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_dns_verify_bare_metal_ipi_prerequisites) |
+| Reservas de IP e identidade dos nodes | [Reserving IP addresses for nodes with the DHCP server](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_reserving_ip_addresses_verify_bare_metal_ipi_prerequisites) |
+| Seleção do IP operacional | [The baremetal-runtimecfg tool](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_baremetal_runtimecfg_ip_assignment_install_a_bare_metal_ipi_cluster) |
+
+## Red Hat OpenShift Container Platform 4.22 — Preparação para virtualização e HCP
+
+| Assunto | Documentação oficial |
+|---|---|
+| Requisitos de alta disponibilidade | [High availability requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_ha_prepare_to_install_on_bare_metal) |
+| Requisitos de Live Migration | [Live migration requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_lm_verify_bare_metal_ipi_prerequisites) |
+| Pré-requisitos para Hosted Control Planes sobre KubeVirt | [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs) |
+
+---
