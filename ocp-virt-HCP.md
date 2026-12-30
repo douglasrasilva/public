@@ -13876,3 +13876,3435 @@ Os conceitos que precisam ficar consolidados são:
 
 ---
 
+# Fase 2 — Bare Metal e instalação do Management Cluster
+
+## Aula 3 — Arquitetura de rede para instalação IPI Bare Metal no OpenShift 4.22
+
+**Versão de referência — Red Hat OpenShift Container Platform 4.22**
+
+---
+
+# 1. Introdução
+
+Na aula anterior, estudamos a arquitetura de instalação IPI Bare Metal e compreendemos as responsabilidades do provisioner, da Bootstrap VM, do Ironic, do Bare Metal Operator e dos controladores BMC.
+
+Agora vamos aprofundar uma das etapas mais importantes da implantação de uma infraestrutura física OpenShift — o planejamento e a configuração das redes.
+
+Para quem possui experiência com OpenShift instalado via IPI em VMware, existe uma mudança significativa de responsabilidade.
+
+No VMware, normalmente recebemos uma infraestrutura previamente configurada contendo:
+
+- Distributed Virtual Switches (vDS).
+- Port Groups.
+- VLANs.
+- Uplinks redundantes.
+- Configurações de NIC Teaming.
+- Conectividade com o armazenamento.
+- Políticas de MTU.
+- Redes de gerenciamento.
+- Redes de vMotion.
+
+Ao instalar OpenShift diretamente sobre servidores físicos, precisamos compreender como essas responsabilidades serão distribuídas entre os switches físicos, as interfaces dos servidores, o RHCOS, o NetworkManager, o NMState, o Open vSwitch e o OVN-Kubernetes.
+
+Além disso, o processo de instalação bare metal possui dependências específicas de rede que precisam funcionar antes mesmo de o OpenShift estar operacional.
+
+Nesta aula, estudaremos:
+
+- Baremetal Network.
+- Provisioning Network.
+- Rede de gerenciamento BMC.
+- Instalação com e sem Provisioning Network.
+- Configuração das interfaces físicas.
+- Bridges do provisioner.
+- VLANs.
+- Bonds.
+- LACP.
+- NMState.
+- MTU.
+- Integração com OVN-Kubernetes.
+- Planejamento de rede para OpenShift Virtualization.
+- Troubleshooting das diferentes etapas de inicialização.
+
+O objetivo é construir uma arquitetura de rede adequada para um Management Cluster que posteriormente hospedará múltiplos Hosted Clusters.
+
+---
+
+# 2. Visão geral da arquitetura de rede
+
+A documentação do OpenShift 4.22 estabelece duas redes principais utilizadas na instalação IPI Bare Metal:
+
+- Uma rede roteável denominada `baremetal`.
+- Uma rede opcional, não roteável, denominada `provisioning`.
+
+Precisamos considerar também a conectividade com as interfaces de gerenciamento out-of-band dos servidores.
+
+Além dessas redes, nossa arquitetura de produção poderá apresentar redes adicionais destinadas ao armazenamento, à mobilidade das máquinas virtuais e à conectividade dos Hosted Clusters.
+
+## 2.1. Arquitetura física de referência
+
+```mermaid
+flowchart TB
+
+    subgraph EXTERNAL["Infraestrutura corporativa"]
+        DNS["DNS"]
+        NTP["NTP"]
+        REG["Registries"]
+        ADMIN["Administração"]
+        INTERNET["Internet ou Mirror Registry"]
+    end
+
+    subgraph NETWORK["Infraestrutura de rede"]
+
+        BM["VLAN 10<br/>Baremetal Network"]
+
+        PN["VLAN 20<br/>Provisioning Network"]
+
+        BMCNET["VLAN 30<br/>BMC / Out-of-Band"]
+
+        STG["VLAN 40<br/>Storage"]
+
+        MIG["VLAN 50<br/>Live Migration"]
+
+        VMNET["VLAN 60<br/>Redes das VMs"]
+
+    end
+
+    subgraph PROV["Provisioner RHEL"]
+
+        BRBM["Bridge baremetal"]
+
+        BRPN["Bridge provisioning"]
+
+        BOOT["Bootstrap VM"]
+
+        BOOT --> BRBM
+        BOOT --> BRPN
+
+    end
+
+    subgraph HOST["Servidor físico OpenShift"]
+
+        BMC["BMC"]
+
+        PXE["NIC de provisionamento"]
+
+        BOND0["bond0<br/>Rede principal"]
+
+        BOND1["bond1<br/>Redes adicionais"]
+
+        RHCOS["RHCOS"]
+
+        BOND0 --> RHCOS
+        BOND1 --> RHCOS
+
+    end
+
+    EXTERNAL --> BM
+
+    BM --> BRBM
+    PN --> BRPN
+
+    BM --> BOND0
+    PN --> PXE
+    BMCNET --> BMC
+
+    STG --> BOND1
+    MIG --> BOND1
+    VMNET --> BOND1
+
+    BM <-->|"Roteamento administrativo"| BMCNET
+
+    style BM fill:#bbdefb,stroke:#1565c0,color:#111
+    style PN fill:#ffe0b2,stroke:#ef6c00,color:#111
+    style BMCNET fill:#e1bee7,stroke:#7b1fa2,color:#111
+    style STG fill:#c8e6c9,stroke:#2e7d32,color:#111
+    style MIG fill:#fff9c4,stroke:#f9a825,color:#111
+    style VMNET fill:#b2dfdb,stroke:#00695c,color:#111
+```
+
+As VLANs e os endereçamentos utilizados nesta aula representam uma proposta de arquitetura. A Red Hat não exige que todas essas funções possuam VLANs ou interfaces físicas dedicadas.
+
+Precisamos distinguir os requisitos da instalação das decisões adicionais de engenharia para produção.
+
+📖 [Network requirements — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 3. Identificando todas as redes da plataforma
+
+Antes de entrarmos nos detalhes, vamos organizar as diferentes redes que existirão ao longo do projeto.
+
+| Rede | Finalidade | Necessária para IPI? | Roteabilidade |
+|---|---|---|---|
+| Baremetal Network | Rede operacional dos nodes | Sim | Roteável |
+| Provisioning Network | Provisionamento dos servidores físicos | Conforme estratégia de boot | Não roteável no modelo documentado |
+| BMC Network | Gerenciamento físico | Necessária para o fluxo de gerenciamento por BMC | Conforme desenho de gerenciamento |
+| Storage Network | Acesso aos volumes e armazenamento | Conforme solução | Conforme arquitetura |
+| Migration Network | Migração de VMs | Rede dedicada opcional | Conforme arquitetura |
+| Management Cluster Pod Network | Comunicação entre pods | Sim | Administrada pelo CNI |
+| Management Cluster Service Network | Serviços internos | Sim | Administrada pelo cluster |
+| VM Network | Conectividade das máquinas virtuais | Conforme configuração das VMs | Conforme arquitetura |
+| Hosted Cluster Pod Network | Pods dos Hosted Clusters | Posteriormente | Administrada pelo CNI do Hosted Cluster |
+| Hosted Cluster Service Network | Services dos Hosted Clusters | Posteriormente | Administrada pelo Hosted Cluster |
+
+Nesta aula, concentraremos nossos estudos principalmente nas redes que precisam estar disponíveis para instalar corretamente o Management Cluster.
+
+As redes adicionais de virtualização serão aprofundadas durante as Fases 3 e 5.
+
+---
+
+# 4. Baremetal Network
+
+## 4.1. O que é a Baremetal Network?
+
+A `baremetal network` é a rede roteável utilizada pelos servidores físicos que formarão o cluster OpenShift.
+
+Ela fornece a conectividade operacional principal dos hosts.
+
+Podemos associar essa rede, funcionalmente, à rede de infraestrutura em que as VMs masters e workers estavam conectadas no ambiente VMware.
+
+Entretanto, no bare metal, precisamos configurar diretamente as interfaces físicas e os elementos de rede associados.
+
+```mermaid
+flowchart TB
+
+    subgraph BM["Baremetal Network — 192.168.10.0/24"]
+
+        API["API VIP<br/>192.168.10.5"]
+
+        INGRESS["Ingress VIP<br/>192.168.10.6"]
+
+        PROV["Provisioner<br/>192.168.10.7"]
+
+        BOOT["Bootstrap VM<br/>192.168.10.8"]
+
+        M1["Master 01<br/>192.168.10.11"]
+
+        M2["Master 02<br/>192.168.10.12"]
+
+        M3["Master 03<br/>192.168.10.13"]
+
+        W1["Worker 01<br/>192.168.10.21"]
+
+        W2["Worker 02<br/>192.168.10.22"]
+
+        W3["Worker 03<br/>192.168.10.23"]
+
+    end
+
+    GW["Gateway<br/>192.168.10.1"]
+
+    DNS["DNS corporativo"]
+
+    NTP["NTP corporativo"]
+
+    REG["Registries"]
+
+    GW --> BM
+
+    GW --> DNS
+    GW --> NTP
+    GW --> REG
+
+    style BM fill:#e3f2fd,stroke:#1565c0,color:#111
+```
+
+## 4.2. Responsabilidades da Baremetal Network
+
+Essa rede participa de diferentes etapas do ciclo de vida do cluster:
+
+### Durante a instalação
+
+- Acesso aos serviços necessários ao bootstrap.
+- Comunicação operacional da Bootstrap VM.
+- Inicialização dos control plane nodes.
+- Comunicação entre os servidores físicos.
+- Acesso aos serviços de DNS e NTP.
+- Acesso aos registries ou ao mirror registry.
+- Disponibilização dos endpoints administrativos.
+
+### Após a instalação
+
+- Comunicação entre os nodes.
+- Acesso à API do Management Cluster.
+- Disponibilização dos serviços de infraestrutura.
+- Comunicação necessária ao funcionamento do CNI.
+- Acesso aos endpoints externos.
+- Comunicação com as interfaces BMC quando configuradas por meio dessa rede.
+- Transporte dos fluxos relacionados à infraestrutura OpenShift.
+
+---
+
+## 4.3. Relação com machineNetwork
+
+No arquivo `install-config.yaml`, a rede das máquinas é representada pela configuração:
+
+```yaml
+networking:
+  networkType: OVNKubernetes
+
+  machineNetwork:
+    - cidr: 192.168.10.0/24
+```
+
+O parâmetro `machineNetwork` identifica o espaço de endereçamento utilizado pelos hosts do cluster.
+
+No nosso cenário:
+
+```text
+Master 01: 192.168.10.11
+Master 02: 192.168.10.12
+Master 03: 192.168.10.13
+
+Worker 01: 192.168.10.21
+Worker 02: 192.168.10.22
+Worker 03: 192.168.10.23
+```
+
+Todos estão inseridos na rede:
+
+```text
+192.168.10.0/24
+```
+
+Já as redes internas de pods e serviços serão representadas por configurações diferentes.
+
+Exemplo didático:
+
+```yaml
+networking:
+  networkType: OVNKubernetes
+
+  machineNetwork:
+    - cidr: 192.168.10.0/24
+
+  clusterNetwork:
+    - cidr: 10.128.0.0/14
+      hostPrefix: 23
+
+  serviceNetwork:
+    - 172.30.0.0/16
+```
+
+| Parâmetro | Rede representada |
+|---|---|
+| `machineNetwork` | Rede dos servidores |
+| `clusterNetwork` | Endereçamento dos pods |
+| `serviceNetwork` | Endereçamento dos Services |
+| `networkType` | Plugin de rede utilizado |
+
+A seleção dos CIDRs precisa considerar as redes corporativas existentes e o planejamento futuro dos Hosted Clusters.
+
+O exemplo utiliza redes distintas para facilitar a compreensão e evitar conflitos no laboratório.
+
+---
+
+## 4.4. A Baremetal Network precisa possuir acesso à internet?
+
+A documentação de instalação sem provisioning network descreve uma rede baremetal roteável com acesso à internet para o cenário conectado.
+
+Em ambientes desconectados, o desenho deverá fornecer acesso aos serviços e conteúdos necessários por meio da infraestrutura local correspondente.
+
+Isso deverá ser contemplado no planejamento de:
+
+- Mirror registry.
+- DNS.
+- NTP.
+- Certificados.
+- Rotas.
+- Proxy, quando aplicável.
+- Disponibilidade das imagens de instalação.
+
+Não devemos confundir a necessidade de acesso aos conteúdos requeridos pelo instalador com uma obrigação universal de acesso irrestrito à internet.
+
+📖 [Node configuration without the provisioning network — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-node_configuration_without_the_provisioning_network)
+
+---
+
+# 5. Provisioning Network
+
+## 5.1. O que é a Provisioning Network?
+
+A `provisioning network` é uma rede utilizada pelo mecanismo de gerenciamento bare metal para instalar o sistema operacional nos servidores físicos.
+
+Na arquitetura IPI documentada, essa rede é:
+
+- Não roteável.
+- Isolada.
+- Utilizada para operações de provisionamento.
+- Necessária quando o processo utiliza PXE.
+- Opcional quando utilizada uma estratégia compatível com Virtual Media.
+
+Uma configuração de referência utiliza:
+
+```text
+172.22.0.0/24
+```
+
+Essa rede é diferente da rede em que os servidores executarão suas funções permanentes como nodes OpenShift.
+
+```mermaid
+flowchart TB
+
+    subgraph PROVISIONING["Provisioning Network — 172.22.0.0/24"]
+
+        PB["Provisioner<br/>Bridge provisioning"]
+
+        BOOT["Bootstrap VM<br/>172.22.0.2"]
+
+        SERVICE["Serviços de provisionamento permanentes<br/>172.22.0.3"]
+
+        DHCP["Faixa DHCP<br/>172.22.0.10 — 172.22.0.100"]
+
+        M1["Master 01<br/>NIC PXE"]
+
+        M2["Master 02<br/>NIC PXE"]
+
+        M3["Master 03<br/>NIC PXE"]
+
+        W1["Worker 01<br/>NIC PXE"]
+
+        W2["Worker 02<br/>NIC PXE"]
+
+        BOOT --> DHCP
+        DHCP --> M1
+        DHCP --> M2
+        DHCP --> M3
+        DHCP --> W1
+        DHCP --> W2
+
+    end
+
+    style PROVISIONING fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+---
+
+## 5.2. Por que utilizar uma rede isolada?
+
+Durante o provisionamento PXE, o servidor físico ainda não possui o sistema operacional permanente configurado.
+
+Ele precisa descobrir como inicializar o ambiente de instalação.
+
+No modelo gerenciado, o próprio OpenShift disponibiliza serviços de provisionamento, incluindo DHCP e mecanismos de boot.
+
+Se existir um servidor DHCP não previsto atendendo ao mesmo domínio de broadcast, poderão ocorrer comportamentos como:
+
+- Atribuição de endereço IP incorreto.
+- Recebimento de informações inesperadas de boot.
+- Inicialização por um servidor PXE diferente.
+- Falha na comunicação com o ambiente de provisionamento.
+- Instalação interrompida.
+
+A documentação estabelece que uma rede de provisionamento configurada como `Managed` não deve possuir outro servidor DHCP.
+
+Por esse motivo, uma VLAN dedicada e isolada é uma implementação apropriada para esse modelo.
+
+> **Cuidado:** conectar uma provisioning network gerenciada diretamente a uma VLAN corporativa que já possui um serviço DHCP pode comprometer a instalação e interferir em outros equipamentos dessa rede.
+
+---
+
+## 5.3. Fluxo de comunicação durante o boot PXE
+
+Vamos acompanhar a instalação de um servidor físico utilizando a provisioning network.
+
+```mermaid
+sequenceDiagram
+
+    autonumber
+
+    participant IR as Ironic
+
+    participant BMC as BMC
+
+    participant NIC as NIC PXE do servidor
+
+    participant DHCP as Ironic dnsmasq
+
+    participant TFTP as Serviço de boot
+
+    participant HTTP as Ironic HTTP Server
+
+    participant IPA as Ironic Python Agent
+
+    IR->>BMC: Solicita inicialização pela rede
+
+    BMC->>NIC: Inicia o servidor
+
+    NIC->>DHCP: Solicita endereço e informações de boot
+
+    DHCP-->>NIC: Entrega IP e informações do servidor TFTP
+
+    NIC->>TFTP: Solicita componentes iniciais de boot
+
+    TFTP-->>NIC: Disponibiliza arquivos de inicialização
+
+    NIC->>HTTP: Solicita sistema de arquivos da imagem Live
+
+    HTTP-->>NIC: Entrega conteúdo da imagem
+
+    NIC->>IPA: Inicializa ambiente temporário
+
+    IPA->>IR: Disponibiliza inventário do hardware
+
+    IR->>IPA: Coordena provisionamento
+
+    IPA->>IPA: Executa coreos-installer
+```
+
+A sequência demonstra por que o acesso ao BMC representa apenas o primeiro estágio da instalação.
+
+É perfeitamente possível observar:
+
+```text
+BMC acessível:                  Sim
+Servidor liga:                 Sim
+Boot PXE inicia:               Sim
+Endereço DHCP recebido:         Não
+Instalação concluída:           Não
+```
+
+Nesse caso, devemos investigar a rede de provisionamento e o caminho utilizado pela NIC de boot.
+
+📖 [Installation overview — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 6. Os três modos de Provisioning Network
+
+A documentação do OpenShift 4.22 estabelece três configurações para o parâmetro:
+
+```yaml
+platform:
+  baremetal:
+    provisioningNetwork: Managed
+```
+
+Os valores disponíveis são:
+
+- `Managed`
+- `Unmanaged`
+- `Disabled`
+
+Essa escolha altera significativamente as dependências de infraestrutura.
+
+---
+
+## 6.1. Managed
+
+O modo `Managed` é o padrão documentado.
+
+Nesse modelo, o OpenShift administra os serviços da provisioning network, incluindo DHCP e TFTP.
+
+```mermaid
+flowchart TB
+
+    subgraph OCP["Infraestrutura IPI"]
+
+        IR["Ironic"]
+
+        DHCP["DHCP gerenciado"]
+
+        TFTP["TFTP gerenciado"]
+
+        HTTP["HTTP Server"]
+
+        IR --> DHCP
+        IR --> TFTP
+        IR --> HTTP
+
+    end
+
+    PN["Provisioning Network isolada"]
+
+    DHCP --> PN
+    TFTP --> PN
+    HTTP --> PN
+
+    PN --> M1["Master 01"]
+    PN --> M2["Master 02"]
+    PN --> M3["Master 03"]
+    PN --> W1["Worker 01"]
+```
+
+### Exemplo de configuração
+
+```yaml
+platform:
+  baremetal:
+    provisioningNetwork: Managed
+
+    provisioningNetworkCIDR: 172.22.0.0/24
+
+    provisioningDHCPRange: "172.22.0.10,172.22.0.100"
+
+    bootstrapProvisioningIP: 172.22.0.2
+
+    clusterProvisioningIP: 172.22.0.3
+```
+
+### Comportamento esperado
+
+- O processo de instalação administra os serviços de provisionamento.
+- A rede deve estar adequadamente isolada.
+- Não deve existir outro servidor DHCP concorrente.
+- Os servidores físicos precisam alcançar os serviços pela interface destinada ao provisionamento.
+
+Esse é um modelo interessante para ambientes com infraestrutura dedicada e necessidade de controle do ciclo de vida dos servidores.
+
+---
+
+## 6.2. Unmanaged
+
+No modo `Unmanaged`, a provisioning network continua existindo, mas o administrador assume a responsabilidade pela configuração manual do DHCP.
+
+```mermaid
+flowchart TB
+
+    DHCP["DHCP administrado externamente"]
+
+    IR["Ironic"]
+
+    PN["Provisioning Network"]
+
+    DHCP --> PN
+
+    IR --> PN
+
+    PN --> M1["Master 01"]
+
+    PN --> M2["Master 02"]
+
+    PN --> W1["Worker 01"]
+```
+
+Configuração:
+
+```yaml
+platform:
+  baremetal:
+    provisioningNetwork: Unmanaged
+
+    provisioningNetworkCIDR: 172.22.0.0/24
+```
+
+A documentação recomenda Virtual Media nesse cenário, embora PXE continue disponível quando necessário.
+
+### Quando considerar esse modelo?
+
+Como decisão de arquitetura, ele pode ser avaliado quando:
+
+- Existe uma infraestrutura de DHCP corporativa destinada ao provisionamento.
+- A administração dos serviços de rede é centralizada em outra equipe.
+- É necessário manter controle externo sobre a distribuição de endereços.
+- Existe um processo corporativo consolidado de boot via rede.
+
+O DHCP externo precisa fornecer as informações apropriadas ao fluxo escolhido. A simples existência de um servidor DHCP não garante que o PXE funcionará corretamente.
+
+---
+
+## 6.3. Disabled
+
+No modo `Disabled`, a instalação não utiliza uma provisioning network separada.
+
+```yaml
+platform:
+  baremetal:
+    provisioningNetwork: Disabled
+```
+
+Nesse cenário de instalação IPI, a documentação exige um método de provisionamento compatível com Virtual Media.
+
+Exemplos:
+
+```text
+redfish-virtualmedia://
+```
+
+```text
+idrac-virtualmedia://
+```
+
+A escolha depende do fabricante e da implementação do BMC.
+
+```mermaid
+flowchart TB
+
+    subgraph NETWORK["Rede Baremetal roteável"]
+
+        PROV["Provisioner"]
+
+        BOOT["Bootstrap VM"]
+
+        IR["Ironic"]
+
+        M1["Master 01"]
+
+        M2["Master 02"]
+
+        W1["Worker 01"]
+
+    end
+
+    subgraph OOB["Rede de gerenciamento"]
+
+        BMC1["BMC Master 01"]
+
+        BMC2["BMC Master 02"]
+
+        BMC3["BMC Worker 01"]
+
+    end
+
+    BOOT --> IR
+
+    IR --> BMC1
+    IR --> BMC2
+    IR --> BMC3
+
+    BMC1 --> M1
+    BMC2 --> M2
+    BMC3 --> W1
+```
+
+### Requisitos importantes
+
+A documentação estabelece que:
+
+- O PXE exige provisioning network.
+- Sem provisioning network, devem ser utilizados mecanismos de Virtual Media no fluxo IPI.
+- Quando utilizado gerenciamento de energia, os BMCs precisam estar acessíveis pela baremetal network.
+- Devem ser disponibilizados dois endereços IP na baremetal network para os serviços de provisionamento.
+
+Esse último requisito merece atenção durante a elaboração do inventário de endereços.
+
+Desabilitar a provisioning network não elimina os serviços de provisionamento. A conectividade necessária a esses serviços passa a utilizar a infraestrutura disponível na rede baremetal.
+
+📖 [Deploying with no provisioning network — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-modifying_install_config_for_no_provisioning_network_install_a_bare_metal_ipi_cluster)
+
+📖 [Additional installation configuration parameters — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 6.4. Comparação consolidada
+
+| Característica | Managed | Unmanaged | Disabled |
+|---|---|---|---|
+| Provisioning network | Sim | Sim | Não |
+| DHCP de provisionamento | Administrado pela plataforma | Administrado externamente | Não utilizado como rede dedicada |
+| PXE | Disponível | Disponível | Não |
+| Virtual Media | Possível conforme configuração | Recomendado | Necessário no fluxo IPI |
+| Interface dedicada ao provisionamento | Prevista no modelo documentado | Prevista no modelo documentado | Dispensada |
+| Dependência de compatibilidade Virtual Media | Conforme estratégia | Conforme estratégia | Sim |
+| IPs dos serviços de provisionamento | Provisioning network | Provisioning network | Baremetal network |
+| Configuração totalmente estática | Provisionamento ainda utiliza dnsmasq no modelo indicado | Requer avaliação específica | Virtual Media permite o fluxo totalmente estático |
+
+---
+
+# 7. Planejamento dos endereços IP de provisionamento
+
+A documentação apresenta parâmetros específicos para identificar os serviços de provisionamento durante e depois da instalação.
+
+## 7.1. bootstrapProvisioningIP
+
+```yaml
+bootstrapProvisioningIP: 172.22.0.2
+```
+
+Representa o endereço utilizado pela Bootstrap VM para disponibilizar os serviços de provisionamento enquanto os control plane nodes estão sendo implantados.
+
+Por padrão, corresponde ao segundo endereço IP da sub-rede de provisionamento.
+
+## 7.2. clusterProvisioningIP
+
+```yaml
+clusterProvisioningIP: 172.22.0.3
+```
+
+Representa o endereço utilizado pelos serviços de provisionamento dentro do cluster permanente.
+
+Por padrão, corresponde ao terceiro endereço IP da sub-rede.
+
+## 7.3. provisioningDHCPRange
+
+```yaml
+provisioningDHCPRange: "172.22.0.10,172.22.0.100"
+```
+
+Define a faixa de endereços utilizada para o provisionamento dos servidores.
+
+## 7.4. provisioningNetworkCIDR
+
+```yaml
+provisioningNetworkCIDR: 172.22.0.0/24
+```
+
+Identifica o bloco de endereçamento destinado à provisioning network.
+
+### Exemplo consolidado
+
+| Endereço | Finalidade |
+|---|---|
+| `172.22.0.0` | Identificação da rede |
+| `172.22.0.1` | Endereço reservado no projeto para o provisioner |
+| `172.22.0.2` | Serviços de provisionamento da Bootstrap VM |
+| `172.22.0.3` | Serviços de provisionamento do cluster permanente |
+| `172.22.0.10–100` | Faixa DHCP de provisionamento |
+| `172.22.0.101–254` | Disponibilidade adicional conforme planejamento |
+| `172.22.0.255` | Broadcast da sub-rede IPv4 |
+
+O endereço `.1` é uma escolha do exemplo, sem implicar a necessidade de um gateway nessa rede isolada.
+
+---
+
+## 7.5. O que muda durante o pivot?
+
+Na aula anterior, estudamos a transferência do gerenciamento da Bootstrap VM para o control plane definitivo.
+
+Essa mudança também possui consequências para a rede.
+
+### Durante o bootstrap
+
+```mermaid
+flowchart LR
+
+    HOST["Servidor físico"]
+
+    BOOT["Bootstrap VM<br/>172.22.0.2"]
+
+    IR["Ironic temporário"]
+
+    HOST <--> BOOT
+
+    BOOT --> IR
+```
+
+### Após a transferência do gerenciamento
+
+```mermaid
+flowchart LR
+
+    HOST["Servidor físico ou novo worker"]
+
+    CLUSTER["Serviços permanentes<br/>172.22.0.3"]
+
+    IR["Ironic do Management Cluster"]
+
+    HOST <--> CLUSTER
+
+    CLUSTER --> IR
+```
+
+Os serviços permanentes precisam possuir conectividade adequada para continuar as operações de gerenciamento bare metal.
+
+Por isso, uma instalação que provisiona corretamente os masters, mas apresenta problemas posteriores na instalação dos workers, pode exigir investigação da conectividade disponível após a transferência de controle.
+
+---
+
+# 8. A rede de gerenciamento BMC
+
+## 8.1. O que é uma rede out-of-band?
+
+A rede out-of-band (OOB) permite administrar os servidores físicos por meio dos seus controladores BMC.
+
+Ela fornece uma perspectiva de gerenciamento independente da conectividade operacional do servidor.
+
+```mermaid
+flowchart TB
+
+    subgraph SERVER["Servidor físico"]
+
+        BMC["BMC<br/>192.168.100.11"]
+
+        subgraph OS["Sistema operacional"]
+
+            NIC1["Interface principal<br/>192.168.10.11"]
+
+            NIC2["Interface de provisionamento"]
+
+            RHCOS["RHCOS"]
+
+            NIC1 --> RHCOS
+            NIC2 --> RHCOS
+
+        end
+
+        BMC --> HW["Controle administrativo do hardware"]
+
+    end
+
+    OOB["Rede de gerenciamento"] --> BMC
+
+    BM["Baremetal Network"] --> NIC1
+
+    PN["Provisioning Network"] --> NIC2
+```
+
+Um servidor pode apresentar:
+
+```text
+Sistema operacional: Desligado
+Interface operacional: Indisponível
+API do OpenShift: Inacessível
+BMC: Acessível
+```
+
+Essa independência permite realizar operações físicas mesmo quando o servidor apresenta problemas no sistema operacional ou ainda não foi instalado.
+
+---
+
+## 8.2. A comunicação com o BMC é bidirecional?
+
+Essa é uma questão especialmente importante no planejamento de firewall.
+
+Normalmente, a equipe de infraestrutura considera o seguinte fluxo:
+
+```text
+Provisioner → BMC
+```
+
+Entretanto, a documentação do IPI Bare Metal 4.22 identifica também requisitos de acesso no sentido contrário.
+
+O endereço de gerenciamento out-of-band deve possuir acesso à porta `6180` no provisioner e nos control plane nodes do OpenShift.
+
+Para instalações utilizando Virtual Media, como Redfish, a documentação também estabelece a necessidade da porta TLS `6183`.
+
+```mermaid
+sequenceDiagram
+
+    participant I as Infraestrutura de provisionamento
+
+    participant B as BMC
+
+    participant P as Provisioner
+
+    participant M as Control Plane Nodes
+
+    I->>B: Operações administrativas pelo protocolo BMC
+
+    B->>P: Acesso aos serviços de provisionamento
+
+    B->>M: Acesso aos serviços permanentes
+
+    Note over B,M: Portas documentadas 6180 e 6183 TLS para Virtual Media
+```
+
+### Matriz parcial de comunicação
+
+| Origem | Destino | Porta | Finalidade |
+|---|---|---:|---|
+| Infraestrutura de provisionamento | BMC IPMI | 623 | Gerenciamento IPMI |
+| Infraestrutura de provisionamento | BMC Redfish | Conforme endpoint HTTPS | Gerenciamento Redfish |
+| Rede BMC | Provisioner | 6180 | Acesso aos serviços de provisionamento |
+| Rede BMC | Control plane nodes | 6180 | Comunicação com serviços de provisionamento |
+| Rede BMC | Infraestrutura de provisionamento | 6183 | TLS para Virtual Media |
+
+A tabela destaca os fluxos relacionados ao gerenciamento físico. Ela não representa a matriz completa de firewall do OpenShift.
+
+> **Erro de projeto que devemos evitar:** liberar o acesso administrativo ao iDRAC ou iLO e bloquear o caminho necessário para o BMC obter os conteúdos disponibilizados pela infraestrutura de provisionamento.
+
+📖 [Port access for the out-of-band management IP address — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_out_of_band_verify_bare_metal_ipi_prerequisites)
+
+---
+
+## 8.3. Dependência da rede BMC após a instalação
+
+Na futura arquitetura com OpenShift Virtualization, a comunicação com os BMCs também será importante para mecanismos de recuperação de falhas físicas.
+
+O Fence Agents Remediation (FAR), por exemplo, exige uma interface de gerenciamento acessível pela rede dos pods Kubernetes.
+
+Em ambientes hiperconvergentes, a documentação do OpenShift Virtualization 4.22 estabelece a utilização desse mecanismo de remediação.
+
+Portanto, precisamos considerar três perspectivas de acesso:
+
+```mermaid
+flowchart TB
+
+    PROV["Provisioner e Bootstrap VM"]
+
+    IRONIC["Ironic permanente"]
+
+    FAR["Fence Agents Remediation"]
+
+    FIREWALL["Firewall administrativo"]
+
+    BMC["Rede BMC"]
+
+    PROV --> FIREWALL
+
+    IRONIC --> FIREWALL
+
+    FAR --> FIREWALL
+
+    FIREWALL --> BMC
+```
+
+O acesso deve ser planejado de forma restrita às origens e aos serviços autorizados.
+
+📖 [Node remediation strategies for OpenShift Virtualization — OpenShift Virtualization 4.22](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_node_remediation_strategies)
+
+---
+
+# 9. Configuração das interfaces físicas dos servidores
+
+A documentação do IPI Bare Metal 4.22 apresenta requisitos específicos para a associação das NICs às redes de instalação.
+
+## 9.1. Cenário com Provisioning Network
+
+No exemplo documentado:
+
+| Interface | Rede | PXE | Ordem de boot |
+|---|---|---|---:|
+| NIC1 | Provisioning | Habilitado | 1 |
+| NIC2 | Baremetal | Desabilitado nos nodes do cluster | 2 |
+
+A documentação orienta habilitar PXE na interface utilizada para provisionamento e desabilitá-lo nas demais interfaces dos control plane e worker nodes.
+
+Também alerta que inconsistências entre os nodes podem causar falhas na instalação.
+
+```mermaid
+flowchart LR
+
+    subgraph SERVER["Servidor OpenShift"]
+
+        NIC1["NIC1<br/>eno1<br/>PXE habilitado"]
+
+        NIC2["NIC2<br/>eno2<br/>PXE desabilitado"]
+
+        BMC["BMC"]
+
+    end
+
+    NIC1 --> PN["VLAN 20<br/>Provisioning"]
+
+    NIC2 --> BM["VLAN 10<br/>Baremetal"]
+
+    BMC --> OOB["VLAN 30<br/>Gerenciamento"]
+```
+
+A NIC destinada à baremetal network pode variar de posição, desde que não seja a interface selecionada para a provisioning network.
+
+O procedimento básico documentado concentra-se nas duas interfaces principais de instalação, embora o servidor possa possuir interfaces adicionais.
+
+Essas interfaces adicionais podem ser utilizadas nos desenhos mais avançados de rede.
+
+📖 [Configuring NICs — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_nics)
+
+📖 [Node configuration when using the provisioning network — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-node_configuration_when_using_the_provisioning_network)
+
+---
+
+## 9.2. Cenário sem Provisioning Network
+
+A documentação estabelece que o processo de instalação sem provisioning network pode utilizar uma única NIC operacional no servidor.
+
+```mermaid
+flowchart LR
+
+    subgraph SERVER["Servidor OpenShift"]
+
+        NIC1["NIC operacional"]
+
+        BMC["BMC com Virtual Media"]
+
+    end
+
+    NIC1 --> BM["Baremetal Network"]
+
+    BMC --> OOB["Rede de gerenciamento"]
+```
+
+Isso representa o requisito funcional básico do fluxo.
+
+Para nossa futura arquitetura de produção, ainda consideraremos a utilização de interfaces redundantes e bonds.
+
+---
+
+## 9.3. O papel do bootMACAddress
+
+No inventário do `install-config.yaml`, cada servidor pode ser identificado por meio do endereço MAC associado ao boot.
+
+```yaml
+hosts:
+  - name: mgmt-master-01
+    role: master
+
+    bmc:
+      address: ipmi://192.168.100.11:623
+      username: "<usuario>"
+      password: "<senha>"
+
+    bootMACAddress: "00:11:22:33:44:01"
+```
+
+A documentação orienta utilizar `bootMACAddress` para permitir ao Ironic identificar a interface relevante em versões a partir do OpenShift 4.9, em substituição à dependência do nome da interface fornecido por `provisioningNetworkInterface`.
+
+Essa característica é importante quando o parque possui equipamentos cujas interfaces possuem nomes diferentes.
+
+Exemplo:
+
+| Servidor | Interface Linux | MAC de boot |
+|---|---|---|
+| Master 01 | `eno1` | `00:11:22:33:44:01` |
+| Master 02 | `ens1f0` | `00:11:22:33:44:02` |
+| Master 03 | `enp65s0f0` | `00:11:22:33:44:03` |
+
+O endereço MAC ajuda a correlacionar o inventário físico com a interface utilizada durante o provisionamento.
+
+Mesmo assim, a padronização do cabeamento e da associação das interfaces continua sendo extremamente importante.
+
+---
+
+# 10. Bridges do provisioner
+
+O provisioner executa uma máquina virtual de bootstrap utilizando KVM e libvirt.
+
+Essa VM precisa possuir conectividade com as redes envolvidas na instalação.
+
+Para isso, a documentação apresenta a criação de bridges Linux no provisioner.
+
+## 10.1. Arquitetura com duas bridges
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner RHEL 9.8"]
+
+        subgraph BOOT["Bootstrap VM"]
+
+            VNIC1["Interface virtual 01"]
+
+            VNIC2["Interface virtual 02"]
+
+        end
+
+        BRBM["Linux Bridge<br/>baremetal"]
+
+        BRPN["Linux Bridge<br/>provisioning"]
+
+        NIC1["Interface física<br/>eno1"]
+
+        NIC2["Interface física<br/>eno2"]
+
+        VNIC1 --> BRBM
+
+        VNIC2 --> BRPN
+
+        BRBM --> NIC1
+
+        BRPN --> NIC2
+
+    end
+
+    NIC1 --> BM["Baremetal Network"]
+
+    NIC2 --> PN["Provisioning Network"]
+
+    style BRBM fill:#bbdefb,stroke:#1565c0,color:#111
+    style BRPN fill:#ffe0b2,stroke:#ef6c00,color:#111
+```
+
+Essas bridges permitem conectar as interfaces virtuais da Bootstrap VM às redes físicas correspondentes.
+
+Na comparação com VMware, você pode imaginar funcionalmente uma VM com duas vNICs conectadas a dois Port Groups distintos.
+
+---
+
+## 10.2. Parâmetros do instalador
+
+A documentação apresenta os parâmetros:
+
+```yaml
+platform:
+  baremetal:
+    externalBridge: baremetal
+    provisioningBridge: provisioning
+```
+
+| Parâmetro | Finalidade |
+|---|---|
+| `externalBridge` | Nome da bridge conectada à baremetal network |
+| `provisioningBridge` | Nome da bridge conectada à provisioning network |
+
+Os nomes padrão documentados são `baremetal` e `provisioning`.
+
+---
+
+## 10.3. Exemplo de configuração NMState da bridge baremetal
+
+Considere uma interface física `eno1` conectada à rede operacional.
+
+O exemplo abaixo adapta a estrutura apresentada pela documentação para uma bridge com endereço dinâmico.
+
+```yaml
+interfaces:
+  - name: eno1
+    type: ethernet
+    state: up
+    ipv4:
+      enabled: false
+    ipv6:
+      enabled: false
+
+  - name: baremetal
+    type: linux-bridge
+    state: up
+
+    ipv4:
+      enabled: true
+      dhcp: true
+
+    bridge:
+      options:
+        stp:
+          enabled: false
+
+      port:
+        - name: eno1
+```
+
+### O que está acontecendo?
+
+A interface física participa da bridge `baremetal`.
+
+A configuração de endereçamento IP está associada à bridge, enquanto a interface Ethernet funciona como porta dessa estrutura.
+
+```text
+Endereço IP
+    │
+    ▼
+Bridge baremetal
+    │
+    ▼
+Interface eno1
+    │
+    ▼
+Switch físico
+```
+
+## 10.4. Verificando as bridges
+
+No provisioner:
+
+```bash
+sudo nmcli con show
+```
+
+Exemplo de resultado:
+
+```text
+NAME             TYPE       DEVICE
+baremetal        bridge     baremetal
+provisioning     bridge     provisioning
+Wired connection ethernet   eno1
+Wired connection ethernet   eno2
+```
+
+Outras consultas úteis para inspeção:
+
+```bash
+ip -br address
+```
+
+```bash
+ip -br link
+```
+
+```bash
+ip route
+```
+
+```bash
+nmstatectl show
+```
+
+O objetivo é verificar se:
+
+- As bridges existem.
+- As portas físicas estão associadas corretamente.
+- Os endereços foram configurados na interface apropriada.
+- A rota padrão utiliza o caminho esperado.
+- A rede de provisionamento permanece isolada.
+
+> **Cuidado:** alterações de bridges podem interromper a própria sessão SSH utilizada para administrar o provisioner. Planeje acesso alternativo ao console antes de aplicar mudanças na interface de gerenciamento.
+
+A documentação também descreve mecanismos de rollback do NMState para alterações de conectividade.
+
+📖 [Configuring networking — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 11. VLANs na arquitetura IPI Bare Metal
+
+## 11.1. Separação lógica das redes
+
+Em um datacenter corporativo, normalmente queremos separar os diferentes tipos de tráfego.
+
+Um exemplo de planejamento seria:
+
+| VLAN | Nome | Sub-rede | Finalidade |
+|---:|---|---|---|
+| 10 | OCP-BAREMETAL | `192.168.10.0/24` | Rede principal |
+| 20 | OCP-PROVISIONING | `172.22.0.0/24` | Provisionamento físico |
+| 30 | OCP-BMC | `192.168.100.0/24` | Gerenciamento físico |
+| 40 | OCP-STORAGE | `192.168.40.0/24` | Acesso ao armazenamento |
+| 50 | OCP-MIGRATION | `192.168.50.0/24` | Mobilidade das VMs |
+| 60 | HCP-PROD | `192.168.60.0/24` | Rede externa de VMs de produção |
+| 70 | HCP-HML | `192.168.70.0/24` | Rede externa de VMs de homologação |
+| 80 | HCP-DEV | `192.168.80.0/24` | Rede externa de VMs de desenvolvimento |
+
+Essa separação é uma proposta de projeto.
+
+A definição final deve considerar os requisitos de segurança, roteamento, capacidade física e conectividade das aplicações.
+
+---
+
+## 11.2. Portas Access e Trunk
+
+Existem duas maneiras comuns de disponibilizar uma VLAN a uma interface física.
+
+### Access — Tráfego sem tag na interface do servidor
+
+```mermaid
+flowchart LR
+
+    SW["Switch<br/>Porta Access VLAN 20"]
+
+    NIC["Interface eno1"]
+
+    OS["Servidor físico"]
+
+    SW -->|"Frames sem tag"| NIC
+
+    NIC --> OS
+```
+
+Nesse modelo, a classificação da VLAN é realizada pelo switch.
+
+O servidor recebe o tráfego sem precisar criar uma subinterface VLAN para aquela rede.
+
+### Trunk — Múltiplas VLANs identificadas por tags
+
+```mermaid
+flowchart LR
+
+    SW["Switch<br/>Trunk 40, 50 e 60"]
+
+    NIC["Interface física ou bond"]
+
+    V40["VLAN 40<br/>Storage"]
+
+    V50["VLAN 50<br/>Migração"]
+
+    V60["VLAN 60<br/>VMs"]
+
+    SW -->|"802.1Q"| NIC
+
+    NIC --> V40
+    NIC --> V50
+    NIC --> V60
+```
+
+O servidor precisa possuir a configuração apropriada para interpretar as VLANs utilizadas.
+
+A documentação de configuração de interfaces do IPI Bare Metal permite utilizar o NMState para configurar VLANs e outros recursos de rede.
+
+---
+
+## 11.3. Qual modelo utilizar para a Provisioning Network?
+
+Para o modelo de referência com provisioning network gerenciada e PXE, adotaria uma interface física conectada a uma rede isolada e nativa, com tráfego sem tag apresentado ao servidor.
+
+A documentação referente à habilitação da provisioning network identifica a necessidade de isolamento da rede física nativa sem tag.
+
+```text
+Switch físico
+    │
+    │ Access VLAN 20
+    │
+    ▼
+NIC de provisionamento
+    │
+    ▼
+Firmware PXE
+    │
+    ▼
+Ambiente Live
+```
+
+A vantagem operacional está na redução das dependências durante a inicialização.
+
+O processo ocorre antes de o sistema operacional definitivo conseguir executar as configurações declarativas de rede.
+
+Portanto, não devemos presumir que uma subinterface VLAN definida posteriormente no RHCOS resolverá uma falha de conectividade do firmware PXE.
+
+📖 [Enabling a provisioning network after installation — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-enabling_a_provisioning_network_after_installation_configure_bare_metal_post_installation)
+
+---
+
+## 11.4. Exemplo de configuração de VLAN com NMState
+
+Considere uma interface `eno3` que receberá tráfego da VLAN 40.
+
+```yaml
+interfaces:
+  - name: eno3
+    type: ethernet
+    state: up
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+
+  - name: eno3.40
+    type: vlan
+    state: up
+
+    vlan:
+      base-iface: eno3
+      id: 40
+
+    ipv4:
+      enabled: true
+      dhcp: false
+
+      address:
+        - ip: 192.168.40.21
+          prefix-length: 24
+```
+
+### Explicação
+
+| Campo | Finalidade |
+|---|---|
+| `name: eno3.40` | Nome da interface lógica |
+| `type: vlan` | Tipo de interface |
+| `base-iface: eno3` | Interface física utilizada como base |
+| `id: 40` | Identificador VLAN |
+| `192.168.40.21` | Endereço do servidor nessa rede |
+| `prefix-length: 24` | Máscara equivalente a `/24` |
+
+Esse exemplo demonstra uma configuração de interface destinada ao armazenamento.
+
+Não configuramos uma segunda rota padrão nessa interface. Rotas adicionais devem ser planejadas conforme a necessidade de alcançar outras redes pelo caminho de storage.
+
+📖 [Example: VLAN interface node network configuration policy — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_example_vlan_nncp)
+
+---
+
+# 12. Bonds — Redundância das interfaces físicas
+
+O bonding permite agrupar interfaces de rede físicas em uma interface lógica.
+
+Em uma infraestrutura bare metal que executará dezenas ou centenas de máquinas virtuais, uma falha de NIC, cabo ou porta de switch pode afetar simultaneamente diversos Hosted Clusters.
+
+Por isso, o planejamento de redundância física torna-se particularmente importante.
+
+## 12.1. Arquitetura básica
+
+```mermaid
+flowchart TB
+
+    subgraph SERVER["Servidor Bare Metal"]
+
+        OCP["RHCOS / OpenShift"]
+
+        BOND["bond0"]
+
+        N1["eno1<br/>25 GbE"]
+
+        N2["eno2<br/>25 GbE"]
+
+        OCP --> BOND
+
+        BOND --> N1
+
+        BOND --> N2
+
+    end
+
+    N1 --> S1["Switch A"]
+
+    N2 --> S2["Switch B"]
+
+    S1 --> NET["Rede corporativa"]
+
+    S2 --> NET
+
+    style BOND fill:#bbdefb,stroke:#1565c0,color:#111
+```
+
+O sistema operacional utiliza a interface lógica `bond0`.
+
+As interfaces físicas fornecem os caminhos de comunicação associados ao bond.
+
+---
+
+## 12.2. Modos de bonding suportados pelo OpenShift Virtualization
+
+A documentação do OpenShift 4.22 referente à configuração de NICs de duas portas estabelece que o OpenShift Virtualization suporta os seguintes modos:
+
+| Mode | Nome | Característica funcional |
+|---:|---|---|
+| 1 | `active-backup` | Redundância com uma interface ativa |
+| 2 | `balance-xor` | Distribuição por política de seleção de enlaces |
+| 4 | `802.3ad` | Agregação dinâmica utilizando LACP |
+
+Essa restrição precisa ser considerada desde o projeto de instalação do Management Cluster.
+
+Não devemos selecionar arbitrariamente um modo disponível no sistema operacional sem assegurar sua compatibilidade com a plataforma de virtualização.
+
+📖 [Configuring host network interfaces for dual-port NIC — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_dual_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 13. Bond mode 1 — Active-backup
+
+No modo `active-backup`, uma interface é utilizada como caminho ativo e outra permanece disponível para assumir a comunicação em caso de falha do enlace principal.
+
+## 13.1. Operação normal
+
+```mermaid
+flowchart TB
+
+    BOND["bond0<br/>192.168.10.21"]
+
+    N1["eno1<br/>Ativa"]
+
+    N2["eno2<br/>Backup"]
+
+    SW1["Switch A"]
+
+    SW2["Switch B"]
+
+    BOND --> N1
+
+    BOND -.-> N2
+
+    N1 --> SW1
+
+    N2 -.-> SW2
+
+    style N1 fill:#c8e6c9,stroke:#2e7d32,color:#111
+    style N2 fill:#eeeeee,stroke:#616161,color:#111
+```
+
+## 13.2. Após perda do enlace ativo
+
+```mermaid
+flowchart TB
+
+    BOND["bond0<br/>192.168.10.21"]
+
+    N1["eno1<br/>Falha"]
+
+    N2["eno2<br/>Nova interface ativa"]
+
+    SW1["Switch A"]
+
+    SW2["Switch B"]
+
+    BOND -.-> N1
+
+    BOND --> N2
+
+    N1 -.-> SW1
+
+    N2 --> SW2
+
+    style N1 fill:#ffcdd2,stroke:#c62828,color:#111
+    style N2 fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+### Características
+
+- Implementação relativamente simples.
+- Redundância de interfaces.
+- Possibilidade de utilizar switches físicos distintos, respeitando a topologia de rede.
+- Ausência de necessidade de negociação LACP.
+- Capacidade ativa normalmente limitada à interface em utilização.
+
+Considerando duas interfaces de 25 GbE:
+
+```text
+Capacidade nominal da interface ativa: 25 Gb/s
+Capacidade nominal da interface reserva: 25 Gb/s
+```
+
+A finalidade principal nesse modelo é a redundância.
+
+---
+
+## 13.3. Exemplo NMState de bond active-backup
+
+O exemplo abaixo adapta a estrutura de bonding apresentada pela documentação para duas interfaces Ethernet físicas convencionais.
+
+```yaml
+interfaces:
+  - name: eno1
+    type: ethernet
+    state: up
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+
+  - name: eno2
+    type: ethernet
+    state: up
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+
+  - name: bond0
+    type: bond
+    state: up
+
+    link-aggregation:
+      mode: active-backup
+
+      options:
+        primary: eno1
+
+      port:
+        - eno1
+        - eno2
+
+    ipv4:
+      enabled: true
+      dhcp: false
+
+      address:
+        - ip: 192.168.10.21
+          prefix-length: 24
+
+    ipv6:
+      enabled: false
+
+dns-resolver:
+  config:
+    server:
+      - 192.168.10.2
+      - 192.168.10.3
+
+routes:
+  config:
+    - destination: 0.0.0.0/0
+      next-hop-address: 192.168.10.1
+      next-hop-interface: bond0
+      table-id: 254
+```
+
+### O que está sendo configurado?
+
+| Elemento | Configuração |
+|---|---|
+| Interface lógica | `bond0` |
+| Interfaces participantes | `eno1` e `eno2` |
+| Modo | `active-backup` |
+| Interface preferencial | `eno1` |
+| IP | `192.168.10.21/24` |
+| Gateway | `192.168.10.1` |
+| DNS | `192.168.10.2` e `192.168.10.3` |
+
+Esse é um exemplo de estado desejado para uma implantação IPv4.
+
+Antes de utilizá-lo na instalação, devemos validar os nomes das interfaces, o comportamento de detecção de falha, as configurações dos switches e a integração com a rede principal do OpenShift.
+
+---
+
+# 14. Bond mode 4 — 802.3ad e LACP
+
+O modo `802.3ad` permite trabalhar com agregação dinâmica de enlaces por meio de LACP.
+
+Ele é especialmente interessante quando existe necessidade de redundância e distribuição de tráfego por múltiplas interfaces físicas.
+
+```mermaid
+flowchart TB
+
+    subgraph NODE["Servidor Bare Metal"]
+
+        BOND["bond0<br/>802.3ad"]
+
+        N1["eno1<br/>25 GbE"]
+
+        N2["eno2<br/>25 GbE"]
+
+        BOND --> N1
+        BOND --> N2
+
+    end
+
+    subgraph FABRIC["Infraestrutura de switching compatível"]
+
+        LAG["Agregação lógica LACP"]
+
+        SW1["Switch A"]
+
+        SW2["Switch B"]
+
+        SW1 --> LAG
+        SW2 --> LAG
+
+    end
+
+    N1 --> SW1
+    N2 --> SW2
+
+    LAG --> NET["Rede de produção"]
+```
+
+## 14.1. Cuidados com switches físicos distintos
+
+Em uma implantação utilizando duas portas distribuídas entre switches diferentes, precisamos garantir que a infraestrutura de switching esteja adequadamente configurada para apresentar a agregação compatível com o servidor.
+
+Isso pode envolver tecnologias específicas do fabricante, como mecanismos de agregação multichassis.
+
+A configuração exata do switch não está especificada nas referências de OpenShift utilizadas nesta aula e deverá ser validada com a equipe responsável pela infraestrutura física.
+
+## 14.2. Capacidade agregada
+
+Considere duas interfaces de 25 GbE.
+
+```text
+Interface 01: 25 Gb/s
+Interface 02: 25 Gb/s
+```
+
+A capacidade nominal agregada pode alcançar:
+
+```text
+50 Gb/s
+```
+
+Isso não garante que uma única conexão ou uma única operação de Live Migration atingirá 50 Gb/s.
+
+O resultado dependerá da distribuição dos fluxos, da política de seleção dos enlaces, da topologia e dos demais componentes da infraestrutura.
+
+## 14.3. Fragmento NMState
+
+```yaml
+interfaces:
+  - name: bond0
+    type: bond
+    state: up
+
+    link-aggregation:
+      mode: 802.3ad
+
+      port:
+        - eno1
+        - eno2
+
+    ipv4:
+      enabled: true
+      dhcp: false
+
+      address:
+        - ip: 192.168.10.21
+          prefix-length: 24
+```
+
+Esse fragmento apresenta a seleção do modo e das interfaces participantes. Uma configuração definitiva poderá precisar incluir opções adicionais de bonding coerentes com a infraestrutura de switching.
+
+---
+
+## 14.4. Comparação dos modos
+
+| Característica | Active-backup | Balance-xor | 802.3ad |
+|---|---|---|---|
+| Suportado para OpenShift Virtualization 4.22 | Sim | Sim | Sim |
+| Redundância de enlaces | Sim | Sim | Sim |
+| Agregação de tráfego | Não | Possível | Possível |
+| Negociação LACP | Não | Não | Sim |
+| Dependência de configuração de agregação no switch | Geralmente menor | Sim, conforme desenho | Sim |
+| Complexidade operacional | Menor | Intermediária | Maior |
+| Aplicação de referência | Rede administrativa | Agregação estática | Redes com agregação dinâmica |
+
+### Qual modo utilizaríamos no nosso projeto?
+
+Para o laboratório inicial, eu adotaria `active-backup`, por facilitar a compreensão dos fluxos e reduzir as dependências de configuração dos switches.
+
+Para produção, avaliaria `802.3ad` quando houver necessidade comprovada de agregação de capacidade e suporte adequado da infraestrutura física.
+
+Essa é uma decisão de engenharia, sem uma preferência obrigatória da Red Hat entre os três modos suportados.
+
+---
+
+# 15. O desafio de utilizar bonds durante a instalação
+
+Esta é uma das principais diferenças entre o provisionamento de VMs no VMware e a instalação direta em hardware físico.
+
+Durante o boot inicial de um servidor, existem diferentes ambientes de execução.
+
+```mermaid
+flowchart LR
+
+    A["Firmware<br/>BIOS ou UEFI"]
+
+    B["PXE ou Virtual Media"]
+
+    C["Ambiente Live"]
+
+    D["RHCOS instalado"]
+
+    E["OpenShift operacional"]
+
+    A --> B --> C --> D --> E
+```
+
+Cada etapa possui mecanismos próprios de configuração de rede.
+
+| Etapa | Responsabilidade principal |
+|---|---|
+| Firmware | Identificação da interface e mecanismo de boot |
+| PXE | Descoberta e carregamento do ambiente inicial |
+| Virtual Media | Inicialização pela mídia disponibilizada pelo BMC |
+| Ambiente Live | Configurações necessárias ao provisionamento |
+| RHCOS | Configuração persistente das interfaces |
+| OpenShift | Integração com o CNI e demais componentes de rede |
+
+Uma configuração NMState válida para o sistema operacional não garante automaticamente que o firmware consiga inicializar via PXE utilizando aquela mesma topologia.
+
+## 15.1. Exemplo de problema com LACP
+
+Imagine:
+
+```text
+eno1 e eno2 configuradas no switch como agregação LACP.
+
+O sistema operacional definitivo ainda não foi instalado.
+
+O servidor inicia pelo firmware PXE utilizando apenas eno1.
+```
+
+Dependendo do comportamento do firmware e das configurações do switch, a comunicação inicial poderá não estar disponível enquanto a negociação de agregação não ocorrer.
+
+Essa é uma hipótese de falha que deve ser validada previamente em laboratório.
+
+## 15.2. Desenho que reduz dependências durante o boot
+
+Uma alternativa conservadora é separar a NIC de provisionamento das interfaces que compõem o bond operacional.
+
+```mermaid
+flowchart TB
+
+    subgraph HOST["Servidor físico"]
+
+        PXE["eno1<br/>Provisionamento"]
+
+        N1["eno2"]
+
+        N2["eno3"]
+
+        BOND["bond0<br/>Rede operacional"]
+
+        BMC["BMC dedicado"]
+
+        N1 --> BOND
+        N2 --> BOND
+
+    end
+
+    PXE --> PN["Provisioning Network"]
+
+    BOND --> BM["Baremetal Network"]
+
+    BMC --> OOB["Rede de gerenciamento"]
+```
+
+Essa arquitetura permite:
+
+- Provisionamento por uma interface independente.
+- Redundância na rede operacional.
+- Diagnóstico separado dos fluxos.
+- Menor dependência entre o firmware PXE e a agregação utilizada pelo sistema operacional.
+
+Ela exige interfaces físicas adicionais e precisa ser compatibilizada com o procedimento escolhido de instalação.
+
+Outra alternativa é utilizar Virtual Media e eliminar a dependência de inicialização via PXE, mantendo a necessidade de configurar corretamente a conectividade do ambiente Live.
+
+---
+
+# 16. Utilizando VLANs sobre bonds
+
+Uma arquitetura eficiente de aproveitamento das interfaces físicas consiste em transportar múltiplas VLANs sobre um bond.
+
+Considere um servidor com quatro interfaces de 25 GbE destinadas à operação.
+
+```text
+eno1 + eno2 = bond0
+eno3 + eno4 = bond1
+```
+
+A distribuição poderia ser:
+
+| Interface lógica | Finalidade |
+|---|---|
+| `bond0` | Rede principal do OpenShift |
+| `bond1.40` | Storage |
+| `bond1.50` | Live Migration |
+| `bond1.60` | Rede externa das VMs de produção |
+| `bond1.70` | Rede externa das VMs de homologação |
+
+```mermaid
+flowchart TB
+
+    subgraph HOST["Servidor físico"]
+
+        N1["eno1"]
+        N2["eno2"]
+        N3["eno3"]
+        N4["eno4"]
+
+        B0["bond0"]
+        B1["bond1"]
+
+        N1 --> B0
+        N2 --> B0
+
+        N3 --> B1
+        N4 --> B1
+
+        B0 --> MAIN["Rede operacional"]
+
+        B1 --> V40["bond1.40"]
+
+        B1 --> V50["bond1.50"]
+
+        B1 --> V60["bond1.60"]
+
+        B1 --> V70["bond1.70"]
+
+    end
+
+    V40 --> STORAGE["Storage"]
+
+    V50 --> MIG["Migração"]
+
+    V60 --> PROD["VMs Produção"]
+
+    V70 --> HML["VMs Homologação"]
+```
+
+## 16.1. Exemplo NMState de VLAN sobre bond
+
+```yaml
+interfaces:
+  - name: eno3
+    type: ethernet
+    state: up
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+
+  - name: eno4
+    type: ethernet
+    state: up
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+
+  - name: bond1
+    type: bond
+    state: up
+
+    link-aggregation:
+      mode: active-backup
+      port:
+        - eno3
+        - eno4
+
+    ipv4:
+      enabled: false
+
+    ipv6:
+      enabled: false
+
+  - name: bond1.40
+    type: vlan
+    state: up
+
+    vlan:
+      base-iface: bond1
+      id: 40
+
+    ipv4:
+      enabled: true
+      dhcp: false
+
+      address:
+        - ip: 192.168.40.21
+          prefix-length: 24
+```
+
+Esse exemplo combina as estruturas documentadas de configuração de bond e VLAN.
+
+Observe a hierarquia:
+
+```text
+Endereço IP 192.168.40.21
+            │
+            ▼
+       VLAN bond1.40
+            │
+            ▼
+          bond1
+         /     \
+       eno3    eno4
+         \     /
+       Switches físicos
+```
+
+A criação dessa subinterface fornece a conectividade do host naquela VLAN.
+
+A utilização posterior da rede pelas máquinas virtuais ou pelos serviços de migração poderá exigir configurações adicionais específicas do OpenShift Virtualization. A simples criação da VLAN não associa automaticamente esses consumidores à interface.
+
+---
+
+# 17. NMState durante a instalação IPI Bare Metal
+
+O NMState é particularmente importante porque permite definir configurações de rede de forma declarativa.
+
+A documentação do OpenShift 4.22 permite utilizar o campo:
+
+```yaml
+networkConfig:
+```
+
+Dentro da definição de cada host do `install-config.yaml`.
+
+Esse recurso oferece suporte à configuração de:
+
+- Interfaces físicas.
+- Endereços estáticos.
+- VLANs.
+- VXLANs.
+- Bridges.
+- Bonds.
+- Rotas.
+- MTU.
+- DNS resolver.
+
+📖 [Configuring host network interfaces — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 17.1. Exemplo de host com bond e IP estático
+
+Considere:
+
+| Parâmetro | Valor |
+|---|---|
+| Hostname | `mgmt-worker-01` |
+| BMC | `192.168.100.21` |
+| Interface de provisionamento | `eno1` |
+| Interfaces operacionais | `eno2` e `eno3` |
+| Bond operacional | `bond0` |
+| IP operacional | `192.168.10.21/24` |
+| Gateway | `192.168.10.1` |
+| DNS | `192.168.10.2` e `192.168.10.3` |
+| MTU física | 1500 |
+
+Fragmento estrutural do `install-config.yaml`:
+
+```yaml
+platform:
+  baremetal:
+
+    provisioningNetwork: Managed
+    provisioningNetworkCIDR: 172.22.0.0/24
+
+    hosts:
+      - name: mgmt-worker-01
+        role: worker
+
+        bmc:
+          address: ipmi://192.168.100.21:623
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+
+        bootMACAddress: "00:11:22:33:44:21"
+
+        networkConfig:
+
+          interfaces:
+            - name: eno2
+              type: ethernet
+              state: up
+              mtu: 1500
+
+              ipv4:
+                enabled: false
+
+              ipv6:
+                enabled: false
+
+            - name: eno3
+              type: ethernet
+              state: up
+              mtu: 1500
+
+              ipv4:
+                enabled: false
+
+              ipv6:
+                enabled: false
+
+            - name: bond0
+              type: bond
+              state: up
+              mtu: 1500
+
+              link-aggregation:
+                mode: active-backup
+
+                options:
+                  primary: eno2
+
+                port:
+                  - eno2
+                  - eno3
+
+              ipv4:
+                enabled: true
+                dhcp: false
+
+                address:
+                  - ip: 192.168.10.21
+                    prefix-length: 24
+
+              ipv6:
+                enabled: false
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: bond0
+                table-id: 254
+```
+
+Esse fragmento demonstra uma implantação com provisioning network gerenciada e configuração estática da rede operacional.
+
+A interface de provisionamento não recebeu uma configuração estática no exemplo, pois a documentação orienta utilizar o `dnsmasq` do Ironic quando existe provisioning network.
+
+O YAML é um exemplo de composição das funcionalidades documentadas e ainda precisa ser validado no hardware e na topologia reais.
+
+---
+
+## 17.2. Instalação totalmente estática
+
+A documentação estabelece que uma implantação totalmente estática deve utilizar Virtual Media.
+
+Nesse cenário, a configuração poderá utilizar:
+
+```yaml
+platform:
+  baremetal:
+
+    provisioningNetwork: Disabled
+
+    apiVIPs:
+      - 192.168.10.5
+
+    ingressVIPs:
+      - 192.168.10.6
+
+    hosts:
+      - name: mgmt-worker-01
+        role: worker
+
+        bmc:
+          address: idrac-virtualmedia://192.168.100.21/redfish/v1/Systems/System.Embedded.1
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+
+        bootMACAddress: "00:11:22:33:44:21"
+
+        networkConfig:
+          interfaces:
+            - name: eno1
+              type: ethernet
+              state: up
+
+              ipv4:
+                enabled: true
+                dhcp: false
+
+                address:
+                  - ip: 192.168.10.21
+                    prefix-length: 24
+
+          dns-resolver:
+            config:
+              server:
+                - 192.168.10.2
+                - 192.168.10.3
+
+          routes:
+            config:
+              - destination: 0.0.0.0/0
+                next-hop-address: 192.168.10.1
+                next-hop-interface: eno1
+```
+
+O fragmento demonstra apenas a configuração de um host.
+
+Uma instalação totalmente estática também precisa considerar os endereços específicos do bootstrap e dos serviços de provisionamento, além da configuração completa do cluster.
+
+### Requisitos adicionais documentados
+
+Para hosts com IP estático:
+
+- Deve existir um registro DNS reverso PTR com hostname válido para cada node.
+- A ferramenta NMState deve estar instalada para preparar e validar as configurações.
+- A opção `rotate` do DNS resolver não deve ser utilizada, pois a documentação alerta para problemas na resolução da API interna.
+
+---
+
+## 17.3. Como validar a sintaxe do NMState
+
+A documentação recomenda testar a configuração antes de inseri-la no `install-config.yaml`.
+
+Exemplo:
+
+```bash
+nmstatectl gc worker-01-network.yaml
+```
+
+O arquivo utilizado deve conter o estado de rede NMState:
+
+```yaml
+interfaces:
+  - name: eno1
+    type: ethernet
+    state: up
+```
+
+O comando `gc` permite gerar configurações a partir do estado informado e ajuda a identificar problemas de estrutura e sintaxe.
+
+Uma particularidade importante é que o instalador não realiza a validação completa da sintaxe YAML interna do NMState.
+
+Isso significa que o arquivo `install-config.yaml` pode ser aceito em uma etapa inicial e ainda assim apresentar falhas quando a configuração de rede precisar ser aplicada.
+
+> **Recomendação operacional:** valide individualmente a configuração NMState de cada perfil de servidor antes de executar o deployment completo. Uma validação sintática bem-sucedida ainda não comprova a conectividade física do ambiente.
+
+---
+
+# 18. Rede do provisioner versus rede dos nodes OpenShift
+
+Uma distinção que pode causar confusão é a existência de bridges durante a preparação do provisioner e de bridges depois que o OpenShift está instalado.
+
+## 18.1. Bridges do provisioner
+
+A documentação utiliza bridges Linux como:
+
+```text
+baremetal
+provisioning
+```
+
+Elas conectam a Bootstrap VM às redes da infraestrutura de instalação.
+
+## 18.2. Bridge br-ex dos nodes OpenShift
+
+No ambiente OpenShift, existe também a bridge externa do Open vSwitch, conhecida como `br-ex`.
+
+A documentação de instalação bare metal apresenta um procedimento específico para substituir a configuração automática dessa bridge utilizando MachineConfig e NMState.
+
+São elementos pertencentes a momentos e ambientes diferentes.
+
+| Interface | Ambiente | Função |
+|---|---|---|
+| `baremetal` | Provisioner | Conectar a VM de bootstrap à rede operacional |
+| `provisioning` | Provisioner | Conectar a VM de bootstrap à rede de provisionamento |
+| `bond0` | Host físico | Agregação de interfaces |
+| `bond1.40` | Host físico | Subinterface VLAN |
+| `br-ex` | Node do OpenShift | Integração externa da infraestrutura OVS |
+
+Uma representação conceitual após a instalação seria:
+
+```mermaid
+flowchart TB
+
+    subgraph NODE["Node OpenShift"]
+
+        PODS["Rede de pods"]
+
+        OVN["OVN-Kubernetes"]
+
+        OVS["Open vSwitch"]
+
+        BREX["br-ex"]
+
+        BOND["bond0"]
+
+        NIC1["eno2"]
+
+        NIC2["eno3"]
+
+        PODS --> OVN
+
+        OVN --> OVS
+
+        OVS --> BREX
+
+        BREX --> BOND
+
+        BOND --> NIC1
+        BOND --> NIC2
+
+    end
+
+    NIC1 --> SW1["Switch A"]
+    NIC2 --> SW2["Switch B"]
+```
+
+O diagrama demonstra uma relação funcional possível. A configuração efetiva da bridge dependerá da topologia e das configurações aplicadas na instalação.
+
+Não devemos criar manualmente bridges adicionais sobre a interface principal sem considerar como o OpenShift administra o `br-ex`.
+
+Essa decisão será especialmente relevante quando começarmos a conectar máquinas virtuais a redes externas.
+
+📖 [Install a bare metal IPI cluster — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-install_a_bare_metal_ipi_cluster)
+
+---
+
+# 19. MTU — Maximum Transmission Unit
+
+O planejamento de MTU é um dos pontos mais importantes em uma arquitetura OpenShift que utilizará virtualização e Hosted Control Planes.
+
+Existirão múltiplas camadas de comunicação, algumas delas com encapsulamento adicional.
+
+Um erro nessa configuração pode produzir sintomas difíceis de identificar, especialmente quando comunicações pequenas funcionam e transferências maiores apresentam falhas.
+
+---
+
+## 19.1. MTU física versus MTU do cluster
+
+A documentação do OpenShift 4.22 distingue dois valores principais:
+
+- MTU da interface física de rede.
+- MTU da rede do cluster.
+
+O overhead do mecanismo de overlay precisa ser considerado durante esse cálculo.
+
+Para OVN-Kubernetes, a documentação estabelece uma diferença de pelo menos 100 bytes.
+
+\[
+MTU_{Cluster} \leq MTU_{Infraestrutura} - 100
+\]
+
+### Exemplos
+
+| MTU disponível na infraestrutura | Reserva para OVN-Kubernetes | MTU máxima correspondente da rede do cluster |
+|---:|---:|---:|
+| 1500 | 100 | 1400 |
+| 1600 | 100 | 1500 |
+| 2000 | 100 | 1900 |
+| 9000 | 100 | 8900 |
+
+A documentação apresenta 8900 como exemplo de otimização para throughput quando a infraestrutura utiliza MTU 9000.
+
+📖 [Optimizing the MTU for your network — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-optimizing_mtu_networking_2)
+
+---
+
+## 19.2. Por que o overhead é necessário?
+
+Considere um pacote originado por um pod.
+
+Na comunicação entre nodes, o mecanismo de overlay precisa transportar o pacote através da infraestrutura subjacente.
+
+```mermaid
+flowchart TB
+
+    subgraph PACKET["Pacote transportado pela infraestrutura"]
+
+        OUTER["Espaço para encapsulamento e cabeçalhos"]
+
+        INNER["Pacote da rede de pods"]
+
+    end
+
+    POD["Pod de origem"]
+
+    OVN["OVN-Kubernetes"]
+
+    NIC["NIC física<br/>MTU 1500"]
+
+    POD --> OVN
+
+    OVN --> PACKET
+
+    PACKET --> NIC
+```
+
+Em um projeto com MTU física de 1500:
+
+```text
+MTU da infraestrutura:       1500 bytes
+Reserva para overlay:         100 bytes
+MTU da rede de pods:         1400 bytes
+```
+
+Os 100 bytes representam a margem documentada para o OVN-Kubernetes no dimensionamento da MTU.
+
+Esse valor não deve ser interpretado como uma medição exata e invariável do cabeçalho presente em cada pacote individual.
+
+---
+
+## 19.3. Como a MTU é definida durante a instalação?
+
+A documentação informa que, durante a instalação, a MTU da rede do cluster é definida automaticamente com base na MTU da interface principal dos nodes.
+
+Em uma infraestrutura com interfaces principais configuradas adequadamente para 1500 bytes, podemos esperar a seleção correspondente ao overhead da rede OVN-Kubernetes.
+
+Caso a infraestrutura apresente características diferentes ou exija uma configuração específica, poderá ser necessário ajustar o planejamento.
+
+📖 [About the cluster MTU — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-nw_cluster_mtu_change_about)
+
+---
+
+## 19.4. O problema de utilizar valores diferentes entre servidores
+
+Considere:
+
+| Servidor | MTU operacional |
+|---|---:|
+| Master 01 | 9000 |
+| Master 02 | 9000 |
+| Master 03 | 9000 |
+| Worker 01 | 9000 |
+| Worker 02 | 9000 |
+| Worker 03 | 1500 |
+
+Se uma rede precisa operar entre todos esses nodes, devemos considerar o menor valor disponível no caminho.
+
+O menor MTU do exemplo é:
+
+```text
+1500 bytes
+```
+
+Aplicando a reserva do OVN-Kubernetes:
+
+```text
+1500 - 100 = 1400 bytes
+```
+
+Configurar a rede de pods para 8900 bytes, considerando somente os servidores com jumbo frames, criaria incompatibilidade com o servidor que suporta apenas 1500.
+
+A documentação orienta considerar a menor MTU utilizada pelos nodes ao selecionar o valor da rede do cluster.
+
+Além disso, recomenda verificar a MTU máxima suportada pela interface utilizando:
+
+```bash
+ip -d link
+```
+
+Para uma interface específica:
+
+```bash
+ip -d link show eno1
+```
+
+Exemplo ilustrativo:
+
+```text
+2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP>
+    mtu 1500
+    minmtu 68
+    maxmtu 9700
+```
+
+O valor `maxmtu` indica a capacidade aceita pela interface local.
+
+Ele não comprova que todos os switches, enlaces e demais equipamentos do caminho suportem o mesmo tamanho.
+
+📖 [MTU value selection — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-mtu_value_selection_configure_aws_compute_edge_zone_tasks)
+
+---
+
+# 20. MTU em ambientes com OpenShift Virtualization e Hosted Clusters
+
+Nossa arquitetura possui uma característica adicional.
+
+Teremos um cluster OpenShift executando máquinas virtuais que, por sua vez, serão os workers de outros clusters OpenShift.
+
+Dependendo do modelo de conectividade das VMs, poderemos ter múltiplas camadas de rede.
+
+```mermaid
+flowchart TB
+
+    subgraph PHYSICAL["Infraestrutura física"]
+
+        NIC["NIC física do servidor"]
+
+        subgraph MGMT["Management Cluster"]
+
+            OVN1["OVN-Kubernetes do Management Cluster"]
+
+            subgraph VM["Worker VM KubeVirt"]
+
+                VNIC["Interface virtual da VM"]
+
+                OVN2["OVN-Kubernetes do Hosted Cluster"]
+
+                POD["Pod da aplicação"]
+
+                POD --> OVN2
+                OVN2 --> VNIC
+                 
+            end
+
+            VNIC --> OVN1
+
+        end
+
+        OVN1 --> NIC
+
+    end
+```
+
+A documentação de networking dos Hosted Control Planes permite diferentes configurações para as VMs dos NodePools, incluindo:
+
+- Utilização da rede de pods do Management Cluster.
+- Conexão de uma rede externa às VMs por meio de bridge.
+
+Esses modelos podem apresentar diferentes caminhos e diferentes disponibilidades de MTU.
+
+## 20.1. Exemplo conceitual de encapsulamentos sucessivos
+
+Considere uma infraestrutura com MTU física de 1500 bytes.
+
+Após a reserva para o overlay do Management Cluster:
+
+```text
+1500 - 100 = 1400
+```
+
+Se, em um determinado desenho, a interface de rede do worker virtual efetivamente disponibilizar apenas 1400 bytes ao Hosted Cluster, ainda será necessário considerar o overhead de rede desse Hosted Cluster.
+
+A conta conceitual seria:
+
+```text
+1400 - 100 = 1300
+```
+
+```mermaid
+flowchart TB
+
+    PHYSICAL["Infraestrutura física<br/>1500 bytes"]
+
+    MGMT["Rede OVN do Management Cluster<br/>1400 bytes"]
+
+    VNIC["MTU disponível na VM<br/>Hipótese de 1400 bytes"]
+
+    HCP["Rede OVN do Hosted Cluster<br/>Hipótese de 1300 bytes"]
+
+    PHYSICAL --> MGMT
+    MGMT --> VNIC
+    VNIC --> HCP
+```
+
+> **Importante:** esse cálculo representa uma hipótese de orçamento de encapsulamento. Ele não estabelece que o OpenShift 4.22 configure automaticamente todos os Hosted Clusters KubeVirt com MTU 1300.
+
+O valor efetivo dependerá do caminho utilizado pela interface virtual, da rede escolhida para a VM e da configuração específica de cada camada.
+
+As referências utilizadas nesta aula não apresentam uma fórmula universal de MTU efetiva para todas as combinações de redes HCP sobre OpenShift Virtualization.
+
+## 20.2. Implicação para o planejamento
+
+Ao desenhar a infraestrutura física, devemos avaliar:
+
+- MTU suportada pelas NICs.
+- MTU configurada nos bonds.
+- MTU das subinterfaces VLAN.
+- MTU suportada pelos switches.
+- MTU dos caminhos roteados.
+- MTU da rede de pods do Management Cluster.
+- MTU disponível para as interfaces das VMs.
+- MTU das redes dos Hosted Clusters.
+- Overheads adicionais de segurança ou encapsulamento.
+
+Essa avaliação precisa acontecer antes de definir definitivamente o endereçamento e a configuração de rede do Management Cluster.
+
+📖 [Networking overview for hosted control planes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_networking_overview_2)
+
+---
+
+# 21. Jumbo Frames — Devemos utilizar MTU 9000?
+
+A documentação do OpenShift 4.22 apresenta a possibilidade de utilizar valores elevados de MTU para otimização de throughput.
+
+Para uma infraestrutura que transportará grandes volumes de dados, isso merece avaliação.
+
+Entre os consumidores potenciais estão:
+
+- Armazenamento.
+- Live Migration.
+- Backup.
+- Replicação de dados.
+- Comunicação entre workloads de alto throughput.
+
+## 21.1. Exemplo de projeto com MTUs diferentes por função
+
+| Rede | MTU planejada | Justificativa do exemplo |
+|---|---:|---|
+| BMC | 1500 | Gerenciamento administrativo |
+| Provisioning | 1500 | Simplificação da inicialização |
+| Baremetal | 1500 ou 9000 | Conforme validação integral da infraestrutura |
+| Storage | 9000 | Avaliação de throughput |
+| Live Migration | 9000 | Avaliação de throughput |
+| Rede externa das VMs | Conforme serviço | Compatibilidade com o ambiente consumidor |
+| Pod Network do Management Cluster | Conforme underlay | Reserva para OVN-Kubernetes |
+
+Esses valores representam uma proposta de projeto.
+
+Não existe uma obrigação de configurar todas as redes com jumbo frames.
+
+## 21.2. O que acontece se apenas parte do caminho suportar jumbo frames?
+
+Considere:
+
+```mermaid
+flowchart LR
+
+    H1["Servidor A<br/>MTU 9000"]
+
+    SW1["Switch A<br/>MTU compatível"]
+
+    SW2["Switch B<br/>MTU 1500"]
+
+    H2["Servidor B<br/>MTU 9000"]
+
+    H1 --> SW1
+    SW1 --> SW2
+    SW2 --> H2
+
+    style SW2 fill:#ffcdd2,stroke:#c62828,color:#111
+```
+
+Os servidores podem possuir MTU local configurada corretamente e ainda apresentar problemas durante a comunicação entre eles.
+
+Sintomas operacionais possíveis incluem:
+
+- Comunicação de pequenos pacotes funcionando.
+- Transferências maiores apresentando falhas.
+- Conexões com comportamento intermitente.
+- Degradação de throughput.
+- Dificuldades em determinadas comunicações entre pods.
+- Problemas durante operações intensivas de rede.
+
+Por isso, a validação precisa considerar o caminho completo.
+
+## 21.3. Qual estratégia utilizaria no laboratório?
+
+Para o primeiro laboratório, utilizaria MTU física de 1500 bytes, salvo se a infraestrutura já tiver jumbo frames integralmente validados.
+
+Após compreender e testar os fluxos de comunicação, avaliaria uma arquitetura com MTU superior para redes específicas e para os caminhos em que exista benefício comprovado.
+
+Em produção, a decisão deve ser tomada antes da instalação sempre que possível, pois alterações posteriores na MTU da rede do cluster podem envolver interrupções e operações de manutenção.
+
+---
+
+# 22. Arquitetura de rede recomendada para nosso Management Cluster
+
+Vamos consolidar os conhecimentos utilizando o ambiente dimensionado na aula anterior:
+
+- 3 masters físicos.
+- 3 servidores de infraestrutura.
+- 6 servidores de virtualização.
+- 4 Hosted Clusters.
+- 18 VMs workers.
+
+Apresentarei duas alternativas.
+
+---
+
+## 22.1. Alternativa A — Provisioning Network dedicada com PXE
+
+### Interfaces dos servidores de virtualização
+
+| Interface | Finalidade | Configuração |
+|---|---|---|
+| BMC | Gerenciamento | VLAN 30 |
+| `eno1` | Provisionamento | Access VLAN 20, PXE habilitado |
+| `eno2` | Rede principal | Membro do bond0 |
+| `eno3` | Rede principal | Membro do bond0 |
+| `eno4` | Redes adicionais | Membro do bond1 |
+| `eno5` | Redes adicionais | Membro do bond1 |
+
+### Interfaces lógicas
+
+| Interface | Finalidade |
+|---|---|
+| `bond0` | Baremetal Network |
+| `bond1.40` | Storage |
+| `bond1.50` | Live Migration |
+| `bond1.60` | Redes adicionais para VMs |
+
+```mermaid
+flowchart TB
+
+    subgraph HOST["Servidor físico de virtualização"]
+
+        BMC["BMC"]
+
+        PXE["eno1<br/>PXE"]
+
+        N2["eno2"]
+        N3["eno3"]
+
+        N4["eno4"]
+        N5["eno5"]
+
+        B0["bond0<br/>Rede operacional"]
+
+        B1["bond1<br/>Trunk adicional"]
+
+        N2 --> B0
+        N3 --> B0
+
+        N4 --> B1
+        N5 --> B1
+
+        B1 --> V40["VLAN 40"]
+        B1 --> V50["VLAN 50"]
+        B1 --> V60["VLAN 60"]
+
+    end
+
+    BMC --> OOB["Gerenciamento"]
+
+    PXE --> PN["Provisionamento"]
+
+    B0 --> BM["Baremetal"]
+
+    V40 --> STG["Storage"]
+
+    V50 --> MIG["Migration"]
+
+    V60 --> VM["VM Network"]
+```
+
+### Vantagens
+
+- Separação clara das redes.
+- Maior facilidade inicial de diagnóstico de PXE.
+- Redundância na rede operacional.
+- Redundância nas redes adicionais.
+- Menor dependência das capacidades de Virtual Media.
+
+### Desvantagens
+
+- Maior quantidade de interfaces físicas.
+- Maior quantidade de portas de switch.
+- Necessidade de manter uma rede de provisionamento.
+- Administração da infraestrutura de DHCP e PXE.
+
+Essa alternativa exige uma interface física adicional em relação ao exemplo de quatro portas apresentado na aula de dimensionamento.
+
+A NIC de provisionamento pode possuir capacidade diferente das interfaces utilizadas pelos workloads, desde que atenda aos requisitos do procedimento de instalação.
+
+---
+
+## 22.2. Alternativa B — Redfish Virtual Media sem Provisioning Network
+
+### Interfaces dos servidores de virtualização
+
+| Interface | Finalidade |
+|---|---|
+| BMC | Gerenciamento e Virtual Media |
+| `eno1` | Membro do bond0 |
+| `eno2` | Membro do bond0 |
+| `eno3` | Membro do bond1 |
+| `eno4` | Membro do bond1 |
+
+```mermaid
+flowchart TB
+
+    subgraph HOST["Servidor físico"]
+
+        BMC["BMC com Redfish Virtual Media"]
+
+        N1["eno1"]
+        N2["eno2"]
+        N3["eno3"]
+        N4["eno4"]
+
+        B0["bond0"]
+
+        B1["bond1"]
+
+        N1 --> B0
+        N2 --> B0
+
+        N3 --> B1
+        N4 --> B1
+
+        B1 --> V40["Storage VLAN 40"]
+        B1 --> V50["Migration VLAN 50"]
+        B1 --> V60["VM VLAN 60"]
+
+    end
+
+    BMC --> OOB["Rede de gerenciamento"]
+
+    B0 --> BM["Baremetal Network"]
+
+    BM <-->|"Conectividade controlada"| OOB
+
+    B1 --> TRUNK["Trunk de redes adicionais"]
+```
+
+### Vantagens
+
+- Elimina a rede dedicada ao boot PXE.
+- Reduz a quantidade de interfaces físicas necessárias ao desenho.
+- Permite explorar uma instalação totalmente estática.
+- Reduz as dependências de DHCP e TFTP para o boot inicial.
+
+### Desvantagens
+
+- Maior dependência da implementação de Virtual Media.
+- Necessidade de validar firmwares e certificados.
+- Necessidade de acesso bidirecional adequado entre as redes.
+- Necessidade de verificar a configuração de rede efetiva durante a inicialização do ambiente Live.
+
+## 22.3. Qual arquitetura escolheria para nosso projeto?
+
+Para servidores novos, com BMCs e firmwares compatíveis, eu avaliaria primeiro a alternativa com Redfish Virtual Media sem provisioning network dedicada.
+
+Ela preserva as quatro interfaces de alta velocidade planejadas na aula anterior e reduz a quantidade de redes exclusivas para o processo de boot.
+
+Entretanto, validaria em laboratório os seguintes requisitos antes de adotá-la em produção:
+
+- Inicialização real pela mídia virtual.
+- Validação dos certificados dos BMCs.
+- Conectividade com as portas de provisionamento.
+- Aplicação das configurações NMState.
+- Funcionamento dos bonds durante o ambiente Live.
+- Instalação e reinstalação de um servidor.
+- Adição de um novo worker após o pivot.
+- Remediação do servidor por meio do BMC.
+
+Caso existam limitações nesses testes, a arquitetura com provisioning network dedicada continua sendo uma alternativa válida.
+
+---
+
+# 23. Exemplo de plano de endereçamento IP
+
+Vamos construir um inventário preliminar do Management Cluster.
+
+## 23.1. Rede principal
+
+```text
+Nome: OCP-BAREMETAL
+VLAN: 10
+CIDR: 192.168.10.0/24
+Gateway: 192.168.10.1
+MTU inicial: 1500
+```
+
+| Endereço | Função |
+|---|---|
+| `192.168.10.1` | Gateway |
+| `192.168.10.2` | DNS 01 |
+| `192.168.10.3` | DNS 02 |
+| `192.168.10.5` | API VIP |
+| `192.168.10.6` | Ingress VIP |
+| `192.168.10.7` | Provisioner |
+| `192.168.10.8` | Bootstrap |
+| `192.168.10.9–10` | Reserva para serviços de provisionamento quando necessários |
+| `192.168.10.11–13` | Masters |
+| `192.168.10.21–23` | Infra nodes |
+| `192.168.10.31–36` | Workers de virtualização |
+| `192.168.10.37–49` | Expansão física |
+| `192.168.10.100–150` | Reserva preliminar para serviços de balanceamento |
+| Demais endereços | Crescimento futuro |
+
+Os endereços destinados ao balanceamento precisarão ser compatibilizados com o desenho posterior do MetalLB.
+
+As reservas propostas devem ser excluídas de qualquer distribuição dinâmica que possa provocar conflitos.
+
+---
+
+## 23.2. Rede BMC
+
+```text
+Nome: OCP-BMC
+VLAN: 30
+CIDR: 192.168.100.0/24
+```
+
+| Servidor | IP BMC | IP operacional |
+|---|---|---|
+| `mgmt-master-01` | `192.168.100.11` | `192.168.10.11` |
+| `mgmt-master-02` | `192.168.100.12` | `192.168.10.12` |
+| `mgmt-master-03` | `192.168.100.13` | `192.168.10.13` |
+| `mgmt-infra-01` | `192.168.100.21` | `192.168.10.21` |
+| `mgmt-infra-02` | `192.168.100.22` | `192.168.10.22` |
+| `mgmt-infra-03` | `192.168.100.23` | `192.168.10.23` |
+| `mgmt-virt-01` | `192.168.100.31` | `192.168.10.31` |
+| `mgmt-virt-02` | `192.168.100.32` | `192.168.10.32` |
+| `mgmt-virt-03` | `192.168.100.33` | `192.168.10.33` |
+| `mgmt-virt-04` | `192.168.100.34` | `192.168.10.34` |
+| `mgmt-virt-05` | `192.168.100.35` | `192.168.10.35` |
+| `mgmt-virt-06` | `192.168.100.36` | `192.168.10.36` |
+
+Manter correspondência entre o último octeto do IP operacional e o IP BMC é uma convenção administrativa que pode facilitar a identificação dos equipamentos durante incidentes.
+
+---
+
+## 23.3. Redes de armazenamento e migração
+
+| Servidor | Storage VLAN 40 | Migration VLAN 50 |
+|---|---|---|
+| `mgmt-virt-01` | `192.168.40.31` | `192.168.50.31` |
+| `mgmt-virt-02` | `192.168.40.32` | `192.168.50.32` |
+| `mgmt-virt-03` | `192.168.40.33` | `192.168.50.33` |
+| `mgmt-virt-04` | `192.168.40.34` | `192.168.50.34` |
+| `mgmt-virt-05` | `192.168.40.35` | `192.168.50.35` |
+| `mgmt-virt-06` | `192.168.40.36` | `192.168.50.36` |
+
+A utilização desses endereços é uma proposta de planejamento. A configuração efetiva das redes de armazenamento e migração dependerá dos mecanismos suportados pelos respectivos componentes.
+
+---
+
+# 24. Troubleshooting da arquitetura de rede durante a instalação
+
+A investigação deve considerar o momento exato em que a conectividade deixou de funcionar.
+
+## 24.1. Cenário 1 — Bootstrap VM criada, mas nenhum servidor físico inicia
+
+### Sintomas
+
+```text
+Provisioner operacional: Sim
+Bootstrap VM running: Sim
+Ironic operacional: Sim
+Servidores físicos iniciados: Não
+```
+
+### Investigação prioritária
+
+- Conectividade até os BMCs.
+- Roteamento entre as redes.
+- Credenciais administrativas.
+- Compatibilidade do protocolo.
+- Configuração de firewall.
+- Certificados.
+- Compatibilidade do firmware.
+
+No provisioner:
+
+```bash
+ip -br address
+```
+
+```bash
+ip route
+```
+
+```bash
+ip route get 192.168.100.11
+```
+
+O último comando permite identificar qual caminho o sistema pretende utilizar para alcançar o endereço BMC.
+
+Na Bootstrap VM:
+
+```bash
+sudo podman ps
+```
+
+```bash
+sudo podman logs -f ironic
+```
+
+O objetivo é identificar mensagens relacionadas ao acesso ao controlador físico.
+
+---
+
+## 24.2. Cenário 2 — Servidor liga, mas permanece aguardando DHCP PXE
+
+### Sintomas
+
+```text
+BMC: OK
+Power On: OK
+PXE: Iniciado
+DHCP: Sem resposta
+```
+
+### Hipóteses
+
+- Porta de switch na VLAN errada.
+- Cabo conectado na NIC incorreta.
+- PXE habilitado na interface errada.
+- Endereço MAC incorreto.
+- Bridge `provisioning` associada à interface errada.
+- Serviço DHCP do Ironic indisponível.
+- Configuração incompatível de trunk ou agregação.
+
+### Investigação
+
+No provisioner:
+
+```bash
+sudo nmcli con show
+```
+
+```bash
+ip -br link
+```
+
+```bash
+nmstatectl show
+```
+
+Na Bootstrap VM:
+
+```bash
+sudo podman ps -a
+```
+
+Identifique o container responsável pelo `dnsmasq` quando estiver utilizando provisioning network gerenciada.
+
+```bash
+sudo podman logs <container-dnsmasq>
+```
+
+O ponto central é determinar se a solicitação DHCP originada pela NIC de boot consegue alcançar o serviço correto.
+
+---
+
+## 24.3. Cenário 3 — PXE recebe IP, mas não carrega o sistema operacional
+
+### Sintomas
+
+```text
+DHCP: OK
+IP recebido: 172.22.0.25
+Inicialização da imagem: Falha
+```
+
+### Possíveis causas
+
+- Informações incorretas de boot.
+- Falha na entrega dos arquivos iniciais.
+- Problemas de acesso ao servidor HTTP.
+- Indisponibilidade das imagens.
+- Erro na conectividade entre a VM de bootstrap e a interface física.
+
+A investigação deverá avançar do DHCP para os serviços de boot e distribuição da imagem.
+
+---
+
+## 24.4. Cenário 4 — Redfish funciona, mas Virtual Media não inicializa
+
+### Sintomas
+
+```text
+Autenticação BMC: OK
+Operações de energia: OK
+Associação da mídia: Falha
+```
+
+### Pontos de investigação
+
+- Firmware compatível com Virtual Media.
+- Endereço correto do BMC.
+- Driver correspondente ao fabricante.
+- Configuração AutoAttach, em servidores Dell.
+- Comunicação do BMC em direção ao provisioner.
+- Acesso às portas 6180 e 6183 conforme o fluxo.
+- Certificados utilizados no acesso TLS.
+
+Esse é um exemplo de situação em que testar somente o acesso administrativo ao BMC oferece uma visão incompleta da conectividade necessária.
+
+---
+
+## 24.5. Cenário 5 — O host inicia, mas perde conectividade depois da aplicação do NMState
+
+### Sintomas
+
+- O ambiente Live inicializa.
+- O servidor recebe conectividade durante parte do processo.
+- A instalação avança.
+- Após a aplicação da configuração de rede, o host se torna inacessível.
+
+### Pontos de investigação
+
+- Nomes das interfaces.
+- Associação das portas ao bond.
+- Configuração do modo de agregação.
+- VLANs permitidas no trunk.
+- Endereço IP e máscara.
+- Gateway.
+- Rotas.
+- Resolução DNS.
+- Configuração de MTU.
+- Sintaxe do NMState.
+
+Se o sistema estiver acessível pelo console físico, consulte:
+
+```bash
+ip -br address
+```
+
+```bash
+ip route
+```
+
+```bash
+nmcli device status
+```
+
+```bash
+nmcli connection show
+```
+
+```bash
+nmstatectl show
+```
+
+Para uma interface de bonding existente:
+
+```bash
+cat /proc/net/bonding/bond0
+```
+
+Essa consulta permite examinar o estado observado do bond Linux, incluindo as interfaces participantes e, no modo active-backup, a interface ativa.
+
+---
+
+## 24.6. Cenário 6 — Rede funciona para operações pequenas, mas falha sob transferência
+
+### Sintomas
+
+- Resolução DNS funciona.
+- Comunicação básica funciona.
+- Algumas conexões são estabelecidas.
+- Transferências maiores falham ou apresentam comportamento irregular.
+
+### Hipótese inicial
+
+Inconsistência de MTU entre os elementos do caminho.
+
+### Investigação
+
+```bash
+ip -d link show eno1
+```
+
+```bash
+ip -d link show eno2
+```
+
+```bash
+ip -d link show bond0
+```
+
+```bash
+ip -d link show bond1.40
+```
+
+Verifique os valores configurados em cada camada e compare com a configuração dos switches.
+
+Depois da instalação, também podemos inspecionar a configuração de rede do OpenShift:
+
+```bash
+oc get network.operator.openshift.io cluster -o yaml
+```
+
+```bash
+oc get network.config.openshift.io cluster -o yaml
+```
+
+Esses comandos permitem observar a configuração do cluster e as informações disponibilizadas pelos componentes de rede.
+
+Os resultados precisam ser correlacionados com a infraestrutura física.
+
+---
+
+# 25. Árvore de decisão para diagnóstico de rede
+
+```mermaid
+flowchart TD
+
+    START["Instalação IPI não avança"]
+
+    START --> BMC{"BMC acessível?"}
+
+    BMC -->|Não| OOB["Investigar rota, credenciais, firewall e TLS"]
+
+    BMC -->|Sim| POWER{"Servidor inicia?"}
+
+    POWER -->|Não| HW["Investigar protocolo BMC e hardware"]
+
+    POWER -->|Sim| MODE{"Método de boot"}
+
+    MODE --> PXE["PXE"]
+
+    MODE --> VMEDIA["Virtual Media"]
+
+    PXE --> DHCP{"Recebeu IP?"}
+
+    DHCP -->|Não| PXENET["Verificar VLAN, NIC, DHCP e bridge"]
+
+    DHCP -->|Sim| IMAGE{"Imagem carregada?"}
+
+    IMAGE -->|Não| BOOTSERVER["Investigar TFTP e HTTP"]
+
+    VMEDIA --> MEDIA{"Mídia apresentada?"}
+
+    MEDIA -->|Não| MEDIAERROR["Investigar firmware, URL e portas de provisionamento"]
+
+    MEDIA -->|Sim| LIVE["Ambiente Live"]
+
+    IMAGE -->|Sim| LIVE
+
+    LIVE --> NET{"Rede operacional disponível?"}
+
+    NET -->|Não| NMSTATE["Investigar NMState, bond, VLAN, gateway e MTU"]
+
+    NET -->|Sim| IPA{"IPA comunica com Ironic?"}
+
+    IPA -->|Não| IRONIC["Investigar caminho de provisionamento"]
+
+    IPA -->|Sim| INSTALL["Instalação RHCOS"]
+
+    INSTALL --> RHCOS{"Rede após boot pelo disco?"}
+
+    RHCOS -->|Não| PERSIST["Investigar configuração persistente"]
+
+    RHCOS -->|Sim| API["Validar DNS, NTP, API e ingresso do node"]
+
+    style START fill:#e3f2fd,stroke:#1565c0,color:#111
+    style NMSTATE fill:#fff3e0,stroke:#ef6c00,color:#111
+    style API fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+---
+
+# 26. Comparação com a arquitetura de rede VMware
+
+| Conceito no VMware | Referência funcional no OpenShift Bare Metal |
+|---|---|
+| Physical NIC do ESXi | NIC física do servidor RHCOS |
+| NIC Teaming | Bond Linux |
+| Active/Standby Uplinks | Bond active-backup |
+| LACP no vDS | Bond 802.3ad |
+| Port Group Access | Interface conectada à rede sem tag |
+| VLAN Trunk | Interface física ou bond com subinterfaces VLAN |
+| Distributed Virtual Switch | Funções distribuídas entre OVS, OVN e configuração de hosts |
+| VM Network | Rede disponibilizada às VMs KubeVirt |
+| Management Network | Baremetal Network |
+| Rede de vMotion | Rede planejada para Live Migration |
+| Rede de armazenamento | Redes utilizadas pela solução CSI e backend |
+| vCenter | APIs e componentes administrativos do Management Cluster |
+| Host Profiles | Configurações declarativas de host, conforme recurso utilizado |
+| Gerenciamento físico do ESXi | BMC, Ironic e Bare Metal Operator |
+
+Essas associações ajudam a transferir o conhecimento adquirido em VMware para o novo ambiente.
+
+Entretanto, no OpenShift, os mecanismos de gerenciamento e de rede são distribuídos entre diferentes componentes e recursos declarativos.
+
+Isso muda significativamente a maneira de provisionar, modificar e diagnosticar a infraestrutura.
+
+---
+
+# 27. Checklist de preparação da rede antes da instalação
+
+## 27.1. Baremetal Network
+
+- [ ] Definir VLAN e sub-rede.
+- [ ] Definir gateways e rotas.
+- [ ] Reservar endereços dos masters.
+- [ ] Reservar endereços dos workers.
+- [ ] Reservar API VIP e Ingress VIP.
+- [ ] Reservar endereços do provisioner e bootstrap.
+- [ ] Reservar os endereços de provisionamento exigidos pelo modo escolhido.
+- [ ] Validar conectividade com DNS.
+- [ ] Validar conectividade com NTP.
+- [ ] Validar acesso aos registries ou ao mirror registry.
+- [ ] Verificar conflitos de endereçamento.
+
+## 27.2. Provisioning Network
+
+- [ ] Escolher `Managed`, `Unmanaged` ou `Disabled`.
+- [ ] Definir se o boot utilizará PXE ou Virtual Media.
+- [ ] Definir VLAN de provisionamento quando necessária.
+- [ ] Garantir isolamento da rede gerenciada.
+- [ ] Verificar ausência de DHCP concorrente no modelo Managed.
+- [ ] Planejar a faixa DHCP.
+- [ ] Reservar `bootstrapProvisioningIP`.
+- [ ] Reservar `clusterProvisioningIP`.
+- [ ] Inventariar endereços MAC.
+- [ ] Configurar a ordem de boot.
+- [ ] Desabilitar PXE nas interfaces inadequadas.
+
+## 27.3. BMC
+
+- [ ] Inventariar todos os endereços de gerenciamento.
+- [ ] Validar firmware.
+- [ ] Confirmar compatibilidade com Redfish ou IPMI.
+- [ ] Validar Virtual Media, quando utilizada.
+- [ ] Confirmar o esquema de endereço correto para o fabricante.
+- [ ] Validar credenciais e privilégios.
+- [ ] Validar certificados.
+- [ ] Garantir roteamento administrativo.
+- [ ] Verificar acesso às portas 6180 e 6183 conforme necessário.
+- [ ] Planejar conectividade posterior para fencing e remediação.
+
+## 27.4. Bonds e VLANs
+
+- [ ] Identificar fisicamente as interfaces.
+- [ ] Documentar a associação entre NIC e porta de switch.
+- [ ] Definir portas access e trunk.
+- [ ] Identificar VLANs permitidas em cada trunk.
+- [ ] Definir modo de bonding suportado.
+- [ ] Validar a configuração LACP, quando utilizada.
+- [ ] Validar redundância entre switches.
+- [ ] Verificar compatibilidade da estratégia de boot.
+- [ ] Preparar os arquivos NMState.
+- [ ] Validar a sintaxe com `nmstatectl gc`.
+
+## 27.5. MTU
+
+- [ ] Identificar a MTU máxima das NICs.
+- [ ] Validar a MTU dos bonds.
+- [ ] Validar a MTU das VLANs.
+- [ ] Confirmar o tamanho suportado pelos switches.
+- [ ] Avaliar todos os caminhos entre nodes.
+- [ ] Considerar o overhead de 100 bytes do OVN-Kubernetes.
+- [ ] Planejar a MTU das futuras VMs KubeVirt.
+- [ ] Avaliar o impacto das redes dos Hosted Clusters.
+- [ ] Validar jumbo frames antes de adotá-los.
+- [ ] Documentar os valores utilizados em cada rede.
+
+---
+
+# 28. Conclusões arquiteturais
+
+A arquitetura de rede de um Management Cluster instalado via IPI Bare Metal precisa atender a três momentos distintos.
+
+## Primeiro momento — Antes da existência do OpenShift
+
+A infraestrutura precisa permitir:
+
+- Comunicação com os BMCs.
+- Criação da Bootstrap VM.
+- Inicialização dos servidores.
+- Carregamento das imagens.
+- Inspeção e provisionamento físico.
+
+## Segundo momento — Durante a formação do cluster
+
+A rede precisa permitir:
+
+- Aplicação das configurações NMState.
+- Comunicação entre os control plane nodes.
+- Acesso à infraestrutura DNS e NTP.
+- Acesso aos endpoints administrativos.
+- Transferência do gerenciamento do bootstrap para o cluster permanente.
+- Continuidade do provisionamento dos workers.
+
+## Terceiro momento — Durante a operação da plataforma
+
+A infraestrutura precisa sustentar:
+
+- Comunicação do Management Cluster.
+- OpenShift Virtualization.
+- Hosted Control Planes.
+- Workers virtuais.
+- Armazenamento persistente.
+- Live Migration.
+- Recuperação após falhas.
+- Redes externas das máquinas virtuais.
+- Conectividade das aplicações.
+
+A principal conclusão desta aula é que o desenho de rede deve ser validado durante todas essas etapas.
+
+Uma arquitetura perfeitamente funcional depois que o RHCOS e o OpenShift estão inicializados ainda pode apresentar problemas de instalação caso o firmware, a Bootstrap VM ou o ambiente Live não disponham da conectividade necessária.
+
+Da mesma maneira, uma instalação concluída com sucesso não comprova que a infraestrutura possui redundância, largura de banda e MTU adequadas para hospedar múltiplos clusters virtualizados em produção.
+
+---
+
+# 29. Referências oficiais consultadas
+
+## Red Hat OpenShift Container Platform 4.22 — Arquitetura e instalação
+
+| Assunto | Documentação oficial |
+|---|---|
+| Requisitos gerais de rede do IPI Bare Metal | [Network requirements](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_verify_bare_metal_ipi_prerequisites) |
+| Pré-requisitos da instalação bare metal | [Verify bare metal IPI prerequisites](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-verify_bare_metal_ipi_prerequisites_intro_verify_bare_metal_ipi_prerequisites) |
+| Fluxo de provisionamento dos servidores | [Installation overview](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites) |
+| Procedimento de instalação IPI | [Install a bare metal IPI cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-install_a_bare_metal_ipi_cluster_intro_install_a_bare_metal_ipi_cluster) |
+| Configuração das interfaces físicas | [Configuring NICs](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_nics) |
+| Configuração com provisioning network | [Node configuration when using the provisioning network](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-node_configuration_when_using_the_provisioning_network) |
+| Configuração sem provisioning network | [Node configuration without the provisioning network](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-node_configuration_without_the_provisioning_network) |
+| Instalação com provisioningNetwork Disabled | [Deploying with no provisioning network](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-modifying_install_config_for_no_provisioning_network_install_a_bare_metal_ipi_cluster) |
+| Parâmetros Managed, Unmanaged e Disabled | [Additional installation configuration parameters](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster) |
+| Habilitação posterior da provisioning network | [Enabling a provisioning network after installation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-enabling_a_provisioning_network_after_installation_configure_bare_metal_post_installation) |
+
+## Red Hat OpenShift Container Platform 4.22 — Configuração das interfaces
+
+| Assunto | Documentação oficial |
+|---|---|
+| Bridges do provisioner | [Configuring networking](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster) |
+| NMState e configuração de interfaces durante a instalação | [Configuring host network interfaces](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster) |
+| Interfaces de duas portas e modos de bonding suportados | [Configuring host network interfaces for dual-port NIC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_dual_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster) |
+| Configuração declarativa de VLANs | [Example: VLAN interface node network configuration policy](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_example_vlan_nncp) |
+| Configuração do install-config.yaml | [Configuring the install-config.yaml file](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_the_install_config_file_install_a_bare_metal_ipi_cluster) |
+
+## Red Hat OpenShift Container Platform 4.22 — BMC e gerenciamento físico
+
+| Assunto | Documentação oficial |
+|---|---|
+| Portas de comunicação out-of-band | [Port access for the out-of-band management IP address](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_out_of_band_verify_bare_metal_ipi_prerequisites) |
+| IPMI e requisitos de PXE | [IPMI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipmi) |
+| Redfish Network Boot | [Redfish network boot for iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_network_boot_for_idrac) |
+| Redfish Virtual Media | [Redfish virtual media for Dell iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac) |
+| Troubleshooting de inicialização dos servidores | [Bootstrap VM cannot boot up the cluster nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_cannot_boot_troubleshoot_bare_metal_ipi_installation) |
+
+## Red Hat OpenShift Container Platform 4.22 — MTU e Hosted Control Planes
+
+| Assunto | Documentação oficial |
+|---|---|
+| Otimização de MTU e overhead do OVN-Kubernetes | [Optimizing the MTU for your network](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-optimizing_mtu_networking_2) |
+| Definição automática da MTU do cluster | [About the cluster MTU](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-nw_cluster_mtu_change_about) |
+| Seleção dos valores de MTU | [MTU value selection](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-mtu_value_selection_configure_aws_compute_edge_zone_tasks) |
+| Redes das VMs dos Hosted Clusters | [Networking overview for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_networking_overview_2) |
+
+## Red Hat OpenShift Virtualization 4.22
+
+| Assunto | Documentação oficial |
+|---|---|
+| Conectividade BMC para fencing e mecanismos de recuperação | [Node remediation strategies for OpenShift Virtualization](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_node_remediation_strategies) |
+
+---
