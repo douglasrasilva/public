@@ -11137,3 +11137,2742 @@ Um ambiente capaz de executar todas as VMs em condições normais, mas incapaz d
 
 ---
 
+# Fase 2 — Bare Metal e instalação do Management Cluster
+
+## Aula 2 — Arquitetura e fluxo de instalação IPI Bare Metal no OpenShift 4.22
+
+**Versão de referência — Red Hat OpenShift Container Platform 4.22**
+
+---
+
+# 1. Introdução
+
+Na aula anterior, estudamos os requisitos de hardware e o dimensionamento da infraestrutura física necessária para executar um Management Cluster com OpenShift Virtualization e múltiplos Hosted Clusters.
+
+Agora vamos compreender como transformar um conjunto de servidores físicos, inicialmente sem sistema operacional instalado, em um cluster OpenShift operacional.
+
+Para quem possui experiência com instalações IPI sobre VMware, a principal mudança está na maneira como o instalador interage com a infraestrutura.
+
+No VMware, o instalador utiliza as APIs do vCenter para criar e configurar máquinas virtuais. No Bare Metal, ele precisa interagir diretamente com o hardware dos servidores para executar operações como:
+
+- Identificar os servidores físicos.
+- Validar as credenciais de gerenciamento.
+- Controlar a alimentação elétrica dos servidores.
+- Configurar mecanismos de inicialização.
+- Inicializar imagens de provisionamento.
+- Inspecionar o hardware.
+- Preparar os discos.
+- Instalar o Red Hat Enterprise Linux CoreOS (RHCOS).
+- Inicializar o control plane.
+- Transferir o gerenciamento da infraestrutura para o próprio OpenShift.
+
+Para realizar essas operações, a arquitetura utiliza componentes que provavelmente serão novos para quem trabalha predominantemente com VMware:
+
+- Provisioner.
+- Bootstrap VM.
+- Baseboard Management Controller (BMC).
+- Redfish.
+- IPMI.
+- Ironic.
+- Ironic Python Agent (IPA).
+- Bare Metal Operator (BMO).
+- BareMetalHost (BMH).
+- PXE.
+- Virtual Media.
+- Provisioning Network.
+
+O objetivo desta aula é compreender como todos esses componentes trabalham em conjunto durante a instalação e o que permanece em execução depois que o cluster se torna operacional.
+
+---
+
+# 2. Comparação entre IPI VMware e IPI Bare Metal
+
+## 2.1. Instalação IPI tradicional sobre VMware
+
+No ambiente VMware, você normalmente possui uma infraestrutura de virtualização previamente instalada e operacional.
+
+```mermaid
+flowchart TB
+
+    ADMIN["Administrador"]
+
+    INSTALLER["openshift-install"]
+
+    VC["VMware vCenter"]
+
+    subgraph VSPHERE["Infraestrutura VMware"]
+
+        ESX1["ESXi 01"]
+        ESX2["ESXi 02"]
+        ESX3["ESXi 03"]
+
+        BOOT["Bootstrap VM"]
+
+        M1["Master VM 01"]
+        M2["Master VM 02"]
+        M3["Master VM 03"]
+
+        W1["Worker VM 01"]
+        W2["Worker VM 02"]
+
+    end
+
+    ADMIN --> INSTALLER
+    INSTALLER --> VC
+    VC --> VSPHERE
+
+    BOOT --> M1
+    BOOT --> M2
+    BOOT --> M3
+
+    M1 --> W1
+    M2 --> W2
+
+    style VSPHERE fill:#e3f2fd,stroke:#1565c0,color:#111
+```
+
+O vCenter oferece uma camada de abstração para operações de infraestrutura.
+
+Você solicita a criação de uma máquina virtual e a plataforma VMware cuida da interação com os recursos físicos subjacentes.
+
+---
+
+## 2.2. Instalação IPI Bare Metal
+
+No Bare Metal, o instalador precisa disponibilizar um mecanismo de gerenciamento da infraestrutura física.
+
+```mermaid
+flowchart TB
+
+    ADMIN["Administrador"]
+
+    subgraph PROVISIONER["Provisioner — RHEL 9.8"]
+
+        INSTALLER["openshift-baremetal-install"]
+
+        LIBVIRT["libvirt / KVM"]
+
+        subgraph BOOT["Bootstrap VM"]
+
+            BMO["Bare Metal Operator"]
+
+            IRONIC["Ironic"]
+
+            HTTP["Ironic HTTP Server"]
+
+            DHCP["Ironic dnsmasq"]
+
+        end
+
+        INSTALLER --> LIBVIRT
+        LIBVIRT --> BOOT
+
+        BMO --> IRONIC
+
+    end
+
+    subgraph PHYSICAL["Servidores físicos"]
+
+        subgraph S1["Master 01"]
+            BMC1["BMC 01"]
+            DISK1["Disco físico"]
+        end
+
+        subgraph S2["Master 02"]
+            BMC2["BMC 02"]
+            DISK2["Disco físico"]
+        end
+
+        subgraph S3["Master 03"]
+            BMC3["BMC 03"]
+            DISK3["Disco físico"]
+        end
+
+        subgraph S4["Worker 01"]
+            BMC4["BMC 04"]
+            DISK4["Disco físico"]
+        end
+
+    end
+
+    IRONIC --> BMC1
+    IRONIC --> BMC2
+    IRONIC --> BMC3
+    IRONIC --> BMC4
+
+    HTTP -.-> PHYSICAL
+    DHCP -.-> PHYSICAL
+
+    style PROVISIONER fill:#e3f2fd,stroke:#1565c0,color:#111
+    style BOOT fill:#fff3e0,stroke:#ef6c00,color:#111
+    style PHYSICAL fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+O componente `ironic-dnsmasq` é utilizado no cenário documentado com provisioning network.
+
+A arquitetura temporária disponibilizada pelo instalador permite realizar o provisionamento físico antes mesmo de existir um cluster OpenShift operacional.
+
+📖 [Installation overview — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites)
+
+---
+
+## 2.3. Comparação funcional dos componentes
+
+| Função | IPI VMware | IPI Bare Metal |
+|---|---|---|
+| Instalador | `openshift-install` | `openshift-baremetal-install` no procedimento documentado |
+| Gerenciamento da infraestrutura | vCenter | BMO, Ironic e BMC |
+| Máquina de destino | Máquina virtual | Servidor físico |
+| Controle de energia | API do vCenter | Redfish ou IPMI |
+| Inicialização do servidor | Infraestrutura virtual | PXE ou Virtual Media |
+| Seleção do disco | Configuração da VM | `rootDeviceHints` |
+| Imagem de instalação | Imagem disponibilizada à infraestrutura VMware | Imagens de provisionamento e RHCOS |
+| Inventário de hardware | vCenter | Inspeção do hardware pelo mecanismo de provisionamento |
+| Representação do host físico | Gerenciada pelo VMware | `BareMetalHost` |
+| Bootstrap | VM temporária no vSphere | VM temporária no provisioner |
+| Infraestrutura necessária antes da instalação | Plataforma VMware | Servidores, BMCs, redes e provisioner |
+
+Essa comparação é funcional. O Ironic e o Bare Metal Operator possuem responsabilidades específicas de gerenciamento físico e não correspondem integralmente a todas as funcionalidades oferecidas pelo vCenter.
+
+---
+
+# 3. Os dois ambientes existentes durante a instalação
+
+Um conceito fundamental para compreender o IPI Bare Metal é a existência de duas estruturas de gerenciamento ao longo do processo.
+
+## 3.1. Ambiente temporário de instalação
+
+Inicialmente, ainda não existe um cluster OpenShift operacional.
+
+Precisamos de um ambiente capaz de iniciar o processo.
+
+Esse ambiente é composto principalmente por:
+
+- Provisioner.
+- Instalador do OpenShift.
+- libvirt e KVM.
+- Bootstrap VM.
+- Componentes temporários de gerenciamento bare metal.
+
+## 3.2. Ambiente permanente do OpenShift
+
+Depois que os servidores de control plane são instalados e configurados, o gerenciamento é transferido para o próprio cluster.
+
+A infraestrutura permanente passa a contar com:
+
+- Control plane do Management Cluster.
+- etcd.
+- API Server.
+- Operators.
+- Bare Metal Operator.
+- Serviço Ironic.
+- Recursos BareMetalHost.
+- Demais componentes de gerenciamento da infraestrutura.
+
+```mermaid
+flowchart LR
+
+    subgraph TEMP["Ambiente temporário"]
+
+        PROV["Provisioner"]
+
+        BOOT["Bootstrap VM"]
+
+        IR1["Ironic temporário"]
+
+        BM1["BMO temporário"]
+
+        PROV --> BOOT
+        BOOT --> IR1
+        BOOT --> BM1
+
+    end
+
+    subgraph PERM["Ambiente permanente"]
+
+        CP["Control Plane OpenShift"]
+
+        API["API Kubernetes"]
+
+        BM2["Bare Metal Operator"]
+
+        IR2["Ironic"]
+
+        BMH["BareMetalHost"]
+
+        CP --> API
+        API --> BMH
+        BM2 --> IR2
+        BM2 --> BMH
+
+    end
+
+    TEMP -->|"Transferência de controle"| PERM
+
+    style TEMP fill:#fff3e0,stroke:#ef6c00,color:#111
+    style PERM fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+Essa transferência será um dos principais marcos da instalação.
+
+---
+
+# 4. Provisioner — A máquina que inicia o processo
+
+## 4.1. O que é o provisioner?
+
+O provisioner é a máquina responsável por fornecer o ambiente de execução do instalador e hospedar a máquina virtual de bootstrap.
+
+Na documentação específica do procedimento IPI Bare Metal do OpenShift 4.22, a Red Hat orienta instalar **RHEL 9.8** no provisioner.
+
+Ele atua como orquestrador durante a instalação.
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner"]
+
+        OS["Red Hat Enterprise Linux 9.8"]
+
+        INSTALLER["OpenShift Bare Metal Installer"]
+
+        CONFIG["install-config.yaml"]
+
+        KVM["KVM / libvirt"]
+
+        BOOT["Bootstrap VM"]
+
+        LOGS["Logs da instalação"]
+
+        OS --> INSTALLER
+        CONFIG --> INSTALLER
+        INSTALLER --> KVM
+        KVM --> BOOT
+        INSTALLER --> LOGS
+
+    end
+
+    BOOT --> MASTERS["Servidores físicos de control plane"]
+
+    BOOT --> WORKERS["Servidores físicos de computação"]
+
+    BOOT --> BMC["Interfaces de gerenciamento BMC"]
+```
+
+📖 [Install a bare metal IPI cluster — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-install_a_bare_metal_ipi_cluster_intro_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 4.2. Responsabilidades do provisioner
+
+Durante a instalação, o provisioner fornece a infraestrutura para:
+
+- Executar o instalador.
+- Armazenar as configurações de instalação.
+- Criar e executar a Bootstrap VM.
+- Disponibilizar as bridges de rede.
+- Permitir conectividade com a infraestrutura física.
+- Acompanhar os logs de instalação.
+- Hospedar opcionalmente um cache das imagens RHCOS.
+
+O cache de imagens é particularmente útil em ambientes com largura de banda limitada.
+
+## 4.3. O provisioner será um master do Management Cluster?
+
+No fluxo documentado, o provisioner é uma máquina separada que hospeda o ambiente temporário da instalação.
+
+Os servidores físicos definidos com a função `master` no `install-config.yaml` formarão o control plane permanente.
+
+```text
+Provisioner
+    └── Bootstrap VM temporária
+
+Management Cluster
+    ├── Master físico 01
+    ├── Master físico 02
+    ├── Master físico 03
+    ├── Worker físico 01
+    ├── Worker físico 02
+    └── Worker físico 03
+```
+
+Após a transferência do gerenciamento para os control plane nodes, a Bootstrap VM é removida pelo instalador.
+
+As funções posteriores do servidor provisioner dependerão do projeto. Ele pode ser mantido como uma máquina administrativa, desde que sejam avaliadas as demais funções eventualmente configuradas nele.
+
+---
+
+## 4.4. Preparação do provisioner
+
+A documentação apresenta a criação de um usuário administrativo denominado `kni`.
+
+Exemplo:
+
+```bash
+useradd kni
+```
+
+```bash
+passwd kni
+```
+
+O procedimento documentado fornece privilégios de `sudo` ao usuário utilizado durante a instalação.
+
+Em um ambiente corporativo, essa concessão precisa ser compatibilizada com as políticas de segurança e acesso administrativo.
+
+### Pacotes utilizados
+
+A documentação apresenta os seguintes pacotes:
+
+```bash
+sudo dnf install -y \
+  libvirt \
+  qemu-kvm \
+  mkisofs \
+  python3-devel \
+  jq \
+  ipmitool
+```
+
+| Pacote | Finalidade no contexto da instalação |
+|---|---|
+| `libvirt` | Gerenciamento da virtualização do bootstrap |
+| `qemu-kvm` | Execução da máquina virtual |
+| `mkisofs` | Manipulação e criação de imagens ISO |
+| `python3-devel` | Dependências de ferramentas |
+| `jq` | Processamento de informações JSON |
+| `ipmitool` | Comunicação e diagnóstico de BMCs por IPMI |
+| `nmstate` | Configuração declarativa de rede |
+| `nmstatectl` | Interface de linha de comando do NMState |
+
+O usuário de instalação também precisa possuir o acesso adequado ao libvirt.
+
+A documentação orienta incluir esse usuário no grupo correspondente.
+
+Exemplo:
+
+```bash
+sudo usermod --append --groups libvirt kni
+```
+
+Esses comandos representam parte da preparação do ambiente. A configuração completa inclui o registro do RHEL, repositórios, serviços de virtualização, firewall e rede.
+
+📖 [Preparing the provisioner node for OpenShift Container Platform installation — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-preparing_the_provisioner_node_for_openshift_install_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 5. Bootstrap VM — O ambiente temporário de gerenciamento
+
+## 5.1. Por que precisamos de uma Bootstrap VM?
+
+Existe uma dependência circular durante a criação de um cluster bare metal.
+
+Precisamos de componentes que consigam instalar e administrar os servidores físicos. Entretanto, esses componentes normalmente serão executados dentro do próprio cluster que ainda será instalado.
+
+A Bootstrap VM resolve essa dependência inicial.
+
+Ela fornece um ambiente temporário para executar os componentes necessários ao provisionamento dos servidores que formarão o control plane permanente.
+
+```mermaid
+flowchart TB
+
+    PROV["Provisioner RHEL"]
+
+    subgraph BOOT["Bootstrap VM"]
+
+        SERVICES["Serviços systemd"]
+
+        BMO["Metal3 Bare Metal Operator"]
+
+        IRONIC["Ironic"]
+
+        DNSMASQ["Ironic dnsmasq"]
+
+        HTTP["Ironic httpd"]
+
+        CUSTOM["Image customization"]
+
+        RAMDISK["Ironic ramdisk logs"]
+
+        EXTRACT["Extract machine OS"]
+
+        PI["Provisioning interface"]
+
+        SERVICES --> BMO
+        SERVICES --> IRONIC
+        SERVICES --> DNSMASQ
+        SERVICES --> HTTP
+        SERVICES --> CUSTOM
+        SERVICES --> RAMDISK
+        SERVICES --> EXTRACT
+        SERVICES --> PI
+
+    end
+
+    PROV --> BOOT
+
+    BOOT --> HOST1["Master físico 01"]
+
+    BOOT --> HOST2["Master físico 02"]
+
+    BOOT --> HOST3["Master físico 03"]
+
+    style BOOT fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+A documentação do OpenShift 4.22 identifica os componentes da plataforma bare metal iniciados como serviços systemd que utilizam containers.
+
+---
+
+## 5.2. Componentes da Bootstrap VM
+
+| Componente | Responsabilidade |
+|---|---|
+| `ironic` | Gerenciamento do processo de provisionamento físico |
+| `ironic-dnsmasq` | DHCP e informações de boot na provisioning network |
+| `ironic-httpd` | Disponibilização das imagens aos servidores |
+| `image-customization` | Customização de imagens |
+| `ironic-ramdisk-logs` | Coleta de informações relacionadas ao ramdisk |
+| `extract-machine-os` | Extração dos componentes de imagem do sistema operacional |
+| `provisioning-interface` | Preparação da interface de provisionamento |
+| `metal3-baremetal-operator` | Gerenciamento declarativo dos hosts físicos |
+
+### Uma observação importante sobre o Ironic Inspector
+
+A visão geral da instalação do OpenShift 4.22 identifica o componente separado `ironic-inspector` como disponível no OpenShift 4.16 e versões anteriores.
+
+Algumas páginas de troubleshooting da versão 4.22 ainda apresentam exemplos que mencionam esse container.
+
+Por isso, durante a investigação de uma instalação 4.22, devemos verificar os containers efetivamente existentes no ambiente antes de direcionar comandos de diagnóstico.
+
+📖 [Installation overview — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites)
+
+---
+
+## 5.3. Como verificar a Bootstrap VM
+
+Após iniciar a instalação, a documentação recomenda verificar a disponibilidade da VM de bootstrap em aproximadamente 10 a 15 minutos.
+
+No provisioner:
+
+```bash
+sudo virsh list
+```
+
+Exemplo de resultado:
+
+```text
+ Id   Name                          State
+------------------------------------------------
+ 12   mgmt-01-xf6fq-bootstrap       running
+```
+
+A nomenclatura segue o padrão:
+
+```text
+<nome-do-cluster>-<identificador-aleatorio>-bootstrap
+```
+
+Se a VM ainda não estiver executando, será necessário investigar o ambiente libvirt utilizado pelo provisioner.
+
+A página de troubleshooting apresenta a consulta:
+
+```bash
+systemctl status libvirtd
+```
+
+Entretanto, o procedimento de preparação do provisioner também apresenta a inicialização dos sockets modulares do libvirt.
+
+Portanto, é importante verificar o modelo de serviços efetivamente utilizado pelo RHEL instalado.
+
+Uma ausência da unidade monolítica `libvirtd` deve ser interpretada considerando essa configuração.
+
+📖 [Troubleshooting bootstrap VM issues — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_troubleshoot_bare_metal_ipi_installation)
+
+---
+
+# 6. Arquitetura de rede da instalação
+
+Para compreender o fluxo de instalação, precisamos separar três funções de rede.
+
+1. Baremetal Network.
+2. Provisioning Network.
+3. Rede de gerenciamento dos BMCs.
+
+Elas podem utilizar diferentes interfaces físicas ou compartilhar determinados recursos de rede, conforme o projeto.
+
+## 6.1. Exemplo de endereçamento
+
+Utilizaremos o seguinte ambiente hipotético:
+
+| Rede | Sub-rede | Finalidade |
+|---|---|---|
+| Baremetal | `192.168.10.0/24` | Comunicação operacional do cluster |
+| Provisioning | `172.22.0.0/24` | Provisionamento dos servidores |
+| BMC/OOB | `192.168.100.0/24` | Gerenciamento físico |
+
+Os endereços são exemplos didáticos.
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner"]
+
+        BMBR["Bridge baremetal"]
+
+        PBR["Bridge provisioning"]
+
+        BOOT["Bootstrap VM"]
+
+        BOOT --> BMBR
+        BOOT --> PBR
+
+    end
+
+    subgraph NET["Infraestrutura de rede"]
+
+        BMNET["Baremetal Network<br/>192.168.10.0/24"]
+
+        PNET["Provisioning Network<br/>172.22.0.0/24"]
+
+        OOB["BMC Network<br/>192.168.100.0/24"]
+
+    end
+
+    subgraph HOST["Servidor físico"]
+
+        BMC["Interface BMC"]
+
+        NIC1["NIC de provisionamento"]
+
+        NIC2["NIC operacional"]
+
+    end
+
+    BMBR --> BMNET
+    PBR --> PNET
+
+    BMNET --> NIC2
+    PNET --> NIC1
+    OOB --> BMC
+
+    BOOT -.->|"Conectividade administrativa roteada"| OOB
+
+    style BMNET fill:#e3f2fd,stroke:#1565c0,color:#111
+    style PNET fill:#fff3e0,stroke:#ef6c00,color:#111
+    style OOB fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+📖 [Configuring networking — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 6.2. Baremetal Network
+
+A baremetal network representa a rede utilizada pela infraestrutura operacional dos servidores do cluster.
+
+Ela participa da conectividade necessária aos componentes administrativos do OpenShift.
+
+Em um projeto de instalação, planejaremos nessa camada elementos como:
+
+- Endereços dos masters.
+- Endereços dos workers físicos.
+- API VIP.
+- Ingress VIP.
+- Comunicação com serviços externos.
+- DNS.
+- Acesso administrativo.
+- Conectividade necessária durante o bootstrap.
+
+Quando comparada à sua experiência com VMware, ela possui uma finalidade próxima à rede em que conectávamos as interfaces das VMs masters e workers.
+
+---
+
+## 6.3. Provisioning Network
+
+A provisioning network é utilizada pelo mecanismo de instalação e provisionamento dos servidores físicos.
+
+No cenário de inicialização PXE documentado, participa de operações como:
+
+- Atribuição de endereços IP.
+- Distribuição das informações necessárias ao boot.
+- Inicialização via rede.
+- Disponibilização das imagens.
+- Comunicação entre o ambiente de provisionamento e os servidores que estão sendo instalados.
+
+A presença de uma provisioning network é opcional em determinadas arquiteturas, dependendo da estratégia de inicialização adotada.
+
+Entretanto, existe uma restrição explícita:
+
+> **Ao utilizar PXE com endereçamento BMC por IPMI, é necessário possuir uma provisioning network.**
+
+O OpenShift também oferece o fluxo de instalação por Virtual Media, permitindo cenários sem provisioning network dedicada.
+
+---
+
+## 6.4. Rede BMC ou Out-of-Band
+
+A rede de gerenciamento físico permite estabelecer comunicação com os controladores administrativos dos servidores.
+
+Exemplo:
+
+| Servidor | IP operacional | IP BMC |
+|---|---|---|
+| Master 01 | `192.168.10.11` | `192.168.100.11` |
+| Master 02 | `192.168.10.12` | `192.168.100.12` |
+| Master 03 | `192.168.10.13` | `192.168.100.13` |
+| Worker 01 | `192.168.10.21` | `192.168.100.21` |
+| Worker 02 | `192.168.10.22` | `192.168.100.22` |
+| Worker 03 | `192.168.10.23` | `192.168.100.23` |
+
+Durante a instalação, o mecanismo de provisionamento precisa alcançar os endereços BMC dos servidores.
+
+Após a instalação, a conectividade de gerenciamento continua relevante para o ciclo de vida dos hosts físicos e para os mecanismos de remediação.
+
+---
+
+# 7. Baseboard Management Controller — BMC
+
+## 7.1. O que é o BMC?
+
+O BMC é o componente de gerenciamento físico integrado ao servidor.
+
+Ele oferece uma interface administrativa independente do sistema operacional principal instalado no equipamento.
+
+Alguns exemplos de implementações são:
+
+| Fabricante | Tecnologia de gerenciamento |
+|---|---|
+| Dell | iDRAC |
+| Hewlett Packard Enterprise | iLO |
+
+O modelo e a versão de firmware devem ser avaliados individualmente durante o planejamento da instalação.
+
+```mermaid
+flowchart TB
+
+    subgraph SERVER["Servidor físico"]
+
+        subgraph BMC["Baseboard Management Controller"]
+
+            FW["Firmware de gerenciamento"]
+
+            RED["Redfish"]
+
+            IPMI["IPMI"]
+
+            MEDIA["Virtual Media"]
+
+        end
+
+        subgraph HARDWARE["Hardware principal"]
+
+            CPU["CPU"]
+
+            RAM["Memória"]
+
+            NIC["Interfaces de rede"]
+
+            DISK["Discos"]
+
+            BIOS["BIOS / UEFI"]
+
+        end
+
+        OS["Sistema operacional RHCOS"]
+
+        BMC --> HARDWARE
+
+        HARDWARE --> OS
+
+    end
+
+    IRONIC["Ironic"] --> BMC
+```
+
+## 7.2. Por que o BMC é necessário para uma instalação física automatizada?
+
+Considere um servidor que acabou de sair da fábrica.
+
+Ele ainda pode estar:
+
+- Sem sistema operacional.
+- Sem endereço IP na interface operacional.
+- Sem configuração de boot adequada.
+- Com discos sem configuração compatível com o projeto.
+- Desligado.
+
+Nesse momento, ferramentas como SSH e `oc` ainda não podem administrar o sistema operacional do servidor.
+
+O BMC disponibiliza o caminho administrativo necessário para determinadas operações de hardware.
+
+Por meio dos mecanismos suportados, o provisionamento pode controlar a inicialização e acessar informações do equipamento.
+
+## 7.3. BMC versus sistema operacional
+
+| Característica | BMC | Sistema operacional |
+|---|---|---|
+| Executa no controlador administrativo | Sim | Não |
+| Depende do RHCOS estar instalado | Não | Sim |
+| Participa do gerenciamento físico | Sim | Parcialmente |
+| Pode ser utilizado antes da instalação do RHCOS | Sim | Não |
+| Possui credenciais administrativas próprias | Sim | Sim |
+| Possui sua própria configuração de rede | Conforme hardware | Sim |
+
+Essa separação também é importante para segurança.
+
+Uma credencial BMC pode permitir controle administrativo da infraestrutura física independentemente das permissões existentes dentro do OpenShift.
+
+Por isso, recomendo tratar a rede BMC e suas credenciais como ativos administrativos críticos.
+
+---
+
+# 8. Redfish — Gerenciamento moderno do hardware
+
+O Redfish é um dos mecanismos utilizados pelo OpenShift para estabelecer comunicação com os controladores de gerenciamento dos servidores.
+
+Na arquitetura IPI Bare Metal, precisamos distinguir dois modelos.
+
+- Redfish Network Boot.
+- Redfish Virtual Media.
+
+Essa diferença é fundamental para decidir se precisaremos utilizar PXE e provisioning network.
+
+---
+
+## 8.1. Redfish Network Boot
+
+No modelo de network boot, o protocolo Redfish é utilizado para acessar o BMC e controlar operações administrativas do servidor.
+
+A inicialização da imagem de provisionamento acontece pela infraestrutura de rede.
+
+```mermaid
+sequenceDiagram
+
+    participant I as Ironic
+
+    participant B as BMC Redfish
+
+    participant S as Servidor físico
+
+    participant D as DHCP / PXE
+
+    participant H as HTTP Server
+
+    I->>B: Gerencia inicialização do servidor
+
+    B->>S: Inicialização pela rede
+
+    S->>D: Solicita informações de boot
+
+    D-->>S: Endereço e informações de inicialização
+
+    S->>H: Obtém sistema de arquivos da imagem
+
+    H-->>S: Imagem de provisionamento
+
+    S->>I: Comunicação do agente de provisionamento
+```
+
+O endereço BMC pode utilizar o esquema:
+
+```text
+redfish://
+```
+
+Para um servidor Dell iDRAC, a documentação apresenta a estrutura:
+
+```text
+redfish://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+```
+
+O endereço contém:
+
+| Parte | Significado |
+|---|---|
+| `redfish://` | Mecanismo utilizado pelo driver |
+| `192.168.100.11` | Endereço de gerenciamento do BMC |
+| `/redfish/v1/Systems/` | Caminho do recurso Redfish |
+| `System.Embedded.1` | Identificador do sistema no exemplo Dell |
+
+O identificador do sistema deverá corresponder à implementação do equipamento utilizado.
+
+A documentação também identifica o esquema `redfish+http://` para comunicação sem proteção TLS. Para ambientes de produção, a preferência deve ser pela comunicação protegida e pela validação de certificados.
+
+📖 [Redfish network boot for iDRAC — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_network_boot_for_idrac)
+
+---
+
+## 8.2. Redfish Virtual Media
+
+No modelo Virtual Media, o mecanismo de gerenciamento utiliza a funcionalidade de mídia virtual disponibilizada pelo controlador do servidor.
+
+O fluxo permite disponibilizar uma imagem ao equipamento por meio do BMC.
+
+Podemos pensar funcionalmente na inserção de uma mídia de instalação em um leitor virtual do servidor.
+
+```mermaid
+sequenceDiagram
+
+    participant I as Ironic
+
+    participant B as BMC
+
+    participant M as Imagem de provisionamento
+
+    participant S as Servidor físico
+
+    participant IPA as Ironic Python Agent
+
+    I->>B: Solicita associação de mídia virtual
+
+    B->>M: Acessa imagem disponibilizada
+
+    B->>S: Disponibiliza mídia virtual
+
+    I->>B: Solicita inicialização
+
+    S->>S: Boot pela mídia virtual
+
+    S->>IPA: Inicialização do ambiente de provisionamento
+
+    IPA->>I: Comunicação de provisionamento
+```
+
+Esse diagrama mostra o fluxo funcional. A forma exata de obtenção e disponibilização da imagem pode variar de acordo com a implementação do BMC.
+
+A principal vantagem arquitetural é a possibilidade de realizar instalações sem uma provisioning network dedicada, utilizando uma opção de BMC compatível com Virtual Media.
+
+A compatibilidade de hardware e firmware é indispensável para esse fluxo.
+
+---
+
+## 8.3. Particularidade importante do Dell iDRAC
+
+A documentação do OpenShift 4.22 apresenta uma orientação específica para Virtual Media em servidores Dell.
+
+Deve ser utilizado:
+
+```text
+idrac-virtualmedia://
+```
+
+Exemplo:
+
+```yaml
+platform:
+  baremetal:
+    hosts:
+      - name: mgmt-master-01
+        role: master
+        bmc:
+          address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+```
+
+Esse fragmento é ilustrativo e representa somente parte da configuração necessária.
+
+A Red Hat informa explicitamente que utilizar o esquema genérico abaixo não funciona para esse cenário Dell:
+
+```text
+redfish-virtualmedia://
+```
+
+O motivo é que `idrac-virtualmedia://` seleciona o tipo de hardware iDRAC e o protocolo Redfish com as extensões OEM da Dell utilizadas pelo Ironic.
+
+### Configuração adicional do iDRAC
+
+A documentação também orienta habilitar o modo AutoAttach na interface administrativa:
+
+```text
+Configuration
+    └── Virtual Media
+        └── Attach Mode
+            └── AutoAttach
+```
+
+Esse detalhe pode ser decisivo durante uma investigação em que o BMC está acessível, as credenciais funcionam, mas o servidor não consegue inicializar pela mídia virtual.
+
+📖 [Redfish virtual media for Dell iDRAC — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac)
+
+---
+
+# 9. IPMI — Intelligent Platform Management Interface
+
+O IPMI é outra alternativa documentada para comunicação com o BMC durante a instalação.
+
+A sintaxe de endereço utiliza:
+
+```text
+ipmi://<endereco>:<porta>
+```
+
+A porta padrão documentada é `623`.
+
+Exemplo:
+
+```yaml
+platform:
+  baremetal:
+    hosts:
+      - name: mgmt-master-01
+        role: master
+        bmc:
+          address: ipmi://192.168.100.11:623
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+```
+
+## 9.1. Como funciona o provisionamento com IPMI?
+
+No fluxo IPI documentado com IPMI e PXE:
+
+1. O Ironic estabelece comunicação com o BMC.
+2. As credenciais são validadas.
+3. O mecanismo de gerenciamento controla a inicialização física.
+4. O servidor utiliza PXE.
+5. A provisioning network fornece as informações iniciais de boot.
+6. O servidor inicializa o ambiente de provisionamento.
+7. O agente estabelece comunicação com o Ironic.
+
+```mermaid
+flowchart TB
+
+    IRONIC["Ironic"]
+
+    BMC["BMC via IPMI"]
+
+    SERVER["Servidor físico"]
+
+    DHCP["DHCP na provisioning network"]
+
+    TFTP["Servidor de boot TFTP"]
+
+    HTTP["Servidor HTTP"]
+
+    IPA["Ironic Python Agent"]
+
+    IRONIC --> BMC
+
+    BMC --> SERVER
+
+    SERVER --> DHCP
+
+    DHCP --> TFTP
+
+    SERVER --> HTTP
+
+    HTTP --> IPA
+
+    IPA --> IRONIC
+```
+
+## 9.2. Restrição de arquitetura
+
+A documentação estabelece que o PXE com IPMI exige uma provisioning network.
+
+Caso você pretenda instalar o cluster sem essa rede, deverá utilizar uma alternativa compatível com Virtual Media.
+
+📖 [IPMI — OpenShift Container Platform 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipmi)
+
+---
+
+## 9.3. Comparação entre as estratégias de inicialização
+
+| Característica | IPMI + PXE | Redfish Network Boot | Redfish Virtual Media |
+|---|---|---|---|
+| Comunicação com o BMC | IPMI | Redfish | Redfish ou extensão do fabricante |
+| Inicialização por rede PXE | Sim | Sim | Não é necessária para o boot pela mídia |
+| Provisioning network para PXE | Obrigatória | Necessária no fluxo PXE | Pode ser dispensada |
+| Dependência de Virtual Media | Não | Não | Sim |
+| Dependência de firmware compatível com Virtual Media | Não | Não para esse recurso | Sim |
+| Dependência da infraestrutura DHCP/TFTP de PXE | Sim | Sim | Dispensada para esse mecanismo de boot |
+| Disponibilização da imagem inicial | Rede de provisionamento | Rede de provisionamento | Mídia virtual disponibilizada pelo BMC |
+
+A ausência de PXE não elimina a necessidade de conectividade de rede para o restante do provisionamento, incluindo a comunicação do ambiente inicializado com os serviços de instalação.
+
+### Qual estratégia eu avaliaria primeiro?
+
+Para uma infraestrutura nova, com servidores modernos e firmware homologado, avaliaria inicialmente Redfish Virtual Media.
+
+Essa escolha pode simplificar o desenho da rede de provisionamento.
+
+Entretanto, a decisão deverá considerar:
+
+- Compatibilidade dos BMCs.
+- Firmware disponível.
+- Políticas de segurança.
+- Certificados.
+- Conectividade entre BMCs e serviços de instalação.
+- Capacidade de diagnóstico da equipe.
+- Padronização do parque de servidores.
+
+Em ambientes com uma rede PXE consolidada ou com limitações de Virtual Media, a utilização da provisioning network pode ser mais adequada.
+
+---
+
+# 10. Certificados e segurança das interfaces BMC
+
+A comunicação com BMCs merece atenção especial porque estamos lidando com interfaces capazes de administrar fisicamente os servidores.
+
+A documentação sobre Dell iDRAC recomenda possuir uma autoridade certificadora para os endereços de gerenciamento out-of-band.
+
+Para OpenShift 4.17 e versões posteriores, incluindo 4.22, a documentação identifica a utilização de:
+
+```yaml
+disableCertificateVerification: false
+```
+
+Em conjunto com a configuração:
+
+```yaml
+bmcCACert:
+```
+
+Essa combinação permite trabalhar com validação de certificados utilizando a CA correspondente.
+
+## 10.1. Por que isso é importante?
+
+Considere o seguinte cenário:
+
+```mermaid
+flowchart LR
+
+    IRONIC["Ironic"]
+
+    TLS["Validação do certificado BMC"]
+
+    CA["Autoridade certificadora"]
+
+    BMC["Controlador físico"]
+
+    IRONIC --> TLS
+
+    CA --> TLS
+
+    TLS --> BMC
+```
+
+Uma falha nessa etapa poderá estar relacionada a fatores como:
+
+- Certificado não confiável.
+- CA ausente na configuração.
+- Nome ou endereço diferente do certificado apresentado.
+- Configuração TLS incompatível.
+- Firmware ou configuração do controlador.
+
+Na preparação de um ambiente de produção, devemos preferir a validação adequada das identidades dos BMCs.
+
+Também é importante proteger:
+
+- O arquivo `install-config.yaml`.
+- As credenciais BMC.
+- O pull secret.
+- Os arquivos de autenticação gerados pelo instalador.
+- Os logs que possam conter informações sensíveis.
+- As rotas de acesso à rede de gerenciamento físico.
+
+📖 [Redfish virtual media for Dell iDRAC — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac)
+
+---
+
+# 11. Ironic — O mecanismo de provisionamento físico
+
+O Ironic é um dos principais componentes da arquitetura bare metal.
+
+Ele participa diretamente do processo de gerenciamento e provisionamento dos servidores físicos.
+
+Sua atuação inclui etapas de:
+
+- Comunicação com BMCs.
+- Validação das credenciais administrativas.
+- Participação na inspeção do hardware.
+- Disponibilização do ambiente de provisionamento.
+- Recebimento das informações de inventário.
+- Coordenação da instalação do sistema operacional.
+
+## 11.1. Arquitetura funcional
+
+```mermaid
+flowchart TB
+
+    subgraph CONTROL["Gerenciamento Bare Metal"]
+
+        BMH["BareMetalHost"]
+
+        BMO["Bare Metal Operator"]
+
+        IRONIC["Ironic"]
+
+        BMH --> BMO
+
+        BMO --> IRONIC
+
+    end
+
+    subgraph HOST["Servidor físico"]
+
+        BMC["BMC"]
+
+        HARDWARE["CPU, memória, NICs e discos"]
+
+        IPA["Ironic Python Agent"]
+
+        INSTALL["coreos-installer"]
+
+        RHCOS["RHCOS instalado"]
+
+        BMC --> HARDWARE
+
+        IPA --> INSTALL
+
+        INSTALL --> RHCOS
+
+    end
+
+    IRONIC -->|"Redfish ou IPMI"| BMC
+
+    IRONIC <-->|"Provisionamento e inventário"| IPA
+
+    IPA --> HARDWARE
+
+    style CONTROL fill:#e3f2fd,stroke:#1565c0,color:#111
+    style HOST fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+A relação entre BMO e Ironic pode ser compreendida por meio das responsabilidades declarativas e operacionais.
+
+O Bare Metal Operator trabalha com os recursos Kubernetes que representam os servidores físicos.
+
+O Ironic fornece os mecanismos de interação com a infraestrutura necessários ao provisionamento.
+
+---
+
+## 11.2. Ironic durante a instalação e após a instalação
+
+A localização da infraestrutura de gerenciamento muda ao longo do processo.
+
+| Momento | Localização funcional |
+|---|---|
+| Antes da criação do control plane | Ambiente temporário da Bootstrap VM |
+| Provisionamento inicial | Bootstrap VM |
+| Após transferência de gerenciamento | Infraestrutura permanente do cluster |
+| Operações posteriores | Componentes de gerenciamento bare metal do OpenShift |
+
+Essa mudança é importante durante troubleshooting.
+
+Se o problema ocorrer antes da transferência de controle, precisaremos investigar o ambiente da Bootstrap VM.
+
+Se ocorrer após a transferência, a investigação avançará para os recursos e componentes do Management Cluster.
+
+---
+
+# 12. Ironic Python Agent — IPA
+
+Existe uma diferença fundamental entre o gerenciamento do servidor pelo BMC e a execução de operações dentro do próprio hardware.
+
+O BMC permite controlar elementos administrativos do equipamento.
+
+Entretanto, para operações como identificação detalhada de dispositivos e instalação do RHCOS no disco, o processo utiliza um ambiente inicializado no próprio servidor físico.
+
+O componente central desse ambiente é o **Ironic Python Agent (IPA)**.
+
+## 12.1. Onde o IPA executa?
+
+O IPA executa no ambiente temporário de provisionamento inicializado pelo servidor físico.
+
+```mermaid
+flowchart TB
+
+    subgraph BOOT["Bootstrap VM"]
+
+        IRONIC["Ironic"]
+
+        IMAGE["Imagem Live de provisionamento"]
+
+    end
+
+    subgraph SERVER["Servidor físico"]
+
+        subgraph LIVE["Ambiente temporário inicializado"]
+
+            IPA["Ironic Python Agent"]
+
+            CI["coreos-installer"]
+
+        end
+
+        subgraph DISKS["Discos físicos"]
+
+            D1["Disco de sistema"]
+
+            D2["Disco de dados"]
+
+        end
+
+    end
+
+    IMAGE --> LIVE
+
+    IRONIC <--> IPA
+
+    IPA --> CI
+
+    CI --> D1
+```
+
+## 12.2. Responsabilidades documentadas do IPA
+
+Durante o fluxo de instalação:
+
+1. O servidor inicializa uma imagem contendo o IPA.
+2. As informações do hardware são disponibilizadas ao serviço Ironic.
+3. O processo de instalação avança pelas fases de inspeção e preparação.
+4. O IPA executa o comando `coreos-installer`.
+5. A imagem RHCOS é gravada no disco selecionado.
+6. O servidor inicializa utilizando o RHCOS instalado.
+
+## 12.3. Imagem Live versus RHCOS instalado
+
+Existem dois momentos distintos de inicialização.
+
+| Característica | Ambiente Live de provisionamento | RHCOS instalado |
+|---|---|---|
+| Finalidade | Preparar e instalar o servidor | Executar o OpenShift |
+| IPA | Participa do provisionamento | Não é o ambiente permanente de provisionamento |
+| Origem inicial | PXE ou Virtual Media | Disco selecionado |
+| Persistência | Temporária | Instalação permanente |
+| Participação no cluster | Preparação do host | Ingresso como node |
+
+Essa distinção é extremamente útil quando visualizamos o console remoto do equipamento.
+
+O fato de um servidor ter inicializado um ambiente Linux ainda não comprova que o RHCOS definitivo foi instalado no disco.
+
+📖 [Installation overview — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 13. Bare Metal Operator — BMO
+
+O Bare Metal Operator introduz um modelo declarativo para administração dos servidores físicos.
+
+A documentação estabelece que o BMO utiliza diversos recursos para provisionar, administrar e inspecionar hosts bare metal.
+
+## 13.1. Recursos principais
+
+| Recurso | Finalidade |
+|---|---|
+| `BareMetalHost` | Representação do servidor físico |
+| `HostFirmwareSettings` | Configurações de firmware do servidor |
+| `FirmwareSchema` | Tipos, valores e limites das configurações de firmware |
+| `HostFirmwareComponents` | Componentes de firmware do equipamento |
+| `HostUpdatePolicy` | Políticas relacionadas às atualizações do host |
+
+```mermaid
+flowchart TB
+
+    BMO["Bare Metal Operator"]
+
+    BMO --> BMH["BareMetalHost"]
+
+    BMO --> HFS["HostFirmwareSettings"]
+
+    BMO --> FS["FirmwareSchema"]
+
+    BMO --> HFC["HostFirmwareComponents"]
+
+    BMO --> HUP["HostUpdatePolicy"]
+
+    BMO --> IRONIC["Ironic"]
+
+    IRONIC --> BMC["BMC do servidor"]
+
+    BMC --> HW["Hardware físico"]
+
+    style BMO fill:#e3f2fd,stroke:#1565c0,color:#111
+    style IRONIC fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+📖 [Bare Metal Operator architecture — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmo_bare_metal_operator_architecture_configure_bare_metal_post_installation)
+
+---
+
+## 13.2. BareMetalHost — BMH
+
+O recurso `BareMetalHost` representa um servidor físico e suas propriedades.
+
+Ele contém informações de provisionamento, como:
+
+- Imagem de sistema operacional.
+- Especificações de deployment.
+- Estado de provisionamento.
+- Endereço do BMC.
+- Estado desejado de energia.
+
+E informações relacionadas ao hardware, como:
+
+- Quantidade de CPUs.
+- Endereços MAC das interfaces.
+- Capacidade dos dispositivos de armazenamento.
+- Estado atual de energia.
+
+### Visão conceitual
+
+```yaml
+kind: BareMetalHost
+metadata:
+  name: mgmt-worker-01
+spec:
+  online: true
+  bootMACAddress: "00:11:22:33:44:55"
+  bmc:
+    address: idrac-virtualmedia://192.168.100.21/redfish/v1/Systems/System.Embedded.1
+    credentialsName: mgmt-worker-01-bmc-secret
+```
+
+Esse fragmento ilustra a representação declarativa do host. Ele não contém todas as informações necessárias para criar ou modificar um BMH em um ambiente real.
+
+### Como consultar os servidores físicos
+
+Após a API do Management Cluster estar operacional:
+
+```bash
+oc get baremetalhosts -A
+```
+
+Ou utilizando o nome abreviado, quando disponível:
+
+```bash
+oc get bmh -A
+```
+
+Para inspecionar um servidor específico:
+
+```bash
+oc get baremetalhost mgmt-worker-01 \
+  -n openshift-machine-api \
+  -o yaml
+```
+
+O objetivo é correlacionar a configuração desejada com as informações observadas durante o provisionamento.
+
+---
+
+## 13.3. HostFirmwareSettings
+
+Quando o host alcança o estado `Available`, a documentação indica que o Ironic lê suas configurações de firmware e cria um recurso `HostFirmwareSettings`.
+
+Existe uma correspondência de um para um entre o `BareMetalHost` e o recurso de configurações de firmware associado.
+
+```mermaid
+flowchart LR
+
+    BMH["BareMetalHost"]
+
+    IRONIC["Ironic"]
+
+    BMC["BMC"]
+
+    HFS["HostFirmwareSettings"]
+
+    FS["FirmwareSchema"]
+
+    BMH --> IRONIC
+
+    IRONIC --> BMC
+
+    BMC --> HFS
+
+    FS --> HFS
+```
+
+Podemos consultar os recursos:
+
+```bash
+oc get hostfirmwaresettings -A
+```
+
+```bash
+oc get firmwareschemas -A
+```
+
+O `FirmwareSchema` oferece informações sobre os tipos e limites válidos para configurações de firmware de determinado modelo.
+
+Como essas configurações podem variar entre fabricantes e equipamentos, qualquer alteração deve respeitar o schema correspondente.
+
+Essa funcionalidade será particularmente relevante em uma infraestrutura de virtualização na qual queremos manter configurações físicas consistentes entre servidores.
+
+---
+
+# 14. O arquivo install-config.yaml no IPI Bare Metal
+
+O `install-config.yaml` passa a representar também o inventário dos servidores físicos que participarão da instalação.
+
+Diferentemente do fluxo tradicional do VMware, em que informamos parâmetros para criação das VMs, no Bare Metal precisamos descrever os equipamentos existentes.
+
+## 14.1. Estrutura geral
+
+A documentação 4.22 apresenta configurações relacionadas a:
+
+- Domínio base.
+- Nome do cluster.
+- Rede de máquinas.
+- Quantidade de masters.
+- Quantidade de workers.
+- API VIPs.
+- Ingress VIPs.
+- Configuração de provisionamento.
+- Inventário de hosts.
+- Credenciais BMC.
+- Endereços MAC.
+- Seleção de discos.
+- Pull secret.
+- Chave SSH.
+
+Exemplo estrutural:
+
+```yaml
+apiVersion: v1
+
+baseDomain: example.com
+
+metadata:
+  name: mgmt-01
+
+networking:
+  networkType: OVNKubernetes
+  machineNetwork:
+    - cidr: 192.168.10.0/24
+
+controlPlane:
+  name: master
+  replicas: 3
+
+compute:
+  - name: worker
+    replicas: 3
+
+platform:
+  baremetal:
+    apiVIPs:
+      - 192.168.10.5
+
+    ingressVIPs:
+      - 192.168.10.6
+
+    provisioningNetworkCIDR: 172.22.0.0/24
+
+    hosts:
+      - name: mgmt-master-01
+        role: master
+        bmc:
+          address: ipmi://192.168.100.11:623
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+        bootMACAddress: "00:11:22:33:44:01"
+        rootDeviceHints:
+          deviceName: "/dev/sda"
+
+      - name: mgmt-master-02
+        role: master
+        bmc:
+          address: ipmi://192.168.100.12:623
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+        bootMACAddress: "00:11:22:33:44:02"
+        rootDeviceHints:
+          deviceName: "/dev/sda"
+
+      - name: mgmt-master-03
+        role: master
+        bmc:
+          address: ipmi://192.168.100.13:623
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+        bootMACAddress: "00:11:22:33:44:03"
+        rootDeviceHints:
+          deviceName: "/dev/sda"
+
+      - name: mgmt-worker-01
+        role: worker
+        bmc:
+          address: ipmi://192.168.100.21:623
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+        bootMACAddress: "00:11:22:33:44:11"
+
+      - name: mgmt-worker-02
+        role: worker
+        bmc:
+          address: ipmi://192.168.100.22:623
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+        bootMACAddress: "00:11:22:33:44:12"
+
+      - name: mgmt-worker-03
+        role: worker
+        bmc:
+          address: ipmi://192.168.100.23:623
+          username: "<usuario-bmc>"
+          password: "<senha-bmc>"
+        bootMACAddress: "00:11:22:33:44:13"
+
+pullSecret: '<pull-secret>'
+
+sshKey: '<chave-ssh-publica>'
+```
+
+> **Atenção:** esse YAML é um exemplo didático para compreender a arquitetura. Ele ainda precisa das validações e configurações específicas de rede, segurança, discos e provisionamento do ambiente real. Não deve ser executado diretamente.
+
+📖 [Configuring the install-config.yaml file — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_the_install_config_file_install_a_bare_metal_ipi_cluster)
+
+---
+
+## 14.2. Entendendo a seção hosts
+
+Vamos analisar um único servidor.
+
+```yaml
+- name: mgmt-master-01
+  role: master
+  bmc:
+    address: ipmi://192.168.100.11:623
+    username: "<usuario-bmc>"
+    password: "<senha-bmc>"
+  bootMACAddress: "00:11:22:33:44:01"
+  rootDeviceHints:
+    deviceName: "/dev/sda"
+```
+
+### name
+
+```yaml
+name: mgmt-master-01
+```
+
+Identifica o servidor definido no inventário de instalação.
+
+### role
+
+```yaml
+role: master
+```
+
+Define a função do host no fluxo de instalação.
+
+No exemplo:
+
+- `master` representa um servidor de control plane.
+- `worker` representa um servidor de computação.
+
+### bmc.address
+
+```yaml
+address: ipmi://192.168.100.11:623
+```
+
+Define como o mecanismo de provisionamento alcançará o controlador administrativo.
+
+É importante observar que esse endereço pertence ao BMC.
+
+### bootMACAddress
+
+```yaml
+bootMACAddress: "00:11:22:33:44:01"
+```
+
+Identifica o endereço MAC associado ao boot do servidor.
+
+Um erro nesse campo pode fazer com que o mecanismo de provisionamento trabalhe com uma identificação de interface incompatível com o servidor esperado.
+
+### rootDeviceHints
+
+```yaml
+rootDeviceHints:
+  deviceName: "/dev/sda"
+```
+
+Fornece informações utilizadas para selecionar o disco de instalação do RHCOS.
+
+Esse parâmetro merece atenção especial em servidores com:
+
+- Múltiplos discos.
+- Discos NVMe.
+- Controladoras RAID.
+- Discos destinados ao armazenamento distribuído.
+- Dispositivos locais de sistema e dados.
+
+---
+
+## 14.3. O risco de selecionar o disco incorreto
+
+Considere um servidor com os seguintes dispositivos:
+
+| Dispositivo | Finalidade |
+|---|---|
+| `/dev/sda` | Disco de sistema |
+| `/dev/sdb` | Disco de dados |
+| `/dev/sdc` | Disco de dados |
+| `/dev/nvme0n1` | Dispositivo NVMe de dados |
+
+O processo precisa identificar corretamente onde instalar o RHCOS.
+
+A documentação também descreve uma fase de limpeza dos discos antes do deployment.
+
+> **Alerta crítico de segurança operacional:** o processo de provisionamento bare metal pode limpar discos existentes. Todos os servidores destinados à instalação devem ter seus dispositivos inventariados e qualquer dado relevante deve estar protegido antes do início do procedimento.
+
+A seleção do disco de instalação por `rootDeviceHints` não deve ser interpretada como garantia de preservação automática dos demais dispositivos durante todas as fases de limpeza.
+
+Estudaremos posteriormente as opções de seleção e tratamento dos discos antes de elaborar um `install-config.yaml` definitivo.
+
+---
+
+# 15. O ciclo de vida do provisionamento físico
+
+Agora que conhecemos os componentes individuais, podemos acompanhar a instalação de um servidor físico desde seu registro inicial até a entrada no cluster.
+
+A documentação do OpenShift 4.22 apresenta as seguintes fases principais.
+
+```mermaid
+flowchart TD
+
+    A["Registro do servidor"]
+
+    B["Validação das credenciais BMC"]
+
+    C["Manageable"]
+
+    D["Inspeção de hardware"]
+
+    E["Cleaning"]
+
+    F["Available"]
+
+    G["Deploying"]
+
+    H["Instalação do RHCOS"]
+
+    I["Boot pelo disco"]
+
+    J["Configuração do OpenShift"]
+
+    K["Active"]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+    F --> G
+    G --> H
+    H --> I
+    I --> J
+    J --> K
+
+    style B fill:#e3f2fd,stroke:#1565c0,color:#111
+    style D fill:#fff3e0,stroke:#ef6c00,color:#111
+    style E fill:#ffebee,stroke:#c62828,color:#111
+    style K fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+Os termos representam as fases descritas na visão geral da instalação pelo Ironic. Os nomes apresentados pela API `BareMetalHost` podem possuir nomenclatura e granularidade próprias.
+
+---
+
+## 15.1. Registro — Enrollment
+
+Os servidores definidos no inventário são registrados no mecanismo de provisionamento.
+
+Nesse momento, temos informações como:
+
+- Nome.
+- Função.
+- Endereço BMC.
+- Credenciais.
+- Endereço MAC.
+- Informações do disco de destino.
+
+O sistema ainda precisa validar se consegue administrar aquele equipamento.
+
+## 15.2. Validação — Validation
+
+O Ironic valida o acesso ao BMC.
+
+Essa etapa é necessária antes que o mecanismo consiga controlar o processo de inicialização do equipamento.
+
+Possíveis causas de falha:
+
+- Credenciais incorretas.
+- BMC inacessível.
+- Problema de roteamento.
+- Restrições de firewall.
+- URL do BMC incorreta.
+- Protocolo incompatível.
+- Problema de certificado.
+- Privilégios insuficientes.
+
+## 15.3. Manageable
+
+Após a validação, o host alcança uma condição em que pode ser administrado pelo mecanismo de provisionamento.
+
+A partir dessa fase, inicia-se o processo de inspeção.
+
+## 15.4. Inspection
+
+A inspeção permite coletar informações e avaliar se o hardware atende aos requisitos necessários para a instalação.
+
+Entre as informações relevantes ao gerenciamento estão:
+
+- CPU.
+- Interfaces de rede.
+- Endereços MAC.
+- Dispositivos de armazenamento.
+- Capacidade dos discos.
+- Informações administrativas do equipamento.
+
+Durante esse processo, o servidor inicializa o ambiente que contém o IPA.
+
+## 15.5. Cleaning
+
+A documentação apresenta uma fase de limpeza dos discos antes da continuidade da instalação.
+
+Esse é um dos pontos mais sensíveis do provisionamento.
+
+Deve ser tratado como uma operação potencialmente destrutiva.
+
+## 15.6. Available
+
+Após concluir as etapas anteriores, o host alcança o estado disponível para deployment.
+
+A infraestrutura já realizou as verificações e preparações necessárias para avançar com a instalação.
+
+## 15.7. Deploying
+
+O IPA executa o `coreos-installer` para instalar a imagem RHCOS no disco selecionado.
+
+A instalação utiliza as informações definidas no `install-config.yaml`, incluindo os critérios de seleção do dispositivo raiz.
+
+## 15.8. Active
+
+Após a instalação e a inicialização dos componentes, o host alcança o estado ativo na perspectiva do provisionamento.
+
+É importante distinguir essa condição da disponibilidade Kubernetes do node.
+
+| Camada | Estado observado |
+|---|---|
+| Provisionamento físico | Host provisionado e ativo |
+| Sistema operacional | RHCOS inicializado |
+| Kubernetes | Node registrado |
+| OpenShift | Node `Ready` e componentes disponíveis |
+
+Esses marcos devem ser avaliados separadamente durante troubleshooting.
+
+📖 [Installation overview — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites)
+
+---
+
+# 16. Fluxo completo da instalação IPI Bare Metal
+
+Vamos integrar todos os componentes em uma sequência de instalação.
+
+```mermaid
+sequenceDiagram
+
+    autonumber
+
+    participant ADM as Administrador
+
+    participant INST as Instalador
+
+    participant PROV as Provisioner
+
+    participant BOOT as Bootstrap VM
+
+    participant IR as Ironic
+
+    participant BMC as BMC
+
+    participant IPA as Ironic Python Agent
+
+    participant CP as Masters físicos
+
+    participant BMO as BMO permanente
+
+    participant WK as Workers físicos
+
+    ADM->>INST: Fornece install-config.yaml
+
+    INST->>INST: Processa configuração e manifests
+
+    INST->>PROV: Solicita ambiente de bootstrap
+
+    PROV->>BOOT: Inicializa VM com libvirt/KVM
+
+    BOOT->>IR: Inicializa serviços de provisionamento
+
+    IR->>BMC: Valida credenciais
+
+    BMC-->>IR: Acesso administrativo disponível
+
+    IR->>BMC: Configura inicialização
+
+    BMC->>CP: Inicia servidor por PXE ou Virtual Media
+
+    CP->>IPA: Inicializa imagem Live
+
+    IPA->>IR: Disponibiliza informações do hardware
+
+    IR->>IPA: Coordena preparação do host
+
+    IPA->>CP: Instala RHCOS no disco
+
+    CP->>CP: Inicializa RHCOS
+
+    BOOT->>CP: Configuração inicial do control plane
+
+    CP->>CP: Disponibiliza gerenciamento permanente
+
+    BOOT->>CP: Transferência de controle
+
+    INST->>PROV: Remove Bootstrap VM
+
+    CP->>BMO: Gerenciamento permanente dos hosts
+
+    BMO->>WK: Continua provisionamento dos workers
+
+    WK->>WK: Inicialização do RHCOS e ingresso
+
+    INST-->>ADM: Conclusão da instalação
+```
+
+O diagrama apresenta o fluxo funcional do procedimento.
+
+Na execução real, várias operações acontecem em paralelo, especialmente durante a validação, inspeção e preparação dos diferentes servidores.
+
+---
+
+# 17. Transferência de controle — Bootstrap para o Management Cluster
+
+Essa é uma das etapas mais importantes da instalação.
+
+Depois que os servidores de control plane são configurados, o instalador transfere o gerenciamento da Bootstrap VM para os control plane nodes permanentes.
+
+Esse processo é frequentemente referido conceitualmente como *pivot*.
+
+## 17.1. Antes da transferência
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner"]
+
+        subgraph BOOT["Bootstrap VM"]
+
+            BMO1["BMO temporário"]
+
+            IR1["Ironic temporário"]
+
+            BMO1 --> IR1
+
+        end
+
+    end
+
+    IR1 --> M1["Master 01"]
+
+    IR1 --> M2["Master 02"]
+
+    IR1 --> M3["Master 03"]
+
+    IR1 --> W1["Worker 01"]
+
+    style BOOT fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+## 17.2. Depois da transferência
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        CP["Control Plane permanente"]
+
+        API["API OpenShift"]
+
+        BMO["Bare Metal Operator"]
+
+        IRONIC["Ironic"]
+
+        BMH["BareMetalHost resources"]
+
+        CP --> API
+
+        API --> BMH
+
+        BMO --> BMH
+
+        BMO --> IRONIC
+
+    end
+
+    IRONIC --> H1["Servidor físico 01"]
+
+    IRONIC --> H2["Servidor físico 02"]
+
+    IRONIC --> H3["Servidor físico 03"]
+
+    IRONIC --> H4["Novo worker físico"]
+
+    style MGMT fill:#e8f5e9,stroke:#2e7d32,color:#111
+```
+
+A documentação estabelece que, após configurar os control plane nodes:
+
+1. O controle é transferido para esses nodes.
+2. A Bootstrap VM é removida.
+3. O Bare Metal Operator continua o deployment dos demais servidores.
+4. O ambiente avança para as operações de pós-instalação.
+
+Esse comportamento explica por que podemos observar a remoção da Bootstrap VM enquanto algumas etapas relacionadas aos workers ainda estão em andamento.
+
+Também explica por que o diagnóstico muda de localização durante a instalação.
+
+---
+
+# 18. O que acontece com o provisioner depois da instalação?
+
+Quando a instalação termina, a infraestrutura permanente assume o gerenciamento dos servidores físicos.
+
+A Bootstrap VM deixa de existir.
+
+O provisioner pode continuar sendo utilizado para atividades administrativas, conforme o projeto, como:
+
+- Administração pela CLI `oc`.
+- Armazenamento protegido dos artefatos de instalação.
+- Diagnóstico de conectividade.
+- Acesso administrativo à rede de gerenciamento.
+- Preparação de operações futuras.
+
+Entretanto, antes de desativar ou reutilizar essa máquina, precisamos identificar se ela também fornece serviços necessários ao ambiente.
+
+Por exemplo:
+
+- DNS.
+- DHCP.
+- Servidor HTTP.
+- Repositório local de imagens.
+- Mirror Registry.
+- Serviços de apoio à infraestrutura.
+- Acesso administrativo.
+
+**O encerramento da função temporária de bootstrap não elimina automaticamente eventuais serviços adicionais instalados no provisioner.**
+
+Essa distinção deverá constar no planejamento operacional do ambiente.
+
+---
+
+# 19. Execução prática do instalador
+
+Após concluir a preparação do ambiente, o procedimento documentado para OpenShift 4.22 utiliza o instalador bare metal.
+
+```bash
+./openshift-baremetal-install \
+  --dir ~/clusterconfigs \
+  --log-level debug \
+  create cluster
+```
+
+## 19.1. Explicação dos parâmetros
+
+| Parâmetro | Finalidade |
+|---|---|
+| `openshift-baremetal-install` | Executável do instalador bare metal |
+| `--dir` | Diretório contendo os artefatos de instalação |
+| `--log-level debug` | Aumenta o detalhamento dos logs |
+| `create cluster` | Inicia a criação do cluster |
+
+Antes da execução, o diretório poderá conter o arquivo de configuração preparado:
+
+```text
+~/clusterconfigs/
+└── install-config.yaml
+```
+
+A geração antecipada de manifests também faz parte das possibilidades do fluxo de instalação documentado.
+
+### Cuidados antes da execução
+
+- Confirmar o inventário físico.
+- Confirmar os endereços BMC.
+- Validar o método de boot.
+- Validar os endereços MAC.
+- Confirmar a seleção dos discos.
+- Validar DNS e NTP.
+- Confirmar as configurações de rede.
+- Verificar a compatibilidade dos firmwares.
+- Preservar uma cópia protegida das configurações.
+- Garantir que não existam dados que precisem ser preservados nos discos sujeitos ao provisionamento.
+
+📖 [Deploying the cluster via the OpenShift Container Platform installer — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-deploying_the_cluster_via_the_openshift_installer_install_a_bare_metal_ipi_cluster)
+
+---
+
+# 20. Acompanhamento da instalação em diferentes terminais
+
+Em uma futura instalação de laboratório, uma metodologia útil será acompanhar simultaneamente as diferentes camadas do processo.
+
+## 20.1. Terminal 1 — Instalador
+
+```bash
+./openshift-baremetal-install \
+  --dir ~/clusterconfigs \
+  --log-level debug \
+  create cluster
+```
+
+Nesse terminal, acompanharemos o progresso geral da instalação.
+
+## 20.2. Terminal 2 — Logs da instalação
+
+```bash
+tail -f ~/clusterconfigs/.openshift_install.log
+```
+
+Esse arquivo permite observar o histórico detalhado do processo e identificar em qual etapa ocorreu uma falha.
+
+## 20.3. Terminal 3 — Bootstrap VM
+
+```bash
+sudo virsh list
+```
+
+Para acompanhamento contínuo:
+
+```bash
+watch -n 5 'sudo virsh list'
+```
+
+O objetivo é identificar:
+
+- Criação da Bootstrap VM.
+- Estado da VM.
+- Eventual encerramento inesperado.
+- Remoção após a transferência de gerenciamento.
+
+## 20.4. Terminal 4 — Serviços do bootstrap
+
+A documentação utiliza o seguinte endereço como exemplo de acesso:
+
+```bash
+ssh core@172.22.0.2
+```
+
+O endereço deverá ser ajustado conforme a rede real da instalação.
+
+Dentro da Bootstrap VM:
+
+```bash
+sudo podman ps
+```
+
+Para incluir containers que não estejam executando:
+
+```bash
+sudo podman ps -a
+```
+
+Para consultar os logs do Ironic:
+
+```bash
+sudo podman logs -f ironic
+```
+
+Caso o nome do container seja diferente, utilize o nome ou ID identificado no inventário do Podman.
+
+A documentação de troubleshooting recomenda examinar os logs do Ironic quando a VM de bootstrap não consegue inicializar os servidores físicos.
+
+📖 [Bootstrap VM cannot boot up the cluster nodes — OCP 4.22](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_cannot_boot_troubleshoot_bare_metal_ipi_installation)
+
+---
+
+## 20.5. Terminal 5 — API do Management Cluster
+
+Depois que a API estiver acessível e o kubeconfig estiver disponível:
+
+```bash
+oc get nodes -o wide
+```
+
+```bash
+oc get clusteroperators
+```
+
+```bash
+oc get baremetalhosts -A
+```
+
+```bash
+oc get pods -n openshift-machine-api -o wide
+```
+
+```bash
+oc get machines -A
+```
+
+Essas consultas permitem acompanhar o momento em que a infraestrutura administrativa do próprio OpenShift passa a disponibilizar informações sobre os servidores físicos.
+
+Os comandos de inspeção apresentados são exemplos para o futuro laboratório e não foram executados contra um cluster real nesta aula.
+
+---
+
+# 21. Troubleshooting orientado às fases da instalação
+
+Um dos maiores erros durante o troubleshooting de IPI Bare Metal é investigar uma camada que ainda não está participando do fluxo.
+
+Precisamos primeiro identificar em qual fase o processo parou.
+
+---
+
+## 21.1. Cenário 1 — Bootstrap VM não foi criada
+
+### Sintoma
+
+```bash
+sudo virsh list
+```
+
+```text
+ Id   Name   State
+-------------------
+```
+
+### Camadas de investigação
+
+- Ambiente RHEL do provisioner.
+- Instalação do libvirt.
+- Configuração do KVM.
+- Permissões do usuário.
+- Serviços e sockets de virtualização.
+- Recursos disponíveis no provisioner.
+- Logs do instalador.
+
+### Comandos iniciais
+
+```bash
+sudo virsh list --all
+```
+
+```bash
+systemctl status libvirtd
+```
+
+```bash
+systemctl list-units 'virt*'
+```
+
+```bash
+tail -n 200 ~/clusterconfigs/.openshift_install.log
+```
+
+Nesse estágio, a ausência da máquina virtual indica que ainda precisamos solucionar a infraestrutura inicial do provisioner.
+
+---
+
+## 21.2. Cenário 2 — Bootstrap VM operacional, mas servidores não ligam
+
+### Sintoma
+
+```text
+Bootstrap VM: Running
+Ironic: Executando
+Masters físicos: Desligados
+```
+
+### Hipóteses
+
+- Endereço BMC incorreto.
+- Usuário ou senha incorretos.
+- Permissões insuficientes.
+- BMC inacessível.
+- Protocolo de gerenciamento incompatível.
+- Falha de validação de certificado.
+- Problema de conectividade out-of-band.
+
+### Investigação
+
+Na Bootstrap VM:
+
+```bash
+sudo podman ps -a
+```
+
+```bash
+sudo podman logs -f ironic
+```
+
+No inventário de instalação, revise a seção:
+
+```yaml
+bmc:
+  address: ...
+  username: ...
+  password: ...
+```
+
+Em servidores Dell com Virtual Media, confirme também o esquema:
+
+```text
+idrac-virtualmedia://
+```
+
+---
+
+## 21.3. Cenário 3 — Servidores ligam, mas não inicializam via PXE
+
+### Sintoma
+
+O console físico apresenta mensagens relacionadas à tentativa de inicialização pela rede, mas a imagem não é carregada.
+
+### Camadas de investigação
+
+- Provisioning network.
+- Interface utilizada para PXE.
+- Endereço MAC configurado.
+- VLAN da interface física.
+- Serviço DHCP de provisionamento.
+- Servidor de boot TFTP.
+- Bridge de provisionamento.
+- Serviços da Bootstrap VM.
+
+```mermaid
+flowchart TD
+
+    SERVER["Servidor iniciou"]
+
+    DHCP{"Recebeu endereço IP?"}
+
+    TFTP{"Recebeu informações de boot?"}
+
+    HTTP{"Conseguiu obter a imagem?"}
+
+    IPA{"IPA inicializou?"}
+
+    SUCCESS["Inspeção pode prosseguir"]
+
+    SERVER --> DHCP
+
+    DHCP -->|Não| NETWORK["Investigar VLAN, DHCP e interface"]
+
+    DHCP -->|Sim| TFTP
+
+    TFTP -->|Não| BOOT["Investigar configuração PXE e boot server"]
+
+    TFTP -->|Sim| HTTP
+
+    HTTP -->|Não| IMAGE["Investigar HTTP e acesso às imagens"]
+
+    HTTP -->|Sim| IPA
+
+    IPA -->|Não| RAMDISK["Investigar ambiente Live"]
+
+    IPA -->|Sim| SUCCESS
+```
+
+A documentação recomenda verificar o componente Ironic quando os control plane nodes não conseguem inicializar via PXE.
+
+---
+
+## 21.4. Cenário 4 — Virtual Media configurada, mas servidor não inicia a imagem
+
+### Sintoma
+
+- BMC acessível.
+- Credenciais válidas.
+- Servidor é ligado.
+- Mídia virtual não é apresentada corretamente ou o boot não ocorre.
+
+### Pontos de investigação
+
+- Compatibilidade de firmware.
+- Esquema de endereço BMC.
+- Caminho do system ID.
+- Configuração de Virtual Media.
+- Permissões administrativas do usuário.
+- Validação TLS.
+- Acesso à imagem.
+- Configuração AutoAttach em servidores Dell.
+
+Esse cenário demonstra que conseguir autenticar no controlador é apenas uma das etapas necessárias para provisionar o equipamento.
+
+---
+
+## 21.5. Cenário 5 — Host permanece em inspeção
+
+### Sintoma
+
+O servidor consegue inicializar a imagem Live, mas o processo não avança.
+
+### Hipóteses
+
+- Falha de comunicação do IPA com o Ironic.
+- Problemas de conectividade após o boot inicial.
+- Dificuldades na identificação dos dispositivos de hardware.
+- Falha na coleta de informações.
+- Hardware incompatível com as configurações solicitadas.
+
+### Investigação inicial
+
+```bash
+sudo podman logs -f ironic
+```
+
+Verifique também os logs dos componentes de ramdisk identificados na Bootstrap VM.
+
+O console remoto do servidor físico pode ajudar a determinar se o ambiente temporário foi inicializado completamente.
+
+---
+
+## 21.6. Cenário 6 — Falha durante instalação do RHCOS
+
+### Sintoma
+
+O host conclui a inspeção, mas apresenta falha durante a escrita da imagem no dispositivo de destino.
+
+### Pontos de investigação
+
+- `rootDeviceHints`.
+- Existência do dispositivo selecionado.
+- Estado da controladora RAID.
+- Configuração dos discos.
+- Capacidade do dispositivo.
+- Disponibilidade da imagem RHCOS.
+- Mensagens relacionadas ao `coreos-installer`.
+
+Nesse ponto, o foco deve estar na instalação do sistema operacional e na identificação correta do hardware.
+
+---
+
+## 21.7. Cenário 7 — RHCOS instalado, mas o servidor não ingressa no cluster
+
+Considere o seguinte estado:
+
+```text
+BMC: Acessível
+Boot inicial: Concluído
+IPA: Executado
+Instalação RHCOS: Concluída
+Boot pelo disco: Concluído
+Node no OpenShift: Ausente
+```
+
+A investigação deve avançar para as dependências da configuração do sistema operacional e do OpenShift.
+
+Entre as hipóteses:
+
+- DNS.
+- NTP.
+- Configuração das interfaces.
+- Endereço IP.
+- Acesso aos endpoints necessários ao bootstrap.
+- Configuração inicial do RHCOS.
+- Comunicação com os componentes do control plane.
+
+A documentação do procedimento IPI destaca que cada node precisa acessar um servidor NTP para a conclusão da instalação.
+
+Essa é uma dependência que deve ser validada antes do deployment.
+
+---
+
+# 22. Matriz de troubleshooting por fase
+
+| Sintoma | Componente prioritário | Onde investigar |
+|---|---|---|
+| Instalador não inicia | Configuração e executável | Provisioner |
+| Bootstrap VM não aparece | libvirt/KVM | Provisioner |
+| Bootstrap VM encerra inesperadamente | Recursos e serviços de virtualização | Provisioner |
+| BMC não responde | Rede out-of-band | Provisioner e Bootstrap VM |
+| Servidor não liga | Ironic, BMC e credenciais | Bootstrap VM |
+| PXE não obtém IP | Provisioning network e DHCP | Bootstrap VM e switches |
+| PXE não carrega imagem | TFTP/HTTP | Bootstrap VM |
+| Virtual Media não funciona | Firmware, driver BMC e mídia virtual | Ironic e console BMC |
+| Inspeção não termina | IPA e comunicação com Ironic | Bootstrap e servidor físico |
+| Cleaning não termina | Discos e operações de preparação | Ironic e servidor físico |
+| Instalação RHCOS falha | IPA, imagem e disco selecionado | Ambiente Live |
+| Servidor não inicia pelo disco | Seleção de disco e boot | Console físico |
+| Control plane não fica disponível | Configuração do cluster e infraestrutura | Bootstrap e masters |
+| Workers não são provisionados após bootstrap | Bare Metal Operator e Ironic | Management Cluster |
+| Host físico provisionado, mas Node não está Ready | Sistema operacional e componentes OpenShift | Management Cluster e servidor |
+
+Essa tabela é uma referência de investigação baseada nas fases funcionais da instalação.
+
+A causa raiz deverá ser confirmada pelos logs e pelo estado real dos recursos.
+
+---
+
+# 23. Relação entre a instalação Bare Metal e nossa futura arquitetura HCP
+
+É importante visualizar como tudo o que estamos estudando agora será utilizado nas próximas fases.
+
+Quando concluirmos o IPI Bare Metal, teremos o Management Cluster.
+
+Depois, instalaremos o OpenShift Virtualization e os componentes de gerenciamento dos Hosted Clusters.
+
+Assim, coexistirão dois mecanismos de provisionamento.
+
+## 23.1. Provisionamento de servidores físicos
+
+```mermaid
+flowchart LR
+
+    BMH["BareMetalHost"]
+
+    BMO["Bare Metal Operator"]
+
+    IR["Ironic"]
+
+    BMC["BMC"]
+
+    HOST["Servidor físico"]
+
+    NODE["Node do Management Cluster"]
+
+    BMH --> BMO
+    BMO --> IR
+    IR --> BMC
+    BMC --> HOST
+    HOST --> NODE
+```
+
+## 23.2. Provisionamento de workers virtuais
+
+```mermaid
+flowchart LR
+
+    NP["NodePool"]
+
+    HS["HyperShift e gerenciamento de infraestrutura"]
+
+    VIRT["OpenShift Virtualization"]
+
+    VM["VirtualMachine"]
+
+    VMI["VirtualMachineInstance"]
+
+    NODE["Node do Hosted Cluster"]
+
+    NP --> HS
+    HS --> VIRT
+    VIRT --> VM
+    VM --> VMI
+    VMI --> NODE
+```
+
+## 23.3. Arquitetura consolidada
+
+```mermaid
+flowchart TB
+
+    subgraph PHYSICAL["Gerenciamento da infraestrutura física"]
+
+        BMH["BareMetalHost"]
+
+        BMO["Bare Metal Operator"]
+
+        IR["Ironic"]
+
+        BMC["BMC"]
+
+        BMH --> BMO
+        BMO --> IR
+        IR --> BMC
+
+    end
+
+    BMC --> HOST["Servidor físico Bare Metal"]
+
+    HOST --> MGMT["Management Cluster OpenShift"]
+
+    subgraph VIRT["Camada de virtualização"]
+
+        KUBEVIRT["OpenShift Virtualization"]
+
+        VM["Máquinas virtuais workers"]
+
+        KUBEVIRT --> VM
+
+    end
+
+    subgraph HYPER["Camada HyperShift"]
+
+        HC["HostedCluster"]
+
+        HCP["HostedControlPlane"]
+
+        NP["NodePool"]
+
+        HC --> HCP
+        HC --> NP
+
+    end
+
+    MGMT --> VIRT
+    MGMT --> HYPER
+
+    NP --> VM
+
+    VM --> NODE["Worker do Hosted Cluster"]
+
+    HCP <--> NODE
+
+    NODE --> APP["Aplicações"]
+
+    style PHYSICAL fill:#e3f2fd,stroke:#1565c0,color:#111
+    style VIRT fill:#e8f5e9,stroke:#2e7d32,color:#111
+    style HYPER fill:#fff3e0,stroke:#ef6c00,color:#111
+```
+
+Essa arquitetura permite compreender dois ciclos de vida independentes, mas relacionados.
+
+| Operação | Camada responsável |
+|---|---|
+| Adicionar um novo servidor físico | Infraestrutura bare metal |
+| Reinstalar um servidor físico | BMO e Ironic |
+| Consultar inventário físico | BareMetalHost |
+| Administrar configurações de firmware | Recursos de firmware do BMO |
+| Adicionar um worker virtual a um Hosted Cluster | NodePool |
+| Executar a VM worker | OpenShift Virtualization |
+| Administrar aplicações | API do Hosted Cluster |
+| Investigar falha física de host | Management Cluster, BMC e infraestrutura |
+| Investigar falha de VM | OpenShift Virtualization |
+| Investigar worker virtual NotReady | Hosted Cluster e infraestrutura de virtualização |
+
+Essa separação será extremamente importante durante a expansão da infraestrutura.
+
+Por exemplo, se um Hosted Cluster solicitar dez workers adicionais e não houver recursos físicos disponíveis, o problema deverá ser tratado inicialmente na capacidade do Management Cluster.
+
+Poderá ser necessário adicionar novos servidores físicos antes de conseguir atender à expansão dos NodePools.
+
+---
+
+# 24. Modelo mental definitivo da instalação IPI Bare Metal
+
+A sequência completa pode ser consolidada da seguinte maneira:
+
+```mermaid
+flowchart TD
+
+    A["Preparação dos servidores físicos"]
+
+    B["Configuração dos BMCs"]
+
+    C["Preparação das redes"]
+
+    D["Preparação do Provisioner RHEL 9.8"]
+
+    E["Criação do install-config.yaml"]
+
+    F["Execução do instalador"]
+
+    G["Inicialização da Bootstrap VM"]
+
+    H["Inicialização do Ironic e BMO"]
+
+    I["Validação dos BMCs"]
+
+    J{"Estratégia de boot"}
+
+    K["PXE pela provisioning network"]
+
+    L["Redfish Virtual Media"]
+
+    M["Imagem Live com IPA"]
+
+    N["Inspeção de hardware"]
+
+    O["Limpeza e preparação dos discos"]
+
+    P["Instalação do RHCOS"]
+
+    Q["Inicialização dos masters"]
+
+    R["Disponibilização do control plane"]
+
+    S["Transferência do gerenciamento"]
+
+    T["Remoção da Bootstrap VM"]
+
+    U["Continuidade do provisionamento dos workers"]
+
+    V["Management Cluster operacional"]
+
+    W["Instalação posterior do OpenShift Virtualization"]
+
+    X["Instalação posterior do MCE e HyperShift"]
+
+    Y["Criação dos Hosted Clusters"]
+
+    A --> B --> C --> D --> E --> F
+
+    F --> G --> H --> I --> J
+
+    J --> K
+    J --> L
+
+    K --> M
+    L --> M
+
+    M --> N --> O --> P --> Q --> R
+
+    R --> S --> T --> U --> V
+
+    V --> W --> X --> Y
+
+    style G fill:#fff3e0,stroke:#ef6c00,color:#111
+    style O fill:#ffebee,stroke:#c62828,color:#111
+    style S fill:#e3f2fd,stroke:#1565c0,color:#111
+    style V fill:#c8e6c9,stroke:#2e7d32,color:#111
+    style Y fill:#c8e6c9,stroke:#2e7d32,color:#111
+```
+
+Os conceitos que precisam ficar consolidados são:
+
+- O **provisioner** fornece o ambiente inicial de instalação.
+- A **Bootstrap VM** executa temporariamente os componentes necessários ao provisionamento dos servidores.
+- O **BMC** fornece acesso administrativo ao hardware físico.
+- O **Redfish** e o **IPMI** são mecanismos de comunicação com os controladores de gerenciamento.
+- O **PXE** e o **Virtual Media** são mecanismos de inicialização do ambiente de provisionamento.
+- O **Ironic** coordena as operações de provisionamento físico.
+- O **IPA** executa no ambiente temporário inicializado no servidor físico e participa da instalação do RHCOS.
+- O **Bare Metal Operator** administra os recursos declarativos relacionados aos servidores.
+- O **BareMetalHost** representa o servidor físico no modelo de recursos Kubernetes.
+- A transferência de controle permite que o próprio Management Cluster assuma o gerenciamento permanente da infraestrutura.
+- A instalação do Management Cluster estabelece a base sobre a qual serão implantados o OpenShift Virtualization, o HyperShift e os Hosted Clusters.
+
+---
+
+# 25. Referências oficiais consultadas
+
+## Red Hat OpenShift Container Platform 4.22
+
+| Assunto | Documentação oficial |
+|---|---|
+| Visão geral e fluxo completo da instalação IPI Bare Metal | [Installation overview](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites) |
+| Pré-requisitos de instalação | [Verify bare metal IPI prerequisites](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-verify_bare_metal_ipi_prerequisites_intro_verify_bare_metal_ipi_prerequisites) |
+| Procedimento de instalação IPI | [Install a bare metal IPI cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-install_a_bare_metal_ipi_cluster_intro_install_a_bare_metal_ipi_cluster) |
+| Preparação do provisioner | [Preparing the provisioner node for OpenShift Container Platform installation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-preparing_the_provisioner_node_for_openshift_install_install_a_bare_metal_ipi_cluster) |
+| Configuração das bridges e redes | [Configuring networking](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster) |
+| Configuração do inventário de servidores | [Configuring the install-config.yaml file](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_the_install_config_file_install_a_bare_metal_ipi_cluster) |
+| Gerenciamento de hardware por IPMI | [IPMI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipmi) |
+| Endereçamento BMC para Dell iDRAC | [BMC addressing for Dell iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmc_addressing_for_dell_idrac_install_a_bare_metal_ipi_cluster) |
+| Redfish com inicialização pela rede | [Redfish network boot for iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_network_boot_for_idrac) |
+| Redfish Virtual Media em servidores Dell | [Redfish virtual media for Dell iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac) |
+| Arquitetura do Bare Metal Operator e BareMetalHost | [Bare Metal Operator architecture](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmo_bare_metal_operator_architecture_configure_bare_metal_post_installation) |
+| Execução do instalador bare metal | [Deploying the cluster via the OpenShift Container Platform installer](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-deploying_the_cluster_via_the_openshift_installer_install_a_bare_metal_ipi_cluster) |
+| Diagnóstico da máquina virtual de bootstrap | [Troubleshooting bootstrap VM issues](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_troubleshoot_bare_metal_ipi_installation) |
+| Diagnóstico do boot dos servidores físicos e Ironic | [Bootstrap VM cannot boot up the cluster nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_cannot_boot_troubleshoot_bare_metal_ipi_installation) |
+| Planejamento da instalação para OpenShift Virtualization | [Bare-metal cluster installation requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_prepare_to_install_on_bare_metal) |
+
+---
+
