@@ -2,8 +2,6 @@
 
 ## Aula 1 — Arquitetura completa de HCP sobre OpenShift Virtualization
 
-> Nesta aula, utilizei os conteúdos retornados pela ferramenta de pesquisa do MCP. Os diagramas são representações didáticas elaboradas a partir desses conteúdos. Quando uma conclusão representar uma análise operacional da arquitetura, vou identificá-la como tal.
-
 Vou conduzir nosso aprendizado considerando sua experiência com OpenShift IPI no VMware. Utilizaremos essa arquitetura como referência para compreender o que muda com HyperShift, KubeVirt e Hosted Control Planes.
 
 O objetivo desta primeira aula é construir o **modelo mental da infraestrutura inteira**, antes de começarmos a instalar ou configurar qualquer componente.
