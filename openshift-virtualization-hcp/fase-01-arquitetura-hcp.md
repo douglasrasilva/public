@@ -22,8 +22,7 @@ dependências entre Management Cluster e Hosted Clusters.
 - [Aula 02 — Arquitetura interna do HyperShift Operator e Control Plane Operator](#aula-02)
 - [Aula 03 — Ciclo de vida dos workers KubeVirt](#aula-03)
 - [Aula 04 — Comunicação entre workers KubeVirt e Hosted Control Plane](#aula-04)
-- [Aula 05 — Arquitetura de DNS, API, Ingress e Load Balancing dos Hosted Clusters](#aula-05)
-- [Aula 06 — Domínios de falha e impactos da indisponibilidade do Management Cluster](#aula-06)
+- [Aula 05 — Domínios de falha e impactos da indisponibilidade do Management Cluster](#aula-05)
 
 ---
 
@@ -67,16 +66,7 @@ dependências entre Management Cluster e Hosted Clusters.
 - Fluxos de oc logs, oc exec e oc port-forward.
 - Troubleshooting de conectividade.
 
-### Aula 05 — Arquitetura de DNS, API, Ingress e Load Balancing dos Hosted Clusters
-
-- Resolução DNS.
-- Exposição da API dos Hosted Clusters.
-- Exposição das aplicações.
-- Ingress Controllers.
-- Serviços de Load Balancing.
-- Integração entre as redes dos clusters.
-
-### Aula 06 — Domínios de falha e impactos da indisponibilidade do Management Cluster
+### Aula 05 — Domínios de falha e impactos da indisponibilidade do Management Cluster
 
 - Dependências entre Management Cluster e Hosted Clusters.
 - Falhas parciais do Management Cluster.
@@ -94,7 +84,7 @@ dependências entre Management Cluster e Hosted Clusters.
 
 <a name="aula-01"></a>
 
-## Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
+## Aula 1 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
 
 [↑ Voltar ao índice](#indice)
 
