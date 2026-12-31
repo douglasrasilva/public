@@ -26925,4 +26925,3282 @@ O conhecimento central desta aula é que a disponibilidade da arquitetura depend
 
 ---
 
+<a name="aula-10"></a>
+
+## Aula 10 — Troubleshooting da instalação e do provisionamento IPI Bare Metal
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
+
+**Versão de referência:** Red Hat OpenShift Container Platform 4.22.
+
+---
+
+### 1. Objetivos da aula
+
+Nas aulas anteriores, estudamos a arquitetura de instalação IPI Bare Metal, a preparação do provisioner, o funcionamento do Ironic, a administração dos servidores físicos e a distribuição da infraestrutura entre domínios de falha.
+
+Nesta aula, vamos consolidar esses conhecimentos sob a perspectiva de troubleshooting.
+
+O objetivo é desenvolver a capacidade de identificar em qual camada ocorreu uma falha, quais componentes precisam ser investigados e como interpretar as evidências disponíveis durante a instalação e o provisionamento de servidores físicos.
+
+Ao final desta aula, você deverá compreender como diagnosticar:
+
+- Falhas de processamento do `install-config.yaml`.
+- Problemas na criação da Bootstrap VM.
+- Falhas do Libvirt e da bridge `baremetal`.
+- Problemas de conectividade da Bootstrap VM.
+- Falhas de inicialização dos containers de provisionamento.
+- Problemas de comunicação com os BMCs.
+- Falhas de autenticação e certificados Redfish.
+- Problemas de montagem de Virtual Media.
+- Falhas de inspeção de hardware.
+- Problemas de seleção e preparação dos discos.
+- Falhas de download e instalação do RHCOS.
+- Problemas de IP estático e bonds.
+- Falhas de inicialização do control plane.
+- Problemas durante o pivot.
+- Falhas de provisionamento após a instalação.
+- Coleta de evidências para troubleshooting e abertura de chamados.
+
+Manteremos como referência a infraestrutura utilizada durante toda a Fase 2.
+
+| Componente | Configuração |
+|---|---|
+| OpenShift | 4.22 |
+| Plataforma | IPI Bare Metal |
+| Provisioner | RHEL 9.8 |
+| Fabricante | Dell PowerEdge |
+| BMC | Dell iDRAC |
+| Boot remoto | Redfish Virtual Media |
+| Provisioning Network | Disabled |
+| Endereçamento | IP estático |
+| DHCP | Ausente |
+| Bond | Active-backup |
+| Baremetal Network | `192.168.10.0/24` |
+| Rede Out-of-Band | `192.168.100.0/24` |
+| Provisioner | `192.168.10.7` |
+| Bootstrap VM | `192.168.10.8` |
+| API VIP | `192.168.10.5` |
+| Ingress VIP | `192.168.10.6` |
+
+> **Nota sobre os exemplos:** os resultados apresentados representam situações ilustrativas de diagnóstico. Os comandos não foram executados contra uma infraestrutura física real. Os nomes dos recursos, interfaces, containers e endereços devem ser confirmados durante a investigação.
+
+---
+
+### 2. Metodologia de troubleshooting para IPI Bare Metal
+
+No VMware, quando uma instalação IPI apresenta problemas, você provavelmente começa investigando elementos como:
+
+- Comunicação com o vCenter.
+- Permissões.
+- Templates.
+- Datastores.
+- Port Groups.
+- Criação das máquinas virtuais.
+- Inicialização do RHCOS.
+- Bootstrap.
+- Disponibilidade da API.
+
+No Bare Metal, algumas dessas etapas são substituídas por operações sobre o hardware físico.
+
+| VMware IPI | Bare Metal IPI |
+|---|---|
+| Comunicação com vCenter | Comunicação com BMCs |
+| Permissões no vCenter | Credenciais e permissões do iDRAC |
+| Criação da Bootstrap VM no VMware | Criação da Bootstrap VM pelo Libvirt |
+| Port Group | Bridge Linux, interfaces e VLANs |
+| Template de VM | Imagens de provisionamento do RHCOS |
+| Criação de disco virtual | Seleção e preparação do disco físico |
+| Power-on da VM | Gerenciamento de energia pelo BMC |
+| Boot da VM | Boot físico por Virtual Media |
+| Diagnóstico pelo console da VM | Diagnóstico pelo console remoto do BMC |
+
+A metodologia que utilizaremos consiste em identificar **a última operação concluída com sucesso e a primeira operação que não foi concluída**.
+
+Essa identificação reduz significativamente o número de componentes que precisam ser investigados.
+
+---
+
+### 3. Mapa completo das etapas da instalação
+
+Antes de começar o troubleshooting, precisamos visualizar o processo de instalação como uma sequência de etapas observáveis.
+
+```mermaid
+flowchart TD
+
+    A[Processamento do install-config.yaml]
+    B[Preparação dos artefatos]
+    C[Criação da Bootstrap VM]
+    D[Configuração da rede do bootstrap]
+    E[Inicialização dos serviços Metal3]
+    F[Validação dos BMCs]
+    G[Montagem de Virtual Media]
+    H[Boot dos servidores físicos]
+    I[Inicialização do IPA]
+    J[Inspeção de hardware]
+    K[Cleaning e preparação]
+    L[Instalação do RHCOS]
+    M[Boot pelo disco local]
+    N[Processamento do Ignition]
+    O[Inicialização do control plane]
+    P[Disponibilidade da API]
+    Q[Pivot]
+    R[Provisionamento restante dos workers]
+    S[Estabilização dos Operators]
+
+    A --> B --> C --> D --> E
+    E --> F --> G --> H --> I
+    I --> J --> K --> L --> M
+    M --> N --> O --> P --> Q
+    Q --> R --> S
+```
+
+Essa representação mostra o fluxo funcional de diagnóstico. Na implementação real, determinadas operações acontecem simultaneamente ou possuem sobreposição entre as etapas.
+
+#### 3.1. Principais pontos de controle
+
+| Etapa | Evidência esperada |
+|---|---|
+| Processamento da configuração | Instalador avança sem erro de configuração |
+| Criação do bootstrap | VM aparece no Libvirt |
+| Rede do bootstrap | VM possui IP e conectividade |
+| Serviços Metal3 | Containers correspondentes inicializados |
+| Registro dos hosts | Ironic consegue validar os BMCs |
+| Virtual Media | Mídia apresentada ao servidor |
+| Boot físico | Console mostra inicialização do ambiente de provisionamento |
+| Inspeção | Informações de hardware disponíveis |
+| Provisionamento | Imagem gravada no disco |
+| Inicialização do RHCOS | Servidor inicializa pelo armazenamento local |
+| Control plane | API torna-se acessível |
+| Pivot | Gerenciamento transferido ao cluster |
+| Conclusão | Nodes e Operators estabilizados |
+
+---
+
+### 4. Onde realizar o troubleshooting?
+
+Um dos erros mais comuns durante a investigação de uma instalação Bare Metal é consultar os logs corretos no lugar errado.
+
+A infraestrutura de gerenciamento muda ao longo do ciclo de vida.
+
+#### 4.1. Durante a instalação, antes do pivot
+
+```mermaid
+flowchart TB
+
+    subgraph PROV["Provisioner RHEL 9.8"]
+        INSTALL[Instalador]
+        LIB[Libvirt]
+        NM[NMState e bridge]
+
+        subgraph BOOT["Bootstrap VM"]
+            SYS[Systemd]
+            PODMAN[Podman]
+            IRONIC[Ironic]
+            HTTP[Serviços de imagens]
+            BMO[Bare Metal Operator]
+
+            SYS --> PODMAN
+            PODMAN --> IRONIC
+            PODMAN --> HTTP
+            PODMAN --> BMO
+        end
+
+        INSTALL --> LIB
+        LIB --> BOOT
+    end
+
+    IRONIC --> BMC[BMC dos servidores]
+    BMC --> HW[Hardware físico]
+```
+
+Nesse momento, utilizaremos principalmente:
+
+```text
+virsh
+nmstatectl
+ssh
+journalctl
+podman
+```
+
+A API do OpenShift ainda poderá estar indisponível.
+
+#### 4.2. Após o pivot
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        subgraph NS["openshift-machine-api"]
+            MS[MachineSet]
+            M[Machine]
+            BMH[BareMetalHost]
+            METAL[Metal3]
+            BMO[Bare Metal Operator]
+            IRONIC[Ironic]
+
+            MS --> M
+            M --> BMH
+            METAL --> BMO
+            METAL --> IRONIC
+            BMO --> BMH
+            BMO --> IRONIC
+        end
+
+    end
+
+    IRONIC --> BMC[BMC]
+    BMC --> SERVER[Servidor físico]
+```
+
+Nesse momento, utilizaremos principalmente:
+
+```text
+oc get
+oc describe
+oc logs
+oc get events
+oc adm must-gather
+```
+
+#### 4.3. Matriz de investigação
+
+| Componente | Antes do pivot | Após o pivot |
+|---|---|---|
+| Instalador | Provisioner | Logs e artefatos preservados |
+| Bootstrap VM | Libvirt | Normalmente removida |
+| Ironic | Containers na Bootstrap VM | Infraestrutura Metal3 do cluster |
+| BMO | Infraestrutura temporária | Cluster |
+| BMC | Console remoto do fabricante | Console remoto do fabricante |
+| Servidor físico | Console e ambiente de provisionamento | RHCOS, BMH, Machine e Node |
+| API | Em inicialização | API do Management Cluster |
+
+> **Conceito fundamental:** a ausência da Bootstrap VM pode representar uma falha no começo da instalação ou o comportamento esperado após a conclusão do pivot.
+
+---
+
+### 5. Particularidades do nosso cenário sem Provisioning Network
+
+A documentação do OpenShift 4.22 apresenta diferentes fluxos de troubleshooting para instalações Bare Metal.
+
+Uma das ressalvas explícitas é que determinados fluxogramas de troubleshooting da Bootstrap VM pressupõem a existência de uma Provisioning Network.
+
+Nosso ambiente utiliza:
+
+```yaml
+platform:
+  baremetal:
+    provisioningNetwork: Disabled
+```
+
+Também utilizamos Redfish Virtual Media e endereçamento estático.
+
+Portanto, precisamos interpretar os procedimentos de acordo com essa topologia.
+
+#### 5.1. Diferenças de diagnóstico
+
+| Componente | Instalação tradicional com PXE | Nosso ambiente |
+|---|---|---|
+| Provisioning Network | Presente | Disabled |
+| Bootstrap IP privado de provisioning | Pode existir | Não utilizado |
+| Bridge `provisioning` | Utilizada conforme configuração | Não necessária neste cenário |
+| DHCP de provisioning | Utilizado conforme arquitetura | Não utilizado |
+| PXE | Utilizado | Não utilizado |
+| Virtual Media | Opcional conforme plataforma | Utilizado |
+| Configuração estática | Dependente do ambiente | Obrigatória no laboratório |
+| Redfish | Dependente do hardware | Dell iDRAC |
+
+#### 5.2. Aplicação prática
+
+Se encontrarmos um procedimento que utiliza:
+
+```bash
+ssh core@172.22.0.2
+```
+
+Precisaremos adaptar o endereço para a rede utilizada pela Bootstrap VM.
+
+Em nosso exemplo:
+
+```bash
+ssh core@192.168.10.8
+```
+
+Da mesma forma, a ausência de um servidor DHCP da Provisioning Network não constitui uma falha em nosso projeto.
+
+---
+
+### 6. Etapa 1 — Troubleshooting do install-config.yaml
+
+Falhas que ocorrem muito cedo no processo de deployment frequentemente estão relacionadas ao arquivo de configuração da instalação.
+
+A documentação orienta iniciar a investigação verificando:
+
+- Sintaxe YAML.
+- Parâmetros da configuração.
+- Definição das imagens.
+- Disponibilidade das imagens do RHCOS.
+
+#### 6.1. Sintomas comuns
+
+- Instalador encerra imediatamente.
+- Não existe Bootstrap VM.
+- Não existem operações nos BMCs.
+- O instalador apresenta erros de interpretação de parâmetros.
+- A obtenção de imagens falha.
+
+#### 6.2. Revisão estrutural do arquivo
+
+No nosso ambiente, revise especialmente:
+
+```yaml
+apiVersion: v1
+
+baseDomain: example.com
+
+metadata:
+  name: mgmt-01
+
+platform:
+  baremetal:
+    provisioningNetwork: Disabled
+
+    apiVIPs:
+      - 192.168.10.5
+
+    ingressVIPs:
+      - 192.168.10.6
+```
+
+E os seguintes parâmetros:
+
+| Parâmetro | Verificação |
+|---|---|
+| `baseDomain` | Domínio correspondente ao DNS |
+| `metadata.name` | Nome correto do cluster |
+| `machineNetwork` | Rede física correta |
+| `apiVIPs` | Endereço reservado para API |
+| `ingressVIPs` | Endereço reservado para Ingress |
+| `provisioningNetwork` | Compatível com Virtual Media |
+| `bootstrapExternalStaticIP` | Endereço estático do bootstrap |
+| `bootstrapExternalStaticGateway` | Gateway correto |
+| `bootstrapExternalStaticDNS` | Servidor DNS correto |
+| `bootMACAddress` | MAC exclusivo e correto |
+| `rootDeviceHints` | Identificação do disco |
+| `bmc.address` | Protocolo e caminho Redfish |
+| `networkConfig` | Configuração NMState |
+| `sshKey` | Chave pública correspondente |
+| `pullSecret` | Conteúdo válido |
+
+#### 6.3. Atenção à validação NMState
+
+Como estudamos nas aulas anteriores, a documentação alerta que o instalador não verifica a sintaxe NMState presente no `networkConfig`.
+
+Um arquivo pode passar pelas verificações iniciais e falhar posteriormente durante a configuração das interfaces físicas.
+
+Extraia a configuração de cada host para um arquivo NMState independente e utilize:
+
+```bash
+nmstatectl gc master-0-network.yaml
+```
+
+```bash
+nmstatectl gc master-1-network.yaml
+```
+
+```bash
+nmstatectl gc master-2-network.yaml
+```
+
+O comando verifica a capacidade do NMState de processar o estado declarado e gerar as configurações correspondentes.
+
+Ele não valida a existência física das interfaces, a configuração dos switches ou a disponibilidade dos endereços IP.
+
+---
+
+### 7. Etapa 2 — Troubleshooting da obtenção das imagens RHCOS
+
+O processo de instalação depende da disponibilidade das imagens necessárias para criar o bootstrap e provisionar os equipamentos.
+
+A documentação apresenta exemplos de configurações com imagens disponibilizadas em servidores HTTP internos.
+
+```yaml
+bootstrapOSImage: "<URL_DA_IMAGEM_DO_BOOTSTRAP>"
+
+clusterOSImage: "<URL_DA_IMAGEM_DO_CLUSTER>"
+```
+
+A presença e a utilização desses parâmetros dependerão da configuração adotada.
+
+Não reutilize os nomes antigos das imagens presentes em exemplos históricos da documentação. Utilize as imagens correspondentes à release efetivamente selecionada.
+
+#### 7.1. Diferença entre as imagens
+
+| Imagem | Finalidade |
+|---|---|
+| Imagem do bootstrap | Inicializar a Bootstrap VM |
+| Imagem de provisionamento | Instalar o RHCOS nos servidores físicos |
+| Imagens dos componentes OpenShift | Executar os serviços da plataforma |
+
+#### 7.2. Testar uma imagem disponibilizada por HTTP
+
+Quando a instalação utiliza uma URL explícita de imagem, a documentação apresenta uma verificação com `curl`.
+
+Exemplo adaptado:
+
+```bash
+curl -s \
+  -o /dev/null \
+  -I \
+  -w "%{http_code}\n" \
+  "<URL_REAL_DA_IMAGEM_RHCOS>"
+```
+
+Resultado esperado:
+
+```text
+200
+```
+
+Um retorno HTTP `200` indica uma resposta válida do servidor para a requisição realizada.
+
+Essa verificação isolada não comprova a integridade da imagem, nem a disponibilidade de todas as demais dependências de download.
+
+#### 7.3. Interpretando diferentes pontos de acesso
+
+Considere:
+
+```mermaid
+flowchart LR
+
+    P[Provisioner]
+
+    B[Bootstrap VM]
+
+    HTTP[Servidor HTTP de imagens]
+
+    P -->|HTTP 200| HTTP
+
+    B -. Sem conectividade .-> HTTP
+```
+
+Uma imagem pode estar acessível pelo provisioner e continuar inacessível pela Bootstrap VM.
+
+Por isso, sempre que possível, repita a validação a partir do componente que apresentou o erro.
+
+#### 7.4. Verificar o downloader na Bootstrap VM
+
+A página de inspeção de logs apresenta:
+
+```bash
+sudo podman logs -f coreos-downloader
+```
+
+Antes de utilizar esse nome, confirme os containers efetivamente presentes:
+
+```bash
+sudo podman ps
+```
+
+A documentação 4.22 contém exemplos de procedimentos que podem apresentar nomes e imagens de implementações anteriores. Utilize o inventário real dos containers para direcionar o diagnóstico.
+
+Investigue principalmente:
+
+- URL incorreta.
+- Imagem indisponível.
+- Falha de resolução DNS.
+- Falta de conectividade com o registry.
+- Problemas de autenticação.
+- Falhas de validação da imagem.
+
+---
+
+### 8. Etapa 3 — Bootstrap VM não foi criada
+
+#### 8.1. Sintoma
+
+O instalador foi iniciado:
+
+```bash
+./openshift-baremetal-install \
+  --dir ~/clusterconfigs \
+  --log-level debug \
+  create cluster
+```
+
+Após o período inicial, a VM não aparece.
+
+A documentação orienta verificar o funcionamento da Bootstrap VM aproximadamente 10 a 15 minutos após iniciar o programa de instalação.
+
+Execute no provisioner:
+
+```bash
+sudo virsh list
+```
+
+Resultado esperado:
+
+```text
+ Id   Name                           State
+------------------------------------------------
+ 12   mgmt-01-xf6fq-bootstrap        running
+```
+
+O identificador intermediário é gerado durante a instalação.
+
+#### 8.2. Se nenhuma VM aparecer
+
+Considere a seguinte árvore de diagnóstico:
+
+```mermaid
+flowchart TD
+
+    A[Bootstrap VM ausente]
+
+    A --> B{Instalador avançou até<br/>a criação da VM?}
+
+    B -->|Não| C[Investigar configuração e imagens]
+
+    B -->|Sim| D[Investigar Libvirt]
+
+    D --> E[Verificar sockets]
+    D --> F[Verificar permissões]
+    D --> G[Verificar storage pool]
+    D --> H[Verificar bridge baremetal]
+
+    E --> I[Correlacionar com logs do instalador]
+    F --> I
+    G --> I
+    H --> I
+```
+
+#### 8.3. Verificar o Libvirt
+
+A página de troubleshooting apresenta a consulta:
+
+```bash
+systemctl status libvirtd
+```
+
+Entretanto, a preparação documentada para o RHEL 9.8 utiliza os sockets modulares do Libvirt.
+
+Portanto, em nosso ambiente, também devemos considerar os sockets configurados durante a preparação do provisioner.
+
+```bash
+sudo systemctl status virtqemud.socket
+```
+
+```bash
+sudo systemctl status virtnetworkd.socket
+```
+
+```bash
+sudo systemctl status virtstoraged.socket
+```
+
+O objetivo é verificar se os componentes correspondentes ao ambiente de virtualização estão disponíveis.
+
+A ausência isolada do serviço monolítico `libvirtd` não deve ser utilizada como diagnóstico conclusivo de falha no provisioner configurado com sockets modulares.
+
+#### 8.4. Revisar o storage pool
+
+Na preparação do provisioner, utilizamos um storage pool chamado:
+
+```text
+default
+```
+
+Com o diretório:
+
+```text
+/var/lib/libvirt/images
+```
+
+Confirme a existência e o estado do pool utilizado pela instalação.
+
+```bash
+sudo virsh pool-list --all
+```
+
+Resultado ilustrativo:
+
+```text
+Name       State    Autostart
+------------------------------
+default    active   yes
+```
+
+A consulta complementa a verificação da infraestrutura Libvirt configurada na aula 6.
+
+#### 8.5. Revisar permissões
+
+O procedimento de preparação inclui a associação do usuário administrativo ao grupo `libvirt`.
+
+Confirme que o usuário utilizado para executar o instalador possui essa associação e que a sessão foi aberta após a configuração correspondente.
+
+---
+
+### 9. Etapa 4 — Bootstrap VM executando, mas sem acesso SSH
+
+Esse é um dos cenários mais importantes em instalações com endereçamento estático.
+
+#### 9.1. Sintoma
+
+```bash
+sudo virsh list
+```
+
+```text
+mgmt-01-xf6fq-bootstrap    running
+```
+
+Entretanto:
+
+```bash
+ssh core@192.168.10.8
+```
+
+Resultado:
+
+```text
+Connection timed out
+```
+
+A VM foi inicializada pelo hipervisor, mas ainda não sabemos se o sistema operacional está funcional ou se a conectividade está disponível.
+
+#### 9.2. Acessar o console da Bootstrap VM
+
+```bash
+sudo virsh console mgmt-01-xf6fq-bootstrap
+```
+
+Utilize o nome real da máquina virtual.
+
+O console poderá apresentar informações semelhantes a:
+
+```text
+Red Hat Enterprise Linux CoreOS
+
+SSH host key:
+...
+
+ens3: 192.168.10.8
+```
+
+Observe:
+
+- Inicialização do RHCOS.
+- Mensagens de falha.
+- Identificação das interfaces.
+- Endereço IP recebido.
+- Disponibilidade do sistema.
+
+#### 9.3. Arquitetura de conectividade esperada
+
+```mermaid
+flowchart TB
+
+    subgraph RHEL["Provisioner RHEL 9.8"]
+
+        HOST["RHEL<br/>192.168.10.7"]
+
+        BOOT["Bootstrap VM<br/>192.168.10.8"]
+
+        BR[Linux Bridge baremetal]
+
+        NIC[eno1]
+
+        HOST --> BR
+        BOOT --> BR
+        BR --> NIC
+    end
+
+    NIC --> SW[Switch VLAN 10]
+
+    SW --> GW[Gateway 192.168.10.1]
+    SW --> DNS[DNS 192.168.10.2]
+```
+
+#### 9.4. Consultar o estado da bridge
+
+Execute no provisioner:
+
+```bash
+sudo nmstatectl show
+```
+
+Compare com a configuração planejada.
+
+```yaml
+interfaces:
+  - name: eno1
+    type: ethernet
+    state: up
+
+    ipv4:
+      enabled: false
+
+  - name: baremetal
+    type: linux-bridge
+    state: up
+
+    ipv4:
+      enabled: true
+      dhcp: false
+
+      address:
+        - ip: 192.168.10.7
+          prefix-length: 24
+
+    bridge:
+      port:
+        - name: eno1
+```
+
+Verifique:
+
+- Se a bridge existe.
+- Se a interface física está associada à bridge.
+- Se o endereço IP do provisioner está configurado corretamente.
+- Se a rota padrão utiliza a interface esperada.
+- Se os servidores DNS são os corretos.
+- Se a VLAN chega ao servidor conforme planejado.
+
+#### 9.5. Interpretando erros SSH
+
+| Sintoma ilustrativo | Investigação prioritária |
+|---|---|
+| `Connection timed out` | Conectividade, firewall, endereço ou inicialização |
+| `No route to host` | Disponibilidade do caminho de rede |
+| `Connection refused` | Disponibilidade do serviço SSH ou rejeição da conexão |
+| `Permission denied (publickey)` | Chave SSH e autenticação |
+
+A documentação destaca especificamente a verificação da bridge e da chave SSH quando o acesso ao bootstrap falha.
+
+#### 9.6. Verificar a chave SSH
+
+Utilize a chave privada correspondente à chave pública incorporada ao arquivo de instalação.
+
+```bash
+ssh -i ~/.ssh/id_rsa core@192.168.10.8
+```
+
+O arquivo original de instalação deve conter o valor da chave pública de `kni`.
+
+```yaml
+sshKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...'
+```
+
+Se o erro for de autenticação, a investigação deve considerar também a correspondência entre essas chaves.
+
+---
+
+### 10. Etapa 5 — Investigando os serviços internos da Bootstrap VM
+
+Se a VM estiver executando e o SSH estiver disponível, podemos avançar para os serviços responsáveis pela instalação.
+
+Acesse:
+
+```bash
+ssh core@192.168.10.8
+```
+
+#### 10.1. Consultar logs gerais do sistema
+
+```bash
+sudo journalctl -xe
+```
+
+Essa consulta permite identificar erros recentes relacionados à inicialização de serviços e outros componentes do sistema.
+
+#### 10.2. Consultar o serviço bootkube
+
+```bash
+sudo journalctl -b -f -u bootkube.service
+```
+
+Entendendo os parâmetros:
+
+| Parâmetro | Função |
+|---|---|
+| `-b` | Consultar o boot atual |
+| `-f` | Acompanhar novas mensagens |
+| `-u` | Selecionar uma unidade systemd |
+| `bootkube.service` | Serviço relacionado ao progresso do bootstrap |
+
+Essa é uma das principais consultas durante a inicialização do control plane.
+
+#### 10.3. Listar os containers
+
+```bash
+sudo podman ps
+```
+
+Para incluir containers que tenham encerrado:
+
+```bash
+sudo podman ps -a
+```
+
+A segunda consulta ajuda a localizar componentes que tenham falhado e deixado de aparecer na listagem de containers em execução.
+
+#### 10.4. Componentes relevantes da infraestrutura de provisionamento
+
+A visão geral da instalação Bare Metal do OpenShift 4.22 identifica componentes como:
+
+| Componente | Responsabilidade |
+|---|---|
+| `ironic` | Gerenciamento do provisionamento |
+| `ironic-httpd` | Disponibilização de imagens |
+| `image-customization` | Personalização de imagens |
+| `ironic-ramdisk-logs` | Registros relacionados ao ambiente de provisionamento |
+| `extract-machine-os` | Extração dos componentes da imagem de sistema |
+| `provisioning-interface` | Operações relacionadas à interface de provisionamento |
+| `metal3-baremetal-operator` | Gerenciamento dos recursos Bare Metal |
+| `ironic-dnsmasq` | DHCP quando existe uma Provisioning Network |
+
+Os nomes efetivamente apresentados pelo Podman precisam ser confirmados na instalação em análise.
+
+#### 10.5. Correção importante em relação às aulas anteriores
+
+Alguns procedimentos de troubleshooting presentes na própria documentação ainda apresentam referências ao container:
+
+```text
+ironic-inspector
+```
+
+Entretanto, a página **Installation overview** do OpenShift Container Platform 4.22 informa explicitamente que o `Ironic-inspector` está disponível no OpenShift 4.16 e versões anteriores.
+
+Portanto, para o ambiente 4.22:
+
+- Não devemos exigir a presença de um container separado `ironic-inspector`.
+- Sua ausência não caracteriza automaticamente uma falha.
+- Os componentes efetivamente disponíveis devem ser identificados antes de consultar os logs.
+- A investigação das operações de inspeção deve considerar os registros do Ironic e dos demais componentes presentes.
+
+Essa ressalva corrige a expectativa de encontrar esse container apresentada nos exemplos das aulas anteriores.
+
+Outra particularidade é que o `ironic-dnsmasq` somente é habilitado quando existe uma Provisioning Network.
+
+Em nosso cenário com `provisioningNetwork: Disabled`, sua ausência é compatível com a arquitetura planejada.
+
+---
+
+### 11. Etapa 6 — Troubleshooting do Ironic
+
+O Ironic será um dos principais componentes investigados quando os servidores físicos não avançarem no provisionamento.
+
+#### 11.1. Consultar os logs
+
+Na Bootstrap VM:
+
+```bash
+sudo podman logs -f ironic
+```
+
+Utilize o nome real caso a listagem do Podman apresente uma identificação diferente.
+
+A documentação recomenda consultar os containers de provisionamento quando o bootstrap não consegue inicializar os servidores físicos.
+
+#### 11.2. Fluxo funcional do Ironic
+
+```mermaid
+flowchart TD
+
+    A[Receber solicitação de gerenciamento]
+
+    B[Validar credenciais do BMC]
+
+    C[Registrar equipamento]
+
+    D[Solicitar montagem da mídia virtual]
+
+    E[Inicializar servidor físico]
+
+    F[Receber informações do hardware]
+
+    G[Preparar equipamento]
+
+    H[Instalar imagem RHCOS]
+
+    I[Finalizar provisionamento]
+
+    A --> B --> C --> D --> E
+    E --> F --> G --> H --> I
+```
+
+Cada uma dessas etapas possui dependências próprias.
+
+#### 11.3. Como interpretar a etapa de falha
+
+| Última operação identificada | Próxima investigação |
+|---|---|
+| Tentativa de registro | BMC, credenciais e certificados |
+| Registro concluído | Virtual Media e boot |
+| Mídia montada | Inicialização física |
+| Servidor inicializado | Rede do ambiente de provisionamento |
+| Inspeção concluída | Preparação do hardware |
+| Cleaning concluído | Imagem e disco de destino |
+| Imagem gravada | Boot local |
+| RHCOS iniciado | Ignition, kubelet e API |
+
+#### 11.4. Falha individual ou generalizada?
+
+Essa distinção ajuda a reduzir o escopo da investigação.
+
+Imagine o seguinte cenário:
+
+```text
+master-0 → provisionado
+master-1 → provisionado
+master-2 → falha
+```
+
+Nesse caso, priorize características específicas do `master-2`:
+
+- Firmware.
+- Endereço do iDRAC.
+- Credenciais.
+- Certificados.
+- MAC address.
+- Interfaces.
+- Discos.
+- Configuração da porta do switch.
+
+Agora considere:
+
+```text
+master-0 → falha
+master-1 → falha
+master-2 → falha
+```
+
+Uma dependência compartilhada passa a ser uma hipótese mais forte:
+
+- Conectividade da Bootstrap VM.
+- Rede Out-of-Band.
+- Firewall.
+- Disponibilidade da imagem.
+- Configuração global de certificados.
+- Configuração comum incorreta.
+- Serviços do Ironic.
+
+Essa estratégia constitui uma metodologia de diagnóstico baseada no escopo das falhas observadas.
+
+---
+
+### 12. Etapa 7 — Troubleshooting da comunicação com os BMCs
+
+O BMC constitui uma camada independente de gerenciamento do servidor.
+
+No nosso ambiente, ele é representado pelo Dell iDRAC.
+
+#### 12.1. Fluxos de comunicação
+
+```mermaid
+sequenceDiagram
+
+    participant I as Ironic
+    participant B as Dell iDRAC
+    participant V as Serviço de Virtual Media
+    participant H as Servidor físico
+
+    I->>B: Validar credenciais Redfish
+    B-->>I: Resposta de gerenciamento
+
+    I->>B: Solicitar montagem de mídia
+
+    B->>V: Recuperar conteúdo da mídia
+
+    V-->>B: Disponibilizar imagem
+
+    I->>B: Solicitar inicialização
+
+    B->>H: Ligar servidor
+```
+
+Observe que existem dois fluxos distintos.
+
+O Ironic precisa conseguir acessar o BMC.
+
+O BMC também precisa conseguir alcançar a infraestrutura que fornece a mídia virtual.
+
+O sucesso do primeiro fluxo não comprova o funcionamento do segundo.
+
+#### 12.2. Configuração esperada do Dell iDRAC
+
+```yaml
+bmc:
+  address: idrac-virtualmedia://192.168.100.11/redfish/v1/Systems/System.Embedded.1
+  username: "<USUARIO>"
+  password: "<SENHA>"
+  disableCertificateVerification: false
+```
+
+#### 12.3. Verificar o protocolo
+
+Para Dell, a documentação da Red Hat determina a utilização de:
+
+```text
+idrac-virtualmedia://
+```
+
+A utilização de:
+
+```text
+redfish-virtualmedia://
+```
+
+não funciona no cenário Dell descrito pela documentação.
+
+Essa diferença está relacionada ao tipo de hardware utilizado pelo Ironic e às extensões OEM do fabricante.
+
+#### 12.4. Verificar o caminho Redfish
+
+No exemplo Dell:
+
+```text
+/redfish/v1/Systems/System.Embedded.1
+```
+
+Confirme se a configuração corresponde ao equipamento que deverá ser provisionado.
+
+Um endereço IP correto associado a um identificador de sistema incorreto ainda poderá impedir o gerenciamento esperado.
+
+#### 12.5. Checklist de autenticação e conectividade
+
+- [ ] Endereço IP do BMC correto.
+- [ ] Interface de gerenciamento acessível.
+- [ ] Roteamento entre as redes disponível.
+- [ ] Credenciais válidas.
+- [ ] Conta com permissões necessárias.
+- [ ] Protocolo correspondente ao fabricante.
+- [ ] Identificador Redfish correto.
+- [ ] Certificado do iDRAC válido para a configuração utilizada.
+- [ ] Autoridade certificadora correspondente disponível.
+- [ ] Firmware compatível.
+- [ ] Virtual Media habilitada.
+
+---
+
+### 13. Troubleshooting de certificados dos BMCs
+
+Na arquitetura planejada, utilizamos validação de certificados.
+
+```yaml
+disableCertificateVerification: false
+```
+
+E configuramos a autoridade certificadora:
+
+```yaml
+platform:
+  baremetal:
+    bmcCACert: |
+      -----BEGIN CERTIFICATE-----
+      CONTEUDO_DA_CA
+      -----END CERTIFICATE-----
+```
+
+A documentação específica de Dell informa que, a partir do OpenShift 4.17, é possível utilizar a validação habilitada em conjunto com `bmcCACert`.
+
+#### 13.1. Fluxo de confiança
+
+```mermaid
+flowchart LR
+
+    CA[Autoridade Certificadora]
+
+    CERT[Certificado do iDRAC]
+
+    BMC[iDRAC]
+
+    I[Ironic]
+
+    CA --> CERT
+    CERT --> BMC
+
+    I -->|Conexão TLS| BMC
+    I -->|Validar confiança| CA
+```
+
+#### 13.2. Hipóteses de falha
+
+Ao identificar mensagens relacionadas à validação TLS, investigue:
+
+- Certificado apresentado pelo equipamento.
+- Autoridade certificadora configurada.
+- Cadeia de certificados.
+- Identidade utilizada na conexão.
+- Validade temporal do certificado.
+- Correspondência entre a configuração do host e o BMC correto.
+
+Os sintomas devem ser relacionados às mensagens concretas apresentadas nos logs do Ironic.
+
+#### 13.3. Alteração de certificados após a instalação
+
+Ao substituir ou renovar certificados dos equipamentos, reavalie a confiança da infraestrutura de gerenciamento.
+
+Um servidor RHCOS poderá continuar executando seus workloads normalmente enquanto o BMO estiver enfrentando problemas para autenticar-se no BMC.
+
+> **Cuidado em produção:** desabilitar permanentemente a validação TLS para contornar um problema de confiança reduz a proteção da comunicação de gerenciamento. A correção deve priorizar a configuração adequada dos certificados.
+
+---
+
+### 14. Troubleshooting específico do Redfish Virtual Media
+
+O Redfish Virtual Media permite inicializar o servidor utilizando uma mídia disponibilizada remotamente.
+
+Diferentemente do fluxo PXE, o BMC participa diretamente da apresentação da mídia ao servidor.
+
+#### 14.1. Etapas funcionais
+
+```mermaid
+flowchart TD
+
+    A[Ironic solicita montagem da mídia]
+
+    B[iDRAC recebe referência da imagem]
+
+    C[iDRAC acessa o serviço de mídia]
+
+    D[Mídia virtual é apresentada ao servidor]
+
+    E[Servidor inicia pela mídia]
+
+    F[Ambiente de provisionamento inicializa]
+
+    G[IPA estabelece comunicação]
+
+    A --> B --> C --> D --> E --> F --> G
+```
+
+Cada etapa deve ser investigada separadamente.
+
+#### 14.2. Cenário A — Servidor não liga
+
+Investigue inicialmente:
+
+- Disponibilidade do iDRAC.
+- Credenciais.
+- Controle de energia.
+- Configuração do endereço BMC.
+- Logs do Ironic.
+- Estado físico do equipamento.
+
+#### 14.3. Cenário B — Servidor liga, mas a mídia não é montada
+
+Esse cenário indica que parte da comunicação de gerenciamento funcionou.
+
+Priorize:
+
+- Configuração de Virtual Media.
+- Compatibilidade de firmware.
+- Driver utilizado.
+- Comunicação do iDRAC com o serviço de mídia.
+- Certificados.
+- Firewall.
+- Disponibilidade da imagem.
+
+#### 14.4. Cenário C — Mídia montada, mas servidor não inicializa por ela
+
+Verifique pelo console remoto:
+
+- Presença da mídia virtual.
+- Tentativa de boot pelo dispositivo.
+- Configuração de boot mode.
+- Compatibilidade da mídia.
+- Mensagens de firmware.
+- Seleção de dispositivo de inicialização.
+
+#### 14.5. Cenário D — Servidor inicializa pela mídia, mas a inspeção não avança
+
+Nesse ponto, a infraestrutura já conseguiu realizar operações importantes.
+
+A investigação deve avançar para:
+
+- Inicialização do ambiente de provisionamento.
+- Configuração das interfaces físicas.
+- Conectividade do servidor com os serviços de provisionamento.
+- IP estático.
+- Gateway.
+- VLAN.
+- Bond.
+- Comunicação do IPA.
+
+---
+
+### 15. Configuração AutoAttach do Dell iDRAC
+
+A documentação oficial destaca explicitamente que os servidores Dell devem possuir o modo `AutoAttach` configurado.
+
+No console do iDRAC, acesse:
+
+```text
+Configuration
+└── Virtual Media
+    └── Attach Mode
+        └── AutoAttach
+```
+
+#### 15.1. Por que essa configuração é relevante?
+
+O processo automatizado precisa apresentar a mídia virtual ao servidor durante o fluxo de provisionamento.
+
+Uma configuração inadequada de anexação da mídia pode comprometer a inicialização, mesmo quando outras operações Redfish funcionam.
+
+#### 15.2. Procedimento de verificação
+
+Em uma instalação com vários servidores, compare os equipamentos que funcionam com aqueles que apresentam falhas.
+
+| Configuração | master-0 | master-1 | master-2 |
+|---|---|---|---|
+| Redfish disponível | Sim | Sim | Sim |
+| Controle de energia | Sim | Sim | Sim |
+| Virtual Media | Sim | Sim | Sim |
+| AutoAttach | Sim | Sim | Não |
+| Boot pela mídia | Sim | Sim | Falha |
+
+Esse exemplo ilustrativo demonstra como uma diferença de configuração entre servidores aparentemente idênticos pode direcionar a investigação.
+
+---
+
+### 16. Compatibilidade de firmware do Redfish Virtual Media
+
+A compatibilidade entre firmware, hardware e mecanismo de Virtual Media é um requisito explícito da instalação IPI Bare Metal.
+
+A documentação 4.22 apresenta versões testadas e verificadas pela Red Hat.
+
+#### 16.1. Dell PowerEdge
+
+| Geração | Gerenciamento | Firmware testado |
+|---|---|---|
+| 17ª geração | iDRAC 10 | `1.20.25.00`, `1.20.60.50`, `1.20.70.50` |
+| 16ª geração | iDRAC 9 | `7.10.70.00` |
+| 15ª geração | iDRAC 9 | `6.10.30.00`, `7.10.50.00`, `7.10.70.00` |
+| 14ª geração | iDRAC 9 | `6.10.30.00` |
+
+#### 16.2. HPE
+
+| Geração | Gerenciamento | Firmware apresentado |
+|---|---|---|
+| 12ª geração | iLO7 | `1.23` ou posterior |
+| 11ª geração | iLO6 | `1.57` ou posterior |
+| 10ª geração | iLO5 | `2.63` ou posterior |
+
+A Red Hat informa que não testa todas as combinações possíveis de hardware, firmware e componentes de terceiros.
+
+Portanto, para Dell, a existência de uma versão numericamente superior àquela apresentada na tabela não deve ser interpretada automaticamente como comprovação de que a combinação foi testada pela Red Hat.
+
+#### 16.3. Aplicação no troubleshooting
+
+Imagine o seguinte inventário:
+
+| Servidor | Modelo | Firmware iDRAC | Resultado |
+|---|---|---|---|
+| master-0 | 16ª geração | 7.10.70.00 | Sucesso |
+| master-1 | 16ª geração | 7.10.70.00 | Sucesso |
+| master-2 | 16ª geração | Outra versão | Falha de Virtual Media |
+
+A comparação entre versões torna-se uma hipótese prioritária.
+
+Isso não comprova que o firmware é a causa do problema, mas identifica uma diferença relevante que precisa ser investigada.
+
+> **Recomendação operacional:** mantenha uma matriz de modelos, versões de firmware e configurações dos BMCs como parte do inventário de infraestrutura.
+
+---
+
+### 17. Troubleshooting das portas utilizadas pelo Virtual Media
+
+A documentação do OpenShift 4.22 especifica requisitos de comunicação Out-of-Band relacionados às portas TCP 6180 e 6183.
+
+| Porta | Finalidade documentada |
+|---|---|
+| TCP 6180 | Comunicação relacionada ao provisionamento Out-of-Band |
+| TCP 6183 | Comunicação TLS necessária para instalações com Virtual Media |
+
+É necessário considerar os caminhos de comunicação até o provisioner e os control plane nodes, conforme a arquitetura e a etapa do ciclo de vida.
+
+#### 17.1. Exemplo de falha assimétrica
+
+```mermaid
+flowchart LR
+
+    I[Ironic]
+
+    B[iDRAC]
+
+    F[Firewall]
+
+    V[Serviço de Virtual Media]
+
+    I -->|Gerenciamento funcionando| B
+
+    B --> F
+
+    F -. TCP 6183 bloqueada .-> V
+
+    style F fill:#ffb3b3,color:#000
+```
+
+Sintomas possíveis:
+
+- O iDRAC responde.
+- As credenciais são aceitas.
+- O servidor pode ser ligado.
+- A recuperação da mídia virtual falha.
+
+Esse exemplo demonstra por que o simples acesso ao endereço do BMC não comprova que toda a infraestrutura de provisionamento está funcional.
+
+#### 17.2. Comparação antes e após o pivot
+
+| Momento | Origem e destino a considerar |
+|---|---|
+| Bootstrap | Infraestrutura temporária e BMCs |
+| Após o pivot | Infraestrutura Metal3 do cluster e BMCs |
+| Expansão futura | Serviços definitivos de provisionamento e novos BMCs |
+| Substituição | Infraestrutura de gerenciamento e equipamento substituto |
+
+Um ambiente pode concluir parcialmente a instalação e apresentar problemas posteriores quando os acessos necessários ao gerenciamento definitivo não estiverem disponíveis.
+
+---
+
+### 18. Troubleshooting do Ironic Python Agent — IPA
+
+Após o boot pela mídia virtual, o servidor inicializa o ambiente que participa do provisionamento físico.
+
+O IPA é responsável por executar operações nesse ambiente e comunicar informações ao Ironic.
+
+#### 18.1. Arquitetura durante o provisionamento
+
+```mermaid
+flowchart TB
+
+    subgraph BOOT["Infraestrutura de provisionamento"]
+        BMO[Bare Metal Operator]
+        IRONIC[Ironic]
+        HTTP[Serviço de imagens]
+
+        BMO --> IRONIC
+    end
+
+    subgraph PHYSICAL["Servidor físico"]
+        BMC[iDRAC]
+        MEDIA[Virtual Media]
+        IPA[Ironic Python Agent]
+
+        HW[CPU e memória]
+        NIC[Interfaces físicas]
+        DISK[Dispositivos de armazenamento]
+
+        BMC --> MEDIA
+        MEDIA --> IPA
+
+        IPA --> HW
+        IPA --> NIC
+        IPA --> DISK
+    end
+
+    IRONIC --> BMC
+    IPA <--> IRONIC
+    IPA --> HTTP
+```
+
+#### 18.2. Falha antes e depois da inicialização do IPA
+
+| Situação | Camada prioritária |
+|---|---|
+| Virtual Media não é montada | BMC e serviço de mídia |
+| Servidor não inicializa pela mídia | Firmware e boot |
+| Ambiente inicializa, mas não obtém rede | NMState, interfaces, VLAN e IP |
+| Ambiente possui rede, mas inspeção falha | Comunicação com Ironic e coleta de hardware |
+| Inspeção conclui, mas instalação falha | Preparação, disco e imagem |
+
+#### 18.3. Evidências disponíveis
+
+Durante o bootstrap, consulte:
+
+```bash
+sudo podman ps -a
+```
+
+Identifique componentes correspondentes ao Ironic e aos registros do ambiente de provisionamento.
+
+A visão geral da implementação 4.22 identifica o componente:
+
+```text
+ironic-ramdisk-logs
+```
+
+Caso esteja presente, consulte seus logs utilizando o nome observado.
+
+```bash
+sudo podman logs <CONTAINER_IDENTIFICADO>
+```
+
+Compare os horários das mensagens com o console remoto do servidor físico e os registros do Ironic.
+
+A documentação recuperada não apresentou uma relação completa de arquivos internos do ramdisk nem um procedimento universal de acesso interativo ao IPA para essa topologia. Portanto, não utilizaremos caminhos ou credenciais presumidos.
+
+---
+
+### 19. Troubleshooting da inspeção de hardware
+
+A inspeção permite obter informações dos componentes físicos utilizados no processo de provisionamento.
+
+Entre eles:
+
+- Processadores.
+- Memória.
+- Interfaces de rede.
+- MAC addresses.
+- Dispositivos de armazenamento.
+- Firmware.
+
+Após a disponibilidade da API de gerenciamento, podemos acompanhar essas informações pelo recurso `BareMetalHost`.
+
+#### 19.1. Consultar o estado de inspeção
+
+```bash
+oc get bmh \
+  -n openshift-machine-api
+```
+
+Exemplo:
+
+```text
+NAME       STATE        CONSUMER   ONLINE   ERROR
+worker-3   inspecting              true
+```
+
+Consulte os detalhes:
+
+```bash
+oc describe bmh worker-3 \
+  -n openshift-machine-api
+```
+
+```bash
+oc get bmh worker-3 \
+  -n openshift-machine-api \
+  -o yaml
+```
+
+#### 19.2. Consultar o tipo de erro
+
+```bash
+oc get bmh worker-3 \
+  -n openshift-machine-api \
+  -o json | jq '{
+    operationalStatus: .status.operationalStatus,
+    provisioningState: .status.provisioning.state,
+    errorType: .status.errorType,
+    errorMessage: .status.errorMessage,
+    errorCount: .status.errorCount
+  }'
+```
+
+Exemplo ilustrativo:
+
+```json
+{
+  "operationalStatus": "error",
+  "provisioningState": "inspecting",
+  "errorType": "inspection error",
+  "errorMessage": "...",
+  "errorCount": 5
+}
+```
+
+#### 19.3. Conferir os dados obtidos
+
+```bash
+oc get bmh worker-3 \
+  -n openshift-machine-api \
+  -o json | jq '.status.hardware'
+```
+
+Também podemos consultar:
+
+```bash
+oc get hardwaredata worker-3 \
+  -n openshift-machine-api \
+  -o yaml
+```
+
+Quando informações de inspeção já estiverem disponíveis, compare-as com o inventário planejado.
+
+O objetivo é identificar divergências de configuração física antes de realizar operações adicionais.
+
+---
+
+### 20. Troubleshooting de MAC address duplicado
+
+A documentação do OpenShift 4.22 possui um procedimento específico para diagnosticar MAC addresses duplicados durante a adição de novos servidores.
+
+Esse problema é particularmente relevante quando:
+
+- Um servidor foi substituído.
+- Uma NIC foi reutilizada.
+- Um `BareMetalHost` antigo permaneceu registrado.
+- Um manifesto foi copiado sem a atualização do MAC.
+- O inventário contém informações incorretas.
+
+#### 20.1. Sintoma
+
+```bash
+oc get bmh -n openshift-machine-api
+```
+
+Exemplo:
+
+```text
+NAME       STATUS   PROVISIONING STATUS   CONSUMER
+worker-0   OK       provisioned           Machine-A
+worker-1   OK       provisioned           Machine-B
+worker-2   error    registering
+```
+
+#### 20.2. Identificar o erro
+
+```bash
+oc get bmh worker-2 \
+  -n openshift-machine-api \
+  -o yaml
+```
+
+A documentação apresenta um exemplo de conflito semelhante a:
+
+```yaml
+status:
+  errorCount: 12
+
+  errorType: registration error
+
+  errorMessage: >-
+    MAC address b4:96:91:1d:7c:20 conflicts with
+    existing node openshift-worker-1
+```
+
+#### 20.3. Consultar os endereços registrados
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,MAC:.spec.bootMACAddress,CONSUMER:.spec.consumerRef.name'
+```
+
+Exemplo ilustrativo:
+
+```text
+HOST       MAC                 CONSUMER
+worker-0   00:11:22:33:44:31   Machine-A
+worker-1   00:11:22:33:44:32   Machine-B
+worker-2   00:11:22:33:44:32   <none>
+```
+
+Nesse cenário, `worker-1` e `worker-2` estão utilizando o mesmo identificador físico.
+
+#### 20.4. Identificar duplicidades no inventário
+
+A consulta abaixo agrupa os recursos pelo campo `bootMACAddress`.
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o json | jq '
+    [
+      .items[]
+      | select(.spec.bootMACAddress != null)
+      | {
+          host: .metadata.name,
+          mac: (.spec.bootMACAddress | ascii_downcase)
+        }
+    ]
+    | group_by(.mac)
+    | map(select(length > 1))
+  '
+```
+
+Resultado esperado quando não existem duplicidades nesse campo:
+
+```json
+[]
+```
+
+Essa consulta é uma verificação complementar do inventário. Ela não representa uma consulta completa de todos os registros internos do Ironic.
+
+Antes de corrigir qualquer recurso, confirme qual equipamento possui efetivamente a interface física.
+
+Não exclua um BareMetalHost em uso apenas para liberar um endereço MAC.
+
+---
+
+### 21. Troubleshooting de cleaning e preparação dos discos
+
+Após a identificação do equipamento, o processo poderá avançar para as operações de preparação e limpeza.
+
+A documentação descreve que os servidores passam pelo estado de cleaning antes de avançar para a disponibilidade e o deployment.
+
+#### 21.1. Estados relevantes
+
+```mermaid
+flowchart LR
+
+    A[Inspecting]
+
+    B[Preparing e Cleaning]
+
+    C[Available]
+
+    D[Provisioning]
+
+    E[Provisioned]
+
+    A --> B --> C --> D --> E
+
+    B --> F[Preparation Error]
+
+    D --> G[Provisioning Error]
+
+    style F fill:#ffb3b3,color:#000
+    style G fill:#ffb3b3,color:#000
+```
+
+O diagrama agrupa operações relacionadas por finalidade. O estado interno do Ironic e o estado publicado no BareMetalHost não precisam apresentar correspondência literal em todos os momentos.
+
+#### 21.2. Identificar os discos detectados
+
+```bash
+oc get bmh worker-3 \
+  -n openshift-machine-api \
+  -o json | jq '.status.hardware.storage'
+```
+
+Exemplo ilustrativo:
+
+```json
+[
+  {
+    "name": "/dev/sda",
+    "sizeBytes": 960000000000,
+    "serialNumber": "SYSTEM-DISK-001"
+  },
+  {
+    "name": "/dev/sdb",
+    "sizeBytes": 3840000000000,
+    "serialNumber": "DATA-DISK-001"
+  }
+]
+```
+
+#### 21.3. Conferir o rootDeviceHints
+
+```bash
+oc get bmh worker-3 \
+  -n openshift-machine-api \
+  -o json | jq '.spec.rootDeviceHints'
+```
+
+Exemplo:
+
+```yaml
+rootDeviceHints:
+  wwnWithExtension: "<WWN_DO_DISCO_DO_SISTEMA>"
+```
+
+A configuração precisa identificar o disco correto de instalação.
+
+Possíveis pontos de investigação:
+
+- Identificador de disco incorreto.
+- Dispositivo ausente.
+- Divergência entre o inventário e o hardware.
+- Configuração de armazenamento do servidor.
+- Falha na preparação do equipamento.
+- Falha física do disco.
+
+#### 21.4. Verificar o modo de limpeza
+
+```bash
+oc get bmh worker-3 \
+  -n openshift-machine-api \
+  -o jsonpath='{.spec.automatedCleaningMode}{"\n"}'
+```
+
+A documentação apresenta:
+
+| Valor | Comportamento |
+|---|---|
+| `metadata` | Limpeza automática habilitada |
+| `disabled` | Limpeza automática ignorada |
+
+O valor padrão documentado é `metadata`.
+
+> **Alerta crítico:** não altere indiscriminadamente `automatedCleaningMode` para contornar uma falha de preparação. Investigue primeiro a causa da falha e os dados existentes no equipamento.
+
+Essa preocupação será ainda mais importante quando os servidores forem utilizados para armazenamento de discos de máquinas virtuais.
+
+---
+
+### 22. Troubleshooting da instalação do RHCOS
+
+A documentação estabelece que o IPA executa o `coreos-installer` para instalar o RHCOS no disco definido pelos critérios de seleção de dispositivo.
+
+#### 22.1. Fluxo de instalação
+
+```mermaid
+flowchart TD
+
+    IPA[Ironic Python Agent]
+
+    IMAGE[Imagem RHCOS]
+
+    HINT[rootDeviceHints]
+
+    DISK[Disco de destino]
+
+    INSTALL[coreos-installer]
+
+    OS[RHCOS gravado]
+
+    BOOT[Boot pelo disco local]
+
+    IMAGE --> INSTALL
+    IPA --> INSTALL
+
+    HINT --> DISK
+    INSTALL --> DISK
+
+    DISK --> OS --> BOOT
+```
+
+#### 22.2. Diferenciar falhas de instalação e de inicialização
+
+| Situação | Interpretação |
+|---|---|
+| Imagem não pode ser obtida | Investigar serviço de imagens e conectividade |
+| Disco de destino não identificado | Investigar inventário e rootDeviceHints |
+| Erro durante gravação | Investigar storage e operação de instalação |
+| Imagem gravada, mas boot falha | Investigar armazenamento local e inicialização |
+| RHCOS inicializa, mas Node não aparece | Investigar rede, Ignition, API e kubelet |
+
+#### 22.3. Evidência importante
+
+Um BareMetalHost com o seguinte estado:
+
+```yaml
+status:
+  provisioning:
+    state: provisioned
+```
+
+indica que o provisionador gravou uma imagem no armazenamento.
+
+A confirmação de que o servidor se tornou um node operacional exige verificações adicionais.
+
+---
+
+### 23. Troubleshooting de IPs estáticos e bonds
+
+Esse será um dos pontos mais sensíveis do nosso ambiente.
+
+Estamos utilizando:
+
+- Ausência de DHCP.
+- Duas interfaces físicas.
+- Bond `active-backup`.
+- Configuração estática NMState.
+- Gateway definido explicitamente.
+- DNS externo.
+
+#### 23.1. Configuração esperada
+
+```yaml
+interfaces:
+
+  - name: eno1
+    type: ethernet
+    state: up
+
+    ipv4:
+      enabled: false
+
+  - name: eno2
+    type: ethernet
+    state: up
+
+    ipv4:
+      enabled: false
+
+  - name: bond0
+    type: bond
+    state: up
+    mtu: 1500
+
+    link-aggregation:
+      mode: active-backup
+
+      options:
+        primary: eno1
+        miimon: "150"
+
+      port:
+        - eno1
+        - eno2
+
+    ipv4:
+      enabled: true
+      dhcp: false
+
+      address:
+        - ip: 192.168.10.34
+          prefix-length: 24
+
+routes:
+  config:
+    - destination: 0.0.0.0/0
+      next-hop-interface: bond0
+      next-hop-address: 192.168.10.1
+
+dns-resolver:
+  config:
+    server:
+      - 192.168.10.2
+      - 192.168.10.3
+```
+
+#### 23.2. Falha por nome incorreto de interface
+
+Considere que o arquivo foi preparado utilizando:
+
+```yaml
+name: eno1
+```
+
+Mas o equipamento possui interfaces identificadas de outra maneira.
+
+A configuração aplicada poderá não corresponder ao hardware disponível.
+
+Compare:
+
+- Inventário físico.
+- Informações do BMC.
+- Dados de inspeção.
+- Configuração NMState.
+- Console do sistema operacional.
+
+#### 23.3. Falha de gateway
+
+Considere:
+
+```yaml
+routes:
+  config:
+    - destination: 0.0.0.0/0
+      next-hop-interface: eno1
+```
+
+No nosso modelo, a interface que possui o endereço IP é `bond0`.
+
+A rota padrão planejada deve utilizar:
+
+```yaml
+next-hop-interface: bond0
+```
+
+Confirme a coerência entre a configuração da interface de camada 3 e o próximo salto da rota.
+
+#### 23.4. Falha de configuração durante a expansão
+
+Na adição de servidores após a instalação, conforme estudado na aula 8, verifique:
+
+```bash
+oc get bmh worker-3 \
+  -n openshift-machine-api \
+  -o jsonpath='{.spec.preprovisioningNetworkDataName}{"\n"}'
+```
+
+Exemplo:
+
+```text
+worker-3-network-config-secret
+```
+
+Recupere somente o conteúdo NMState do Secret de rede:
+
+```bash
+oc get secret worker-3-network-config-secret \
+  -n openshift-machine-api \
+  -o jsonpath='{.data.nmstate}' \
+  | base64 --decode
+```
+
+Compare o resultado com a configuração esperada.
+
+Para validar sintaticamente:
+
+```bash
+oc get secret worker-3-network-config-secret \
+  -n openshift-machine-api \
+  -o jsonpath='{.data.nmstate}' \
+  | base64 --decode \
+  > worker-3-network-check.yaml
+```
+
+```bash
+nmstatectl gc worker-3-network-check.yaml
+```
+
+Essa consulta é direcionada exclusivamente ao Secret de configuração de rede.
+
+Não utilize o mesmo procedimento para imprimir ou compartilhar desnecessariamente as credenciais dos BMCs.
+
+#### 23.5. Matriz de falhas de rede
+
+| Sintoma | Hipóteses prioritárias |
+|---|---|
+| Nenhum endereço IP | NMState, interfaces ou configuração estática |
+| Endereço correto, sem acesso externo | Gateway e roteamento |
+| Comunicação por IP, mas falha por nome | DNS |
+| Apenas um servidor falha | NIC, switchport ou configuração individual |
+| Todos os servidores falham da mesma forma | Configuração comum ou infraestrutura compartilhada |
+| Comunicação falha após troca da interface ativa | VLAN, uplinks e caminhos do bond |
+| Bootstrap funciona, servidores físicos não | Diferenças entre a rede da VM e dos equipamentos físicos |
+
+---
+
+### 24. Troubleshooting de DNS e sincronização de horário
+
+#### 24.1. Registros essenciais do laboratório
+
+| Registro | Endereço |
+|---|---|
+| `api.mgmt-01.example.com` | 192.168.10.5 |
+| `api-int.mgmt-01.example.com` | 192.168.10.5 |
+| `*.apps.mgmt-01.example.com` | 192.168.10.6 |
+| `master-0.mgmt-01.example.com` | 192.168.10.11 |
+| `master-1.mgmt-01.example.com` | 192.168.10.12 |
+| `master-2.mgmt-01.example.com` | 192.168.10.13 |
+
+Para os hosts com endereçamento estático, valide também os registros PTR correspondentes.
+
+#### 24.2. DNS da Bootstrap VM
+
+Uma configuração particularmente importante é:
+
+```yaml
+bootstrapExternalStaticDNS: 192.168.10.2
+```
+
+A documentação informa que, quando esse parâmetro é omitido, o instalador pode utilizar o valor de `bootstrapExternalStaticGateway` como servidor DNS.
+
+Em nosso ambiente:
+
+```text
+Gateway: 192.168.10.1
+DNS:     192.168.10.2
+```
+
+Uma configuração incompleta poderá ocasionar falhas de resolução durante a inicialização do bootstrap.
+
+#### 24.3. Verificar NTP
+
+No provisioner ou em uma máquina que disponibilize o utilitário:
+
+```bash
+chronyc sources
+```
+
+Resultado ilustrativo:
+
+```text
+MS Name/IP address       Stratum Poll Reach LastRx
+==================================================
+^* 192.168.10.4                2    6   377     25
+```
+
+A documentação estabelece que todos os nodes precisam possuir acesso a uma fonte de tempo para concluir a instalação.
+
+Quando houver falhas relacionadas à validação temporal de certificados, compare também a sincronização dos diferentes componentes envolvidos.
+
+---
+
+### 25. Troubleshooting do bootstrap e da inicialização do control plane
+
+Chegamos a uma etapa em que os servidores físicos já podem estar inicializando pelo RHCOS, mas o instalador ainda aguarda a conclusão do bootstrap.
+
+#### 25.1. Sintomas
+
+- O instalador permanece aguardando o bootstrap.
+- A API ainda não está disponível.
+- Os masters foram inicializados.
+- O acesso SSH aos servidores pode estar indisponível.
+- A instalação não conclui a transferência do gerenciamento.
+
+#### 25.2. Fluxo de inicialização
+
+```mermaid
+sequenceDiagram
+
+    participant B as Bootstrap VM
+    participant M0 as master-0
+    participant M1 as master-1
+    participant M2 as master-2
+    participant API as Kubernetes API
+
+    M0->>B: Recuperar configuração de inicialização
+    M1->>B: Recuperar configuração de inicialização
+    M2->>B: Recuperar configuração de inicialização
+
+    B-->>M0: Configuração
+    B-->>M1: Configuração
+    B-->>M2: Configuração
+
+    M0->>API: Inicializar componentes
+    M1->>API: Inicializar componentes
+    M2->>API: Inicializar componentes
+
+    API-->>B: Control plane disponível
+```
+
+O diagrama representa os principais pontos de dependência durante a inicialização.
+
+#### 25.3. Consultar o bootkube
+
+Na Bootstrap VM:
+
+```bash
+sudo journalctl -b -f -u bootkube.service
+```
+
+Verifique em quais operações o bootstrap deixou de avançar.
+
+Também consulte:
+
+```bash
+sudo journalctl -xe
+```
+
+```bash
+sudo podman ps -a
+```
+
+#### 25.4. Verificar os consoles dos masters
+
+A documentação de troubleshooting orienta verificar o console físico quando os servidores não estiverem acessíveis por SSH.
+
+Os control plane nodes precisam recuperar sua configuração de inicialização da infraestrutura de bootstrap.
+
+Se um servidor estiver aguardando essas informações, o problema poderá estar relacionado à Bootstrap VM ou à conectividade necessária para alcançá-la.
+
+#### 25.5. Testar acesso aos servidores
+
+A partir do provisioner:
+
+```bash
+ssh core@192.168.10.11
+```
+
+```bash
+ssh core@192.168.10.12
+```
+
+```bash
+ssh core@192.168.10.13
+```
+
+A ausência de acesso SSH não comprova isoladamente uma falha de credenciais.
+
+O servidor poderá não ter concluído o boot ou ainda estar aguardando configurações necessárias à sua inicialização.
+
+---
+
+### 26. Troubleshooting da disponibilidade da API
+
+A API constitui um marco importante durante a instalação.
+
+Precisamos distinguir três condições:
+
+1. O nome DNS da API resolve corretamente.
+2. O endereço virtual da API está acessível.
+3. O serviço da API responde adequadamente.
+
+Essas condições podem apresentar resultados diferentes.
+
+#### 26.1. Arquitetura de acesso
+
+```mermaid
+flowchart LR
+
+    CLIENT[Administrador]
+
+    DNS[DNS]
+
+    VIP[API VIP<br/>192.168.10.5]
+
+    M0[master-0]
+    M1[master-1]
+    M2[master-2]
+
+    CLIENT --> DNS
+    DNS --> VIP
+
+    VIP --> M0
+    VIP --> M1
+    VIP --> M2
+```
+
+O diagrama representa logicamente os caminhos de acesso aos serviços da API.
+
+#### 26.2. Utilizar o kubeconfig da instalação
+
+Quando o arquivo estiver disponível:
+
+```bash
+export KUBECONFIG=~/clusterconfigs/auth/kubeconfig
+```
+
+Teste uma consulta:
+
+```bash
+oc get nodes
+```
+
+Posteriormente:
+
+```bash
+oc get clusteroperators
+```
+
+#### 26.3. Interpretando as respostas
+
+| Resultado ilustrativo | Camada a investigar |
+|---|---|
+| Falha de resolução do nome | DNS |
+| Timeout de conexão | Rede, VIP, firewall ou disponibilidade do endpoint |
+| Conexão recusada | Serviço indisponível ou conexão rejeitada |
+| Falha de validação TLS | Certificados, identidade ou configuração do acesso |
+| Falha de autenticação | Credenciais do kubeconfig |
+| API responde, mas poucos Nodes existem | Registro e inicialização dos servidores |
+| API responde e Operators estão degradados | Reconciliação dos componentes |
+
+Quando a API começa a responder, isso permite ampliar a investigação utilizando a própria API do OpenShift.
+
+Ainda não significa que a instalação tenha concluído todas as suas etapas.
+
+---
+
+### 27. Troubleshooting do pivot
+
+O pivot representa a transferência das responsabilidades de gerenciamento entre a infraestrutura temporária de bootstrap e o Management Cluster.
+
+#### 27.1. Antes do pivot
+
+```mermaid
+flowchart LR
+
+    BOOT[Bootstrap VM]
+
+    I[Ironic temporário]
+
+    BMC[BMCs]
+
+    BOOT --> I
+    I --> BMC
+```
+
+#### 27.2. Após o pivot
+
+```mermaid
+flowchart LR
+
+    CP[Management Cluster]
+
+    METAL[Metal3]
+
+    I[Ironic definitivo]
+
+    BMC[BMCs]
+
+    CP --> METAL
+    METAL --> I
+    I --> BMC
+```
+
+A documentação informa que, após a configuração do control plane, o instalador transfere o controle para os respectivos nodes e remove a Bootstrap VM.
+
+O Bare Metal Operator continua o provisionamento das funções restantes.
+
+#### 27.3. Cenário típico de falha
+
+Imagine:
+
+```text
+Bootstrap VM: removida
+API: disponível
+Masters: Ready
+Workers: não provisionados
+```
+
+Nesse cenário, a investigação deve priorizar a infraestrutura definitiva.
+
+```bash
+oc get clusteroperator baremetal
+```
+
+```bash
+oc get clusteroperator machine-api
+```
+
+```bash
+oc get pods \
+  -n openshift-machine-api \
+  -o wide
+```
+
+```bash
+oc get bmh \
+  -n openshift-machine-api
+```
+
+#### 27.4. Hipótese de conectividade após a transferência
+
+Considere:
+
+```mermaid
+flowchart TB
+
+    BOOT[Bootstrap VM]
+
+    METAL[Metal3 no control plane]
+
+    FW[Firewall]
+
+    BMC[Rede dos iDRACs]
+
+    BOOT -->|Acesso permitido| BMC
+
+    METAL --> FW
+
+    FW -. Acesso bloqueado .-> BMC
+
+    style FW fill:#ffb3b3,color:#000
+```
+
+O sucesso das etapas iniciais não garante que os componentes definitivos possuam as mesmas condições de acesso.
+
+Revise os caminhos de rede envolvidos, especialmente quando os masters e o provisioner estão sujeitos a políticas de firewall diferentes.
+
+---
+
+### 28. Troubleshooting do Metal3 após a instalação
+
+Após a instalação, o Cluster Baremetal Operator mantém os componentes Metal3 em funcionamento no cluster.
+
+#### 28.1. Verificar os Cluster Operators
+
+```bash
+oc get co baremetal machine-api
+```
+
+Resultado esperado:
+
+```text
+NAME          AVAILABLE   PROGRESSING   DEGRADED
+baremetal     True        False         False
+machine-api   True        False         False
+```
+
+Para consultar informações adicionais:
+
+```bash
+oc describe clusteroperator baremetal
+```
+
+```bash
+oc describe clusteroperator machine-api
+```
+
+#### 28.2. Identificar os recursos de gerenciamento
+
+```bash
+oc get deployments \
+  -n openshift-machine-api
+```
+
+```bash
+oc get pods \
+  -n openshift-machine-api \
+  -o wide
+```
+
+Identifique o deployment ou Pod correspondente ao Metal3.
+
+#### 28.3. Descobrir os containers presentes
+
+```bash
+oc get pod <POD_METAL3> \
+  -n openshift-machine-api \
+  -o jsonpath='{.spec.containers[*].name}{"\n"}'
+```
+
+Essa abordagem evita depender de uma lista fixa de nomes que pode variar entre versões ou implementações.
+
+#### 28.4. Consultar os logs do Ironic
+
+Após identificar o container correspondente:
+
+```bash
+oc logs \
+  -n openshift-machine-api \
+  <POD_METAL3> \
+  -c <CONTAINER_IRONIC> \
+  --since=30m
+```
+
+Para acompanhar novas mensagens:
+
+```bash
+oc logs \
+  -n openshift-machine-api \
+  <POD_METAL3> \
+  -c <CONTAINER_IRONIC> \
+  -f
+```
+
+#### 28.5. Consultar os logs do BMO
+
+Identifique o Pod e o container efetivamente responsáveis pelo Bare Metal Operator.
+
+```bash
+oc logs \
+  -n openshift-machine-api \
+  <POD_BMO> \
+  -c <CONTAINER_BMO> \
+  --since=30m
+```
+
+Os comandos são consultas genéricas do OpenShift aplicadas à arquitetura Metal3 identificada na documentação 4.22. A consulta realizada não recuperou uma lista definitiva dos nomes de todos os containers da implantação pós-pivot.
+
+#### 28.6. Consultar eventos
+
+```bash
+oc get events \
+  -n openshift-machine-api \
+  --sort-by='.lastTimestamp'
+```
+
+Compare os eventos com:
+
+- Horário da solicitação de expansão.
+- Criação da Machine.
+- Alterações do BareMetalHost.
+- Operações observadas no BMC.
+- Inicialização do equipamento.
+
+---
+
+### 29. Troubleshooting detalhado do BareMetalHost
+
+O `BareMetalHost` será uma das principais fontes de informação durante o diagnóstico de provisionamento físico.
+
+#### 29.1. Consultar todos os estados relevantes
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,STATE:.status.provisioning.state,STATUS:.status.operationalStatus,POWER:.status.poweredOn,CONSUMER:.spec.consumerRef.name,ERROR:.status.errorType'
+```
+
+Exemplo:
+
+```text
+HOST       STATE          STATUS   POWER   CONSUMER   ERROR
+worker-0   provisioned    OK       true    Machine-A
+worker-1   provisioned    OK       true    Machine-B
+worker-2   registering    error    false   <none>     registration error
+```
+
+#### 29.2. Consultar o diagnóstico individual
+
+```bash
+oc get bmh worker-2 \
+  -n openshift-machine-api \
+  -o json | jq '{
+    name: .metadata.name,
+    bmcAddress: .spec.bmc.address,
+    credentialsSecret: .spec.bmc.credentialsName,
+    bootMAC: .spec.bootMACAddress,
+    desiredPower: .spec.online,
+    observedPower: .status.poweredOn,
+    operationalStatus: .status.operationalStatus,
+    provisioningState: .status.provisioning.state,
+    consumer: .spec.consumerRef.name,
+    errorType: .status.errorType,
+    errorMessage: .status.errorMessage,
+    errorCount: .status.errorCount,
+    lastUpdated: .status.lastUpdated
+  }'
+```
+
+Essa consulta permite reunir informações de diferentes camadas em uma única visualização.
+
+#### 29.3. Classes de erros documentadas
+
+| `status.errorType` | Significado | Investigação inicial |
+|---|---|---|
+| `registration error` | Falha de registro ou comunicação com BMC | Credenciais, rede, MAC, certificados |
+| `provisioned registration error` | Falha ao registrar novamente um host já provisionado | Gerenciamento do BMC e registros existentes |
+| `inspection error` | Falha de obtenção dos dados do hardware | Boot, IPA, mídia e rede |
+| `preparation error` | Falha de preparação ou limpeza | Discos e preparação do equipamento |
+| `provisioning error` | Falha ao provisionar ou desprovisionar | Imagem, armazenamento e logs do Ironic |
+| `power management error` | Falha ao modificar o estado de energia | BMC e hardware |
+| `detach error` | Falha ao desvincular o gerenciamento | Estado do recurso e operações pendentes |
+
+#### 29.4. Interpretando estados operacionais
+
+| `operationalStatus` | Interpretação |
+|---|---|
+| `OK` | Equipamento gerenciável e informações disponíveis |
+| `discovered` | Informações incompletas ou parcialmente funcionais |
+| `error` | Erro que exige análise |
+| `delayed` | Operação adiada para limitar provisionamentos simultâneos |
+| `detached` | Host marcado como não gerenciado |
+
+Um equipamento com `delayed` não deve ser tratado automaticamente como uma falha de hardware.
+
+Já um erro recorrente com aumento de `errorCount` merece investigação da causa informada em `errorMessage`.
+
+---
+
+### 30. Troubleshooting integrado de BareMetalHost, MachineSet, Machine e Node
+
+Vamos aplicar a abordagem de investigação por camadas estudada na aula 7.
+
+#### 30.1. Consultar a quantidade desejada
+
+```bash
+oc get machinesets \
+  -n openshift-machine-api
+```
+
+Exemplo:
+
+```text
+NAME                    DESIRED   CURRENT   READY   AVAILABLE
+mgmt-01-abc12-worker    6         6         5       5
+```
+
+Existe uma divergência entre capacidade desejada e capacidade disponível.
+
+#### 30.2. Identificar a Machine problemática
+
+```bash
+oc get machines \
+  -n openshift-machine-api \
+  -o custom-columns='MACHINE:.metadata.name,PHASE:.status.phase,NODE:.status.nodeRef.name'
+```
+
+Exemplo:
+
+```text
+MACHINE                 PHASE          NODE
+mgmt-worker-x7k2p       Running        worker-0
+mgmt-worker-r9m4q       Running        worker-1
+mgmt-worker-z8t5s       Running        worker-2
+mgmt-worker-v8g3m       Running        worker-3
+mgmt-worker-w9q7n       Running        worker-4
+mgmt-worker-p4x7k       Provisioned    <none>
+```
+
+A última Machine possui infraestrutura provisionada, mas ainda não possui Node associado.
+
+#### 30.3. Identificar o BareMetalHost
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,CONSUMER:.spec.consumerRef.name,STATE:.status.provisioning.state'
+```
+
+Exemplo:
+
+```text
+HOST       CONSUMER            STATE
+worker-5   mgmt-worker-p4x7k   provisioned
+```
+
+Já identificamos:
+
+```text
+MachineSet: deseja 6 workers
+Machine:    Provisioned
+BMH:        provisioned
+Node:       Ausente
+```
+
+Nesse momento, não devemos concentrar toda a investigação novamente no registro do BMC.
+
+A prioridade passa a ser o processo de inicialização e ingresso do servidor no cluster.
+
+#### 30.4. Consultar detalhes da Machine
+
+```bash
+oc describe machine mgmt-worker-p4x7k \
+  -n openshift-machine-api
+```
+
+#### 30.5. Consultar as CSRs
+
+```bash
+oc get csr
+```
+
+Verifique solicitações pendentes e sua correspondência com o equipamento esperado.
+
+Não aprove indiscriminadamente todas as CSRs pendentes como tentativa genérica de solucionar o provisionamento.
+
+#### 30.6. Consultar os logs do kubelet
+
+Quando o acesso ao servidor estiver disponível:
+
+```bash
+ssh core@192.168.10.36
+```
+
+```bash
+sudo journalctl -fu kubelet
+```
+
+Investigue as mensagens concretas relacionadas à inicialização e ao registro do servidor.
+
+---
+
+### 31. Matriz consolidada de troubleshooting
+
+A tabela abaixo poderá ser utilizada como referência rápida durante instalações e expansões.
+
+| BareMetalHost | Machine | Node | Investigação prioritária |
+|---|---|---|---|
+| Ausente | Ausente | Ausente | Criação dos recursos |
+| `registering` | Ausente ou Provisioning | Ausente | BMC, credenciais, MAC e TLS |
+| `inspecting` | Variável | Ausente | Virtual Media, IPA e rede |
+| `available` | Ausente | Ausente | Estado normal para um host de reserva |
+| `available` | Provisioning | Ausente | Seleção e associação do equipamento |
+| `preparing` | Provisioning | Ausente | Preparação física e cleaning |
+| `provisioning` | Provisioning | Ausente | RHCOS, disco e imagens |
+| `provisioned` | Provisioned | Ausente | Boot, Ignition, API e kubelet |
+| `provisioned` | Running | NotReady | Sistema operacional, rede e kubelet |
+| `provisioned` | Running | Ready | Operacional, sujeito às demais verificações |
+| `deprovisioning` | Deleting | Variável | Remoção e limpeza |
+| Erro de gerenciamento | Running | Ready | Comunicação Out-of-Band |
+
+Os estados dos diferentes recursos são atualizados de forma assíncrona. A tabela representa hipóteses prioritárias de investigação, e não uma correspondência obrigatória entre todos os controllers.
+
+---
+
+### 32. Estudos de casos de produção
+
+Vamos utilizar alguns cenários simulados para consolidar o raciocínio de diagnóstico.
+
+#### 32.1. Caso 1 — Todos os servidores ligam, mas nenhum inicializa pela mídia
+
+**Sintomas**
+
+- Bootstrap VM operacional.
+- Acesso SSH funcionando.
+- Containers do Ironic executando.
+- Todos os iDRACs acessíveis.
+- Servidores ligam.
+- Nenhum servidor inicializa pela mídia virtual.
+
+**Hipóteses prioritárias**
+
+1. Bloqueio compartilhado no acesso à mídia.
+2. Configuração comum incorreta de Virtual Media.
+3. Firmware incompatível.
+4. Configuração incorreta do driver Dell.
+5. Problema no serviço que disponibiliza as imagens.
+6. Falha de confiança TLS compartilhada.
+
+**Primeiras consultas**
+
+```bash
+sudo podman ps -a
+```
+
+```bash
+sudo podman logs -f ironic
+```
+
+Verifique também a configuração:
+
+```text
+Configuration → Virtual Media → Attach Mode → AutoAttach
+```
+
+O fato de todos os servidores apresentarem o mesmo sintoma aumenta a prioridade da investigação de dependências compartilhadas.
+
+---
+
+#### 32.2. Caso 2 — Somente um master não conclui a inspeção
+
+**Sintomas**
+
+```text
+master-0 → provisioned
+master-1 → provisioned
+master-2 → inspecting
+```
+
+**Hipóteses prioritárias**
+
+- MAC address incorreto ou duplicado.
+- Firmware diferente.
+- Configuração individual de Virtual Media.
+- Interface com nome diferente.
+- Porta do switch configurada incorretamente.
+- Problema de hardware.
+- Configuração estática do host.
+
+**Estratégia**
+
+Compare o servidor problemático com os dois servidores funcionais.
+
+| Elemento | master-0 | master-1 | master-2 |
+|---|---|---|---|
+| Firmware | Conferir | Conferir | Conferir |
+| AutoAttach | Conferir | Conferir | Conferir |
+| Boot mode | Conferir | Conferir | Conferir |
+| Interfaces | Conferir | Conferir | Conferir |
+| VLAN | Conferir | Conferir | Conferir |
+| Endereço MAC | Conferir | Conferir | Conferir |
+| Disco de sistema | Conferir | Conferir | Conferir |
+
+O objetivo é identificar uma diferença relevante para o estágio em que o processo foi interrompido.
+
+---
+
+#### 32.3. Caso 3 — Masters concluídos e workers não provisionados
+
+**Sintomas**
+
+```text
+Bootstrap VM: removida
+API: disponível
+master-0: Ready
+master-1: Ready
+master-2: Ready
+worker-0: ausente
+worker-1: ausente
+worker-2: ausente
+```
+
+**Primeiras verificações**
+
+```bash
+oc get co baremetal machine-api
+```
+
+```bash
+oc get pods \
+  -n openshift-machine-api \
+  -o wide
+```
+
+```bash
+oc get bmh \
+  -n openshift-machine-api
+```
+
+```bash
+oc get machines \
+  -n openshift-machine-api
+```
+
+```bash
+oc get machinesets \
+  -n openshift-machine-api
+```
+
+**Hipóteses**
+
+- Falha no gerenciamento Metal3 após o pivot.
+- Ausência de conectividade entre o control plane e os BMCs.
+- Falha de acesso à mídia a partir da infraestrutura definitiva.
+- Configuração incorreta do MachineSet.
+- Problemas comuns aos três workers.
+
+---
+
+#### 32.4. Caso 4 — Expansão do MachineSet não adiciona capacidade
+
+**Sintomas**
+
+```text
+MachineSet: 6 desejadas
+Machines:   6 existentes
+Ready:      5
+```
+
+O novo equipamento:
+
+```text
+BareMetalHost: available
+```
+
+Uma Machine permanece:
+
+```text
+Provisioning
+```
+
+Investigue a associação:
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,CONSUMER:.spec.consumerRef.name,STATE:.status.provisioning.state'
+```
+
+Verifique a configuração do provider:
+
+```bash
+oc get machineset mgmt-01-abc12-worker \
+  -n openshift-machine-api \
+  -o json | jq '.spec.template.spec.providerSpec'
+```
+
+Confirme:
+
+- Critérios de seleção.
+- Disponibilidade do equipamento.
+- Existência de outro consumidor.
+- Configuração do MachineSet.
+- Mensagens da Machine.
+- Estado dos componentes de gerenciamento.
+
+---
+
+#### 32.5. Caso 5 — Worker está Ready, mas o BareMetalHost apresenta erro
+
+**Sintomas**
+
+```text
+Node:          Ready
+Machine:       Running
+BareMetalHost: error
+```
+
+Essa combinação é possível quando o sistema operacional continua funcionando, mas o gerenciamento Out-of-Band apresenta problemas.
+
+```mermaid
+flowchart TB
+
+    BMO[Bare Metal Operator]
+    I[Ironic]
+    BMC[iDRAC indisponível]
+
+    RHCOS[RHCOS operacional]
+    NODE[Node Ready]
+    PODS[Workloads executando]
+
+    BMO --> I
+    I -. Falha .-> BMC
+
+    RHCOS --> NODE
+    NODE --> PODS
+
+    style BMC fill:#ffb3b3,color:#000
+    style NODE fill:#b7e4c7,color:#000
+```
+
+A prioridade inicial será recuperar o gerenciamento físico.
+
+A remoção da Machine ou o reprovisionamento do servidor poderão ampliar o impacto de uma falha que inicialmente estava limitada ao BMC.
+
+---
+
+### 33. Coleta de evidências de uma instalação com falha
+
+A documentação do OpenShift 4.22 disponibiliza procedimentos específicos para coletar logs de uma instalação que falhou antes da conclusão do bootstrap.
+
+Essa coleta deve ser realizada enquanto os componentes relevantes ainda estão disponíveis.
+
+#### 33.1. Pré-requisitos da coleta automatizada
+
+- A instalação falhou antes da conclusão do bootstrap.
+- A Bootstrap VM está executando.
+- O acesso SSH está disponível.
+- O `ssh-agent` está ativo.
+- A chave SSH utilizada na instalação está disponível no agente.
+- O diretório original da instalação foi preservado.
+
+#### 33.2. Coleta com gather bootstrap
+
+O procedimento genérico oficial apresenta:
+
+```bash
+./openshift-install gather bootstrap \
+  --dir ~/clusterconfigs
+```
+
+Para o binário específico utilizado em nosso laboratório, a forma correspondente a verificar é:
+
+```bash
+./openshift-baremetal-install gather bootstrap \
+  --dir ~/clusterconfigs
+```
+
+A documentação recuperada apresenta explicitamente o comando com `openshift-install`. A disponibilidade do subcomando no binário Bare Metal extraído deve ser confirmada na versão utilizada antes da execução.
+
+Em instalações IPI, o instalador mantém informações sobre a infraestrutura no diretório utilizado durante a criação do cluster.
+
+A coleta utiliza essas informações para localizar os recursos da instalação.
+
+#### 33.3. Resultado esperado
+
+Exemplo simplificado:
+
+```text
+INFO Pulling debug logs from the bootstrap machine
+INFO Bootstrap gather logs captured here
+```
+
+O resultado é um arquivo compactado com os registros coletados.
+
+A documentação recomenda incluir esse arquivo ao abrir um chamado de suporte relacionado à falha de instalação.
+
+#### 33.4. Se o acesso SSH não estiver disponível
+
+A coleta automatizada poderá não funcionar.
+
+Nesse caso, preserve as evidências disponíveis:
+
+- Saída do instalador.
+- Console do Libvirt.
+- Console remoto dos servidores.
+- Mensagens do BMC.
+- Configurações de rede.
+- Estado dos componentes que ainda estão acessíveis.
+
+A documentação possui procedimentos separados para coleta manual com e sem acesso SSH. Os detalhes desses procedimentos não foram integralmente recuperados nesta consulta, portanto não serão apresentados caminhos presumidos de coleta.
+
+---
+
+### 34. Coleta de evidências após a disponibilidade do cluster
+
+Quando o Management Cluster já está executando, a documentação orienta utilizar o mecanismo de coleta do próprio OpenShift.
+
+#### 34.1. Executar must-gather
+
+```bash
+oc adm must-gather
+```
+
+Esse mecanismo é utilizado para obter informações de diagnóstico de um cluster em funcionamento.
+
+#### 34.2. Coletar informações específicas dos recursos Bare Metal
+
+Além da coleta geral, podemos preservar informações relevantes aos recursos estudados.
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o yaml \
+  > baremetalhosts.yaml
+```
+
+```bash
+oc get machines \
+  -n openshift-machine-api \
+  -o yaml \
+  > machines.yaml
+```
+
+```bash
+oc get machinesets \
+  -n openshift-machine-api \
+  -o yaml \
+  > machinesets.yaml
+```
+
+```bash
+oc get events \
+  -n openshift-machine-api \
+  --sort-by='.lastTimestamp' \
+  > machine-api-events.txt
+```
+
+```bash
+oc get nodes -o wide \
+  > nodes.txt
+```
+
+```bash
+oc get clusteroperators \
+  > clusteroperators.txt
+```
+
+Essas consultas constituem uma proposta complementar de organização das evidências de troubleshooting.
+
+#### 34.3. Informações sensíveis
+
+Antes de compartilhar os dados coletados, avalie a presença de:
+
+- Credenciais.
+- Pull Secrets.
+- Tokens.
+- Chaves SSH privadas.
+- Kubeconfigs.
+- Informações internas de rede.
+- Identificadores de hardware.
+- Dados de autenticação dos BMCs.
+
+> **Importante:** o repositório GitHub utilizado para armazenar as aulas deve conter exemplos sanitizados. Logs reais, arquivos de instalação e coleções de suporte precisam ser armazenados em locais apropriados para informações sensíveis.
+
+---
+
+### 35. Árvore de decisão para troubleshooting
+
+O fluxo abaixo consolida a metodologia de diagnóstico desta aula.
+
+```mermaid
+flowchart TD
+
+    A[Instalação ou expansão com falha]
+
+    A --> B{Bootstrap já foi concluído?}
+
+    B -->|Não| C{Bootstrap VM executando?}
+
+    C -->|Não| D[Verificar instalador, imagens e Libvirt]
+
+    C -->|Sim| E{Bootstrap acessível?}
+
+    E -->|Não| F[Verificar console, bridge, IP e SSH]
+
+    E -->|Sim| G[Consultar Podman e bootkube]
+
+    G --> H{Ironic operacional?}
+
+    H -->|Não| I[Investigar containers e inicialização]
+
+    H -->|Sim| J{BMC acessível?}
+
+    J -->|Não| K[Investigar rede, TLS e credenciais]
+
+    J -->|Sim| L{Virtual Media funciona?}
+
+    L -->|Não| M[Verificar firmware, AutoAttach e portas]
+
+    L -->|Sim| N{Inspeção concluída?}
+
+    N -->|Não| O[Investigar IPA, interfaces e rede]
+
+    N -->|Sim| P{RHCOS instalado?}
+
+    P -->|Não| Q[Investigar imagem, cleaning e disco]
+
+    P -->|Sim| R[Investigar boot, Ignition e API]
+
+    B -->|Sim| S[Consultar Metal3 e Machine API]
+
+    S --> T{BareMetalHost provisioned?}
+
+    T -->|Não| U[Investigar BMO, Ironic e hardware]
+
+    T -->|Sim| V{Machine possui nodeRef?}
+
+    V -->|Não| W[Investigar rede, Ignition, CSR e kubelet]
+
+    V -->|Sim| X{Node Ready?}
+
+    X -->|Não| Y[Investigar RHCOS, kubelet e rede]
+
+    X -->|Sim| Z[Validar Operators e concluir diagnóstico]
+```
+
+Essa árvore representa um roteiro de investigação adaptado ao laboratório com Redfish Virtual Media e Provisioning Network desabilitada.
+
+---
+
+### 36. Comandos essenciais de troubleshooting
+
+#### 36.1. Provisioner RHEL 9.8
+
+| Objetivo | Comando |
+|---|---|
+| Listar VMs em execução | `sudo virsh list` |
+| Consultar console da Bootstrap VM | `sudo virsh console <VM>` |
+| Consultar storage pools | `sudo virsh pool-list --all` |
+| Consultar rede | `sudo nmstatectl show` |
+| Validar configuração NMState | `nmstatectl gc <arquivo.yaml>` |
+| Verificar socket QEMU | `sudo systemctl status virtqemud.socket` |
+| Consultar NTP | `chronyc sources` |
+| Acessar Bootstrap VM | `ssh core@192.168.10.8` |
+
+#### 36.2. Bootstrap VM
+
+| Objetivo | Comando |
+|---|---|
+| Consultar logs gerais | `sudo journalctl -xe` |
+| Acompanhar bootstrap | `sudo journalctl -b -f -u bootkube.service` |
+| Listar containers | `sudo podman ps` |
+| Incluir containers encerrados | `sudo podman ps -a` |
+| Consultar Ironic | `sudo podman logs -f ironic` |
+| Consultar outro componente | `sudo podman logs -f <container>` |
+
+#### 36.3. Servidores físicos
+
+| Objetivo | Comando ou mecanismo |
+|---|---|
+| Acessar RHCOS | `ssh core@<IP>` |
+| Acompanhar kubelet | `sudo journalctl -fu kubelet` |
+| Verificar boot físico | Console remoto do iDRAC |
+| Verificar Virtual Media | Console de gerenciamento do BMC |
+| Verificar firmware | Inventário do fabricante |
+
+#### 36.4. Management Cluster
+
+| Objetivo | Comando |
+|---|---|
+| Verificar Bare Metal Operator | `oc get co baremetal` |
+| Verificar Machine API | `oc get co machine-api` |
+| Listar hosts | `oc get bmh -n openshift-machine-api` |
+| Consultar um host | `oc describe bmh <host> -n openshift-machine-api` |
+| Consultar inventário | `oc get hardwaredata -n openshift-machine-api` |
+| Consultar Machines | `oc get machines -n openshift-machine-api` |
+| Consultar MachineSets | `oc get machinesets -n openshift-machine-api` |
+| Consultar componentes Metal3 | `oc get pods -n openshift-machine-api -o wide` |
+| Consultar eventos | `oc get events -n openshift-machine-api` |
+| Consultar CSRs | `oc get csr` |
+| Consultar Nodes | `oc get nodes -o wide` |
+| Consultar Operators | `oc get clusteroperators` |
+| Coleta geral | `oc adm must-gather` |
+
+---
+
+### 37. Operações que devem ser evitadas durante uma investigação inicial
+
+Em ambientes Bare Metal, determinadas ações utilizadas para tentar resolver rapidamente uma falha podem provocar perda de evidências, indisponibilidade ou operações físicas inesperadas.
+
+| Operação | Risco |
+|---|---|
+| Excluir uma Machine sem avaliar seu consumidor | Remoção ou substituição da infraestrutura |
+| Excluir um BareMetalHost em uso | Interrupção do gerenciamento ou desprovisionamento |
+| Alterar `spec.online` sem verificar workloads | Desligamento físico |
+| Desabilitar cleaning indiscriminadamente | Manter o equipamento em estado inadequado |
+| Alterar `rootDeviceHints` sem validar os discos | Instalação sobre dispositivo incorreto |
+| Desabilitar validação TLS permanentemente | Redução da segurança do gerenciamento |
+| Aprovar todas as CSRs indiscriminadamente | Autorização de solicitações não verificadas |
+| Remover finalizers manualmente | Interrupção de operações de limpeza ou gerenciamento |
+| Ignorar drain automaticamente | Indisponibilidade de workloads |
+| Recriar toda a instalação antes da coleta | Perda de evidências relevantes |
+
+Essas precauções serão ainda mais importantes quando o Management Cluster estiver executando máquinas virtuais pertencentes a diversos Hosted Clusters.
+
+Uma operação aparentemente limitada ao gerenciamento de um servidor poderá afetar simultaneamente vários ambientes consumidores.
+
+---
+
+### 38. Exercícios práticos de diagnóstico
+
+Para consolidar o conhecimento desta aula, considere os seguintes cenários antes de consultar a resposta.
+
+#### Exercício 1 — Bootstrap sem conectividade
+
+```text
+virsh list:
+Bootstrap VM running
+
+SSH:
+Connection timed out
+
+Console:
+Endereço IP ausente
+```
+
+**Qual camada investigar primeiro?**
+
+A configuração da rede da Bootstrap VM, incluindo os parâmetros estáticos do bootstrap, a bridge `baremetal` e a infraestrutura física de conectividade.
+
+Ainda não existe evidência suficiente para priorizar o Ironic ou os BMCs.
+
+---
+
+#### Exercício 2 — Redfish funciona, Virtual Media falha
+
+```text
+BMC acessível: Sim
+Autenticação: Sucesso
+Controle de energia: Sucesso
+Montagem da mídia: Falha
+```
+
+**Quais elementos investigar?**
+
+- `idrac-virtualmedia://`.
+- AutoAttach.
+- Firmware.
+- Serviço de mídia.
+- Fluxos TCP 6180 e 6183.
+- Comunicação iniciada pelo BMC.
+- Certificados aplicáveis.
+
+---
+
+#### Exercício 3 — BareMetalHost provisionado e Machine sem Node
+
+```text
+BareMetalHost: provisioned
+Machine: Provisioned
+Node: Ausente
+```
+
+**Qual é a prioridade?**
+
+Investigar o caminho entre o sistema operacional instalado e o registro no Kubernetes.
+
+- Boot local.
+- IP e bond.
+- DNS.
+- Ignition.
+- API.
+- CSR.
+- Kubelet.
+
+---
+
+#### Exercício 4 — Falha após o pivot
+
+```text
+Bootstrap VM: removida
+Masters: Ready
+Workers: não provisionados
+BMCs: acessíveis pelo provisioner
+```
+
+**Qual dependência ainda precisa ser verificada?**
+
+A conectividade e o funcionamento da infraestrutura Metal3 executada no Management Cluster, incluindo os caminhos necessários entre os control plane nodes e os BMCs.
+
+---
+
+#### Exercício 5 — Problema de gerenciamento sem impacto imediato nos workloads
+
+```text
+Node: Ready
+Machine: Running
+BareMetalHost: power management error
+```
+
+**Qual é a primeira ação recomendada?**
+
+Investigar o gerenciamento Out-of-Band e o estado do BMC, preservando inicialmente o servidor e os workloads em funcionamento.
+
+---
+
+### 39. Conhecimentos necessários para concluir esta aula
+
+Ao final do estudo, você deverá conseguir responder às seguintes questões.
+
+**Bootstrap e provisioner**
+
+- Como confirmar que a Bootstrap VM foi criada?
+- Como diferenciar uma falha do Libvirt de uma falha da rede?
+- Como acessar o console da VM?
+- Quais logs devem ser consultados durante o bootstrap?
+- Por que a ausência da VM possui significados diferentes antes e depois do pivot?
+
+**Ironic e gerenciamento físico**
+
+- Como identificar uma falha no registro de um BMC?
+- Como diferenciar falhas de autenticação e montagem de Virtual Media?
+- Qual é a importância do AutoAttach no Dell iDRAC?
+- Como investigar incompatibilidade de firmware?
+- Por que o acesso ao BMC não comprova que a mídia virtual está acessível?
+
+**Provisionamento**
+
+- Como diagnosticar um MAC address duplicado?
+- Como investigar falhas de inspeção?
+- Qual é a diferença entre cleaning e provisioning?
+- Como verificar a seleção do disco de instalação?
+- Como investigar uma configuração NMState incorreta?
+
+**Integração com o OpenShift**
+
+- Como correlacionar BareMetalHost, MachineSet, Machine e Node?
+- Como identificar uma falha ocorrida após o pivot?
+- Como investigar uma Machine em `Provisioned` sem `nodeRef`?
+- Quando utilizar `gather bootstrap`?
+- Quando utilizar `oc adm must-gather`?
+
+Com essa aula, concluímos o estudo dos principais mecanismos de diagnóstico da instalação e do provisionamento físico.
+
+Resta uma aula para completarmos a Fase 2, dedicada à validação pós-instalação do Management Cluster e à avaliação de sua prontidão para receber o OpenShift Virtualization.
+
+---
+
+### Referências oficiais consultadas
+
+**Red Hat OpenShift Container Platform 4.22**
+
+#### Fluxo de instalação e troubleshooting
+
+- [Installation overview — Bare Metal IPI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_overview_verify_bare_metal_ipi_prerequisites)
+- [Troubleshooting the installation program workflow](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-ipi_install_troubleshooting_install_program_workflow)
+- [Troubleshooting install-config.yaml](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-ipi_install_troubleshooting_install_config)
+
+#### Provisioner e Bootstrap VM
+
+- [Preparing the provisioner node for OpenShift Container Platform installation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-preparing_the_provisioner_node_for_openshift_install_install_a_bare_metal_ipi_cluster)
+- [Configuring networking](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_networking_install_a_bare_metal_ipi_cluster)
+- [Troubleshooting bootstrap VM issues](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_troubleshoot_bare_metal_ipi_installation)
+- [Bootstrap VM cannot boot up the cluster nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_cannot_boot_troubleshoot_bare_metal_ipi_installation)
+- [Inspecting logs](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_troubleshooting_bootstrap_vm_inspecting_logs_troubleshoot_bare_metal_ipi_installation)
+- [Troubleshooting SSH access to cluster nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-troubleshooting_ssh_access_to_cluster_nodes_troubleshoot_bare_metal_ipi_installation)
+
+#### Redfish Virtual Media e BMCs
+
+- [Redfish virtual media for Dell iDRAC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-redfish_virtual_media_for_dell_idrac)
+- [Firmware requirements for installing with virtual media](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ipi_install_firmware_requirements_for_installing_with_virtual_media_verify_bare_metal_ipi_prerequisites)
+- [Port access for the out-of-band management IP address](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-network_requirements_out_of_band_verify_bare_metal_ipi_prerequisites)
+- [Deploying with no provisioning network](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-modifying_install_config_for_no_provisioning_network_install_a_bare_metal_ipi_cluster)
+
+#### Configuração estática e NMState
+
+- [Configuring host network interfaces](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+- [Configuring host network interfaces for dual-port NIC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_dual_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+- [Additional installation configuration parameters](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-additional_install_config_parameters_install_a_bare_metal_ipi_cluster)
+- [Checking NTP server synchronization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-checking_ntp_sync_install_a_bare_metal_ipi_cluster)
+
+#### Bare Metal Operator e provisionamento pós-instalação
+
+- [Cluster Baremetal Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-cluster_bare_metal_operator_capability)
+- [Bare Metal Operator architecture](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmo_bare_metal_operator_architecture_configure_bare_metal_post_installation)
+- [The BareMetalHost spec](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-the_baremetalhost_spec)
+- [The BareMetalHost status](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-the_baremetalhost_status)
+- [Preparing the bare-metal node](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-ipi_install_preparing_the_bare_metal_node)
+- [Provisioning the bare-metal node](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-ipi_install_provisioning_the_bare_metal_node)
+- [Diagnosing a duplicate MAC address when provisioning a new host](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-ipi_install_diagnosing_duplicate_mac_address)
+
+#### Machine API
+
+- [Machine API overview](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-machine_api_overview)
+- [Machine phases](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-machine_about_phases)
+- [The machine lifecycle](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-machine_about_lifecycle)
+
+#### Coleta de evidências
+
+- [Gathering logs from a failed installation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-installation_bootstrap_gather)
+
+---
+
 
