@@ -1426,7 +1426,11 @@ Não considero esses assuntos concluídos apenas por termos realizado esta prime
 
 # Fase 1 — Arquitetura e fundamentos do HCP
 
+<a name="aula-02"></a>
+
 ## Aula 2 — Arquitetura interna do HyperShift Operator e Control Plane Operator
+
+[↑ Voltar ao índice](#indice)
 
 # 1. O que precisamos compreender nesta aula
 
@@ -2694,7 +2698,11 @@ flowchart TB
 
 # Fase 1 — Arquitetura e fundamentos do HCP
 
+<a name="aula-03"></a>
+
 ## Aula 3 — Ciclo de vida de um worker no OpenShift Virtualization
+
+[↑ Voltar ao índice](#indice)
 
 # 1. Objetivo desta aula
 
@@ -4236,7 +4244,11 @@ Alguns desses eventos podem ocorrer simultaneamente. Essa tabela é uma referên
 
 # Fase 1 — Arquitetura e fundamentos do HCP
 
+<a name="aula-04"></a>
+
 ## Aula 4 — Comunicação entre o Hosted Control Plane e os workers KubeVirt
+
+[↑ Voltar ao índice](#indice)
 
 **Versão de referência: Red Hat OpenShift Container Platform 4.22**
 
@@ -6274,7 +6286,11 @@ Essa separação será uma das principais ferramentas de diagnóstico ao longo d
 
 # Fase 1 — Arquitetura e fundamentos do HCP
 
+<a name="aula-05"></a>
+
 ## Aula 5 — Domínios de falha e impactos da indisponibilidade do Management Cluster
+
+[↑ Voltar ao índice](#indice)
 
 **Versões de referência**
 
@@ -8616,6 +8632,3 @@ O objetivo final é construir uma plataforma na qual a perda de um componente in
 | Self Node Remediation e Fence Agents Remediation | [Node remediation strategies for OpenShift Virtualization](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_node_remediation_strategies) |
 | Componentes da infraestrutura de virtualização | [OpenShift Virtualization Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator) |
 | Ciclo de vida das instâncias virtuais | [Virtual machine instances](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_vmis) |
-
-
----
