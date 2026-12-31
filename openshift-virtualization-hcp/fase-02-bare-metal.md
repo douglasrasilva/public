@@ -30203,4 +30203,2962 @@ Resta uma aula para completarmos a Fase 2, dedicada à validação pós-instala�
 
 ---
 
+<a name="aula-11"></a>
 
+## Aula 11 — Validação pós-instalação do Management Cluster IPI Bare Metal e preparação para OpenShift Virtualization
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 2 — Bare Metal e instalação do Management Cluster**
+
+**Versões de referência:**
+
+- Red Hat OpenShift Container Platform 4.22.
+- Red Hat OpenShift Virtualization 4.22.
+
+---
+
+### 1. Objetivos da aula
+
+Chegamos à última aula da Fase 2.
+
+Durante esta fase, estudamos o planejamento da infraestrutura física, a arquitetura de instalação IPI Bare Metal, o provisionamento dos servidores, a configuração de rede, a administração do hardware, os domínios de falha e os procedimentos de troubleshooting.
+
+Agora precisamos responder a uma questão fundamental para a continuidade do projeto.
+
+**O Management Cluster está efetivamente preparado para executar uma infraestrutura de virtualização que hospedará múltiplos clusters OpenShift?**
+
+A conclusão bem-sucedida do instalador representa apenas uma parte dessa validação.
+
+Precisamos avaliar se a infraestrutura possui as características necessárias para sustentar:
+
+- O próprio Management Cluster.
+- OpenShift Virtualization.
+- Máquinas virtuais de produção.
+- Live Migration.
+- Hosted Control Planes.
+- Workers virtualizados dos Hosted Clusters.
+- Operações de manutenção.
+- Expansão de capacidade.
+- Recuperação diante de falhas físicas.
+
+Ao final desta aula, você deverá conseguir executar um procedimento de aceite técnico da infraestrutura antes de iniciar a instalação do OpenShift Virtualization.
+
+> **Escopo:** esta aula apresenta um procedimento de validação baseado nos requisitos documentados para as versões 4.22. Os resultados dos comandos são ilustrativos. Nenhuma infraestrutura física foi efetivamente inspecionada ou homologada durante a elaboração deste material.
+
+---
+
+### 2. Arquitetura de referência para a validação
+
+Utilizaremos a arquitetura final planejada na aula anterior.
+
+#### 2.1. Inventário físico
+
+| Servidor | Função | Endereço IP | Failure Domain |
+|---|---|---|---|
+| master-0 | Control plane | 192.168.10.11 | rack-a |
+| master-1 | Control plane | 192.168.10.12 | rack-b |
+| master-2 | Control plane | 192.168.10.13 | rack-c |
+| infra-0 | Infraestrutura | 192.168.10.21 | rack-a |
+| infra-1 | Infraestrutura | 192.168.10.22 | rack-b |
+| infra-2 | Infraestrutura | 192.168.10.23 | rack-c |
+| worker-0 | Virtualização | 192.168.10.31 | rack-a |
+| worker-1 | Virtualização | 192.168.10.32 | rack-b |
+| worker-2 | Virtualização | 192.168.10.33 | rack-c |
+| worker-3 | Virtualização | 192.168.10.34 | rack-a |
+| worker-4 | Virtualização | 192.168.10.35 | rack-b |
+| worker-5 | Virtualização | 192.168.10.36 | rack-c |
+
+Essa topologia representa a arquitetura-alvo do laboratório. Se o ambiente ainda possuir apenas os três workers iniciais, os critérios quantitativos deverão ser ajustados à capacidade efetivamente instalada.
+
+#### 2.2. Arquitetura lógica
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster — OCP 4.22"]
+
+        subgraph CP["Control Plane"]
+            M0[master-0]
+            M1[master-1]
+            M2[master-2]
+        end
+
+        subgraph INFRA["Infraestrutura"]
+            I0[infra-0]
+            I1[infra-1]
+            I2[infra-2]
+        end
+
+        subgraph COMPUTE["Workers destinados à virtualização"]
+            W0[worker-0]
+            W1[worker-1]
+            W2[worker-2]
+            W3[worker-3]
+            W4[worker-4]
+            W5[worker-5]
+        end
+
+    end
+
+    STORAGE[Storage persistente]
+    NETWORK[Infraestrutura de rede]
+    BMC[Gerenciamento Out-of-Band]
+    DNS[DNS e NTP]
+
+    MGMT --- STORAGE
+    MGMT --- NETWORK
+    MGMT --- BMC
+    MGMT --- DNS
+
+    style COMPUTE fill:#d8f3dc
+    style CP fill:#dbeafe
+    style INFRA fill:#fff3cd
+```
+
+Nossa validação deverá abranger todas essas camadas.
+
+---
+
+### 3. Estratégia de aceite técnico
+
+Vamos dividir o procedimento em cinco níveis de validação.
+
+| Nível | Objetivo |
+|---|---|
+| 1 | Confirmar a saúde do OpenShift recém-instalado |
+| 2 | Confirmar a integridade da infraestrutura Bare Metal |
+| 3 | Validar os requisitos físicos de virtualização |
+| 4 | Validar rede, armazenamento e capacidade |
+| 5 | Determinar a prontidão para instalação e homologação |
+
+O fluxo de decisão será:
+
+```mermaid
+flowchart TD
+
+    A[Instalação IPI concluída]
+
+    B{OpenShift saudável?}
+
+    C{Hardware e Metal3 operacionais?}
+
+    D{Requisitos de virtualização atendidos?}
+
+    E{Rede e armazenamento preparados?}
+
+    F{Capacidade e redundância adequadas?}
+
+    G[Autorizar instalação do OpenShift Virtualization]
+
+    H[Executar homologação com VMs]
+
+    X[Corrigir pendências]
+
+    A --> B
+
+    B -->|Sim| C
+    C -->|Sim| D
+    D -->|Sim| E
+    E -->|Sim| F
+    F -->|Sim| G
+
+    B -->|Não| X
+    C -->|Não| X
+    D -->|Não| X
+    E -->|Não| X
+    F -->|Não| X
+
+    G --> H
+
+    X --> B
+```
+
+Precisamos distinguir dois momentos de aceite.
+
+| Momento | Significado |
+|---|---|
+| Pronto para instalar | Infraestrutura atende aos pré-requisitos definidos |
+| Pronto para produção | Plataforma instalada, testada e validada com workloads reais ou representativos |
+
+A Fase 2 nos conduzirá ao primeiro momento. Durante a Fase 3, avançaremos para a homologação da camada de virtualização.
+
+---
+
+### 4. Etapa 1 — Validar a identidade e a versão do cluster
+
+Começaremos confirmando que estamos administrando o cluster correto.
+
+Isso é especialmente importante quando o ambiente passar a possuir múltiplos Hosted Clusters e diversos arquivos `kubeconfig`.
+
+#### 4.1. Configurar o acesso administrativo
+
+```bash
+export KUBECONFIG=~/clusterconfigs/auth/kubeconfig
+```
+
+Consulte a identidade:
+
+```bash
+oc whoami
+```
+
+Consulte o endereço do servidor:
+
+```bash
+oc whoami --show-server
+```
+
+Resultado esperado para o laboratório:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+Antes de qualquer alteração administrativa futura, confirme se o contexto corresponde ao Management Cluster.
+
+#### 4.2. Verificar a versão instalada
+
+```bash
+oc get clusterversion
+```
+
+Exemplo:
+
+```text
+NAME      VERSION   AVAILABLE   PROGRESSING   MESSAGE
+version   4.22.z    True        False         Cluster version is 4.22.z
+```
+
+O valor `4.22.z` representa o nível de atualização efetivamente instalado.
+
+Para consultar detalhes:
+
+```bash
+oc describe clusterversion version
+```
+
+#### 4.3. Consultar a release efetivamente utilizada
+
+```bash
+oc get clusterversion version \
+  -o json | jq '.status.desired'
+```
+
+Exemplo ilustrativo:
+
+```json
+{
+  "version": "4.22.z",
+  "image": "quay.io/openshift-release-dev/ocp-release@sha256:..."
+}
+```
+
+Registre essas informações como parte da configuração inicial do ambiente.
+
+#### 4.4. Consultar o histórico
+
+```bash
+oc get clusterversion version \
+  -o json | jq '.status.history'
+```
+
+Observe o estado da instalação mais recente.
+
+A documentação oficial de validação pós-instalação recomenda verificar a versão, o estado do cluster e o progresso dos Operators quando a instalação ainda estiver em andamento.
+
+#### 4.5. Critério de aceite
+
+- [ ] Acesso ao Management Cluster correto.
+- [ ] Versão da linha 4.22 confirmada.
+- [ ] Release instalada identificada.
+- [ ] Instalação concluída.
+- [ ] Nenhuma atualização inesperada em andamento.
+- [ ] Histórico da instalação registrado.
+
+---
+
+### 5. Etapa 2 — Validar a topologia de alta disponibilidade
+
+Essa é uma verificação particularmente importante para o OpenShift Virtualization.
+
+A documentação do OpenShift 4.22 estabelece que o modelo de replicação dos componentes principais da plataforma é determinado pelos campos:
+
+```text
+controlPlaneTopology
+infrastructureTopology
+```
+
+Esses campos estão disponíveis no recurso `Infrastructure`.
+
+#### 5.1. Consultar o recurso Infrastructure
+
+```bash
+oc get infrastructure cluster -o yaml
+```
+
+Para consultar somente os campos relevantes:
+
+```bash
+oc get infrastructure cluster \
+  -o json | jq '{
+    infrastructureName: .status.infrastructureName,
+    platform: .status.platformStatus.type,
+    controlPlaneTopology: .status.controlPlaneTopology,
+    infrastructureTopology: .status.infrastructureTopology
+  }'
+```
+
+Resultado esperado:
+
+```json
+{
+  "infrastructureName": "mgmt-01-abc12",
+  "platform": "BareMetal",
+  "controlPlaneTopology": "HighlyAvailable",
+  "infrastructureTopology": "HighlyAvailable"
+}
+```
+
+#### 5.2. Entendendo os campos
+
+| Campo | Finalidade |
+|---|---|
+| `infrastructureName` | Identificação da infraestrutura do cluster |
+| `platformStatus.type` | Plataforma utilizada |
+| `controlPlaneTopology` | Modelo de disponibilidade do control plane |
+| `infrastructureTopology` | Modelo de disponibilidade dos componentes de infraestrutura |
+
+#### 5.3. HighlyAvailable e SingleReplica
+
+| Configuração | Comportamento |
+|---|---|
+| `HighlyAvailable` | Disponibiliza o modelo redundante dos componentes abrangidos |
+| `SingleReplica` | Utiliza modelo sem redundância desses componentes |
+
+A documentação estabelece que, para utilizar os recursos de alta disponibilidade do OpenShift Virtualization, o cluster precisa ter sido instalado com três control plane nodes e apresentar:
+
+```yaml
+status:
+  controlPlaneTopology: HighlyAvailable
+```
+
+No nosso projeto, esperamos também:
+
+```yaml
+infrastructureTopology: HighlyAvailable
+```
+
+#### 5.4. Por que essa verificação é importante?
+
+A existência de vários workers não modifica, por si só, a topologia de disponibilidade definida para o control plane.
+
+A documentação alerta que determinadas configurações necessárias para virtualização precisam ser consideradas durante a instalação do cluster, pois algumas não podem ser alteradas posteriormente.
+
+> **Cuidado:** não tente corrigir uma topologia inadequada editando diretamente os campos de `status` do recurso Infrastructure. Uma divergência nessa etapa exige revisão da arquitetura e do método de instalação.
+
+#### 5.5. Limite da validação
+
+Uma topologia `HighlyAvailable` confirma uma característica do modelo de replicação da plataforma.
+
+Ela não garante automaticamente:
+
+- Alta disponibilidade das máquinas virtuais.
+- Live Migration.
+- Redundância de armazenamento.
+- Distribuição dos Hosted Control Planes.
+- Disponibilidade das aplicações.
+- Capacidade suficiente durante falhas.
+
+Essas características possuem requisitos adicionais.
+
+---
+
+### 6. Etapa 3 — Validar os Cluster Operators
+
+Uma instalação concluída precisa ter seus componentes estabilizados antes que novas responsabilidades sejam adicionadas.
+
+Execute:
+
+```bash
+oc get clusteroperators
+```
+
+Ou:
+
+```bash
+oc get co
+```
+
+#### 6.1. Condições esperadas
+
+| Condição | Valor esperado após estabilização |
+|---|---|
+| `AVAILABLE` | `True` |
+| `PROGRESSING` | `False` |
+| `DEGRADED` | `False` |
+
+#### 6.2. Componentes prioritários
+
+| Cluster Operator | Importância para o projeto |
+|---|---|
+| `authentication` | Acesso e autenticação administrativa |
+| `baremetal` | Gerenciamento físico pelo Metal3 |
+| `dns` | Resolução de nomes dentro do cluster |
+| `etcd` | Persistência e consistência do estado |
+| `image-registry` | Disponibilidade do Registry interno, quando utilizado |
+| `ingress` | Exposição dos serviços |
+| `kube-apiserver` | API do Kubernetes |
+| `kube-controller-manager` | Reconciliação dos recursos |
+| `kube-scheduler` | Agendamento dos workloads |
+| `machine-api` | Gerenciamento das Machines |
+| `machine-config` | Configuração e manutenção do RHCOS |
+| `monitoring` | Observabilidade |
+| `network` | Infraestrutura de rede |
+| `operator-lifecycle-manager` | Administração de Operators |
+
+#### 6.3. Identificar Operators degradados
+
+```bash
+oc get clusteroperators -o json | jq -r '
+  .items[]
+  | .metadata.name as $name
+  | .status.conditions[]
+  | select(
+      .type == "Degraded"
+      and .status == "True"
+    )
+  | [$name, .reason, .message]
+  | @tsv
+'
+```
+
+Em um ambiente estabilizado e sem Operators degradados, esperamos que essa consulta não apresente resultados.
+
+#### 6.4. Identificar Operators indisponíveis
+
+```bash
+oc get clusteroperators -o json | jq -r '
+  .items[]
+  | .metadata.name as $name
+  | .status.conditions[]
+  | select(
+      .type == "Available"
+      and .status != "True"
+    )
+  | [$name, .status, .message]
+  | @tsv
+'
+```
+
+#### 6.5. Investigar uma condição específica
+
+```bash
+oc describe clusteroperator network
+```
+
+```bash
+oc describe clusteroperator machine-config
+```
+
+```bash
+oc describe clusteroperator baremetal
+```
+
+Analise:
+
+- Condições atuais.
+- Mensagens associadas.
+- Motivo da condição.
+- Horário da última transição.
+- Recursos relacionados.
+
+> **Critério de aceite proposto:** não iniciar a implantação da camada de virtualização enquanto existirem degradações persistentes e sem causa conhecida nos componentes fundamentais do Management Cluster.
+
+---
+
+### 7. Etapa 4 — Validar os Nodes
+
+#### 7.1. Consultar a visão geral
+
+```bash
+oc get nodes -o wide
+```
+
+Resultado ilustrativo:
+
+```text
+NAME       STATUS   ROLES           INTERNAL-IP
+master-0   Ready    master          192.168.10.11
+master-1   Ready    master          192.168.10.12
+master-2   Ready    master          192.168.10.13
+infra-0    Ready    infra,worker    192.168.10.21
+infra-1    Ready    infra,worker    192.168.10.22
+infra-2    Ready    infra,worker    192.168.10.23
+worker-0   Ready    worker          192.168.10.31
+worker-1   Ready    worker          192.168.10.32
+worker-2   Ready    worker          192.168.10.33
+worker-3   Ready    worker          192.168.10.34
+worker-4   Ready    worker          192.168.10.35
+worker-5   Ready    worker          192.168.10.36
+```
+
+Os nomes e papéis efetivamente apresentados dependerão da configuração implementada.
+
+#### 7.2. Verificar as condições de saúde
+
+```bash
+oc describe node worker-0
+```
+
+Observe especialmente:
+
+```text
+Conditions:
+  MemoryPressure     False
+  DiskPressure       False
+  PIDPressure        False
+  Ready              True
+```
+
+| Condição | Resultado esperado |
+|---|---|
+| `Ready` | `True` |
+| `MemoryPressure` | `False` |
+| `DiskPressure` | `False` |
+| `PIDPressure` | `False` |
+
+Essas condições serão importantes porque os workers passarão a executar Pods `virt-launcher` responsáveis pelas máquinas virtuais.
+
+#### 7.3. Identificar condições anormais em todos os servidores
+
+```bash
+oc get nodes -o json | jq -r '
+  .items[]
+  | .metadata.name as $node
+  | .status.conditions[]
+  | select(
+      (.type == "Ready" and .status != "True")
+      or
+      (
+        (
+          .type == "MemoryPressure"
+          or .type == "DiskPressure"
+          or .type == "PIDPressure"
+        )
+        and .status != "False"
+      )
+    )
+  | [$node, .type, .status, .message]
+  | @tsv
+'
+```
+
+Essa consulta foi construída para destacar condições indesejadas antes da implantação da virtualização.
+
+#### 7.4. Verificar a versão do sistema operacional
+
+```bash
+oc get nodes \
+  -o custom-columns='NODE:.metadata.name,OS:.status.nodeInfo.osImage,KERNEL:.status.nodeInfo.kernelVersion,ARCH:.status.nodeInfo.architecture'
+```
+
+Exemplo:
+
+```text
+NODE       OS                          KERNEL          ARCH
+worker-0   Red Hat Enterprise Linux... <versão>       amd64
+worker-1   Red Hat Enterprise Linux... <versão>       amd64
+worker-2   Red Hat Enterprise Linux... <versão>       amd64
+```
+
+Investigue diferenças inesperadas de versão entre servidores pertencentes ao mesmo grupo operacional.
+
+---
+
+### 8. Etapa 5 — Validar os MachineConfigPools
+
+Essa é uma das verificações mais importantes antes da instalação de novos componentes que dependem da configuração dos servidores.
+
+O Machine Config Operator administra o estado do sistema operacional dos nodes.
+
+Uma alteração pendente ou degradada pode representar uma configuração incompleta da infraestrutura.
+
+#### 8.1. Consultar os pools
+
+```bash
+oc get machineconfigpool
+```
+
+Ou:
+
+```bash
+oc get mcp
+```
+
+Resultado esperado para um ambiente com pools padrão:
+
+```text
+NAME     UPDATED   UPDATING   DEGRADED   MACHINECOUNT   READYMACHINECOUNT   UPDATEDMACHINECOUNT
+master   True      False      False      3              3                   3
+worker   True      False      False      9              9                   9
+```
+
+Nesse exemplo, os três infra nodes continuam gerenciados pelo pool `worker`.
+
+Caso exista um MachineConfigPool específico de infraestrutura, a distribuição das quantidades será diferente.
+
+#### 8.2. Interpretando as condições
+
+| Campo | Significado |
+|---|---|
+| `UPDATED` | Configuração atual aplicada aos nodes |
+| `UPDATING` | Aplicação de configuração em andamento |
+| `DEGRADED` | Falha de configuração no pool |
+| `MACHINECOUNT` | Quantidade de nodes gerenciados |
+| `READYMACHINECOUNT` | Quantidade de nodes prontos |
+| `UPDATEDMACHINECOUNT` | Quantidade com a configuração atual |
+| `DEGRADEDMACHINECOUNT` | Quantidade de nodes degradados |
+
+#### 8.3. Exemplo de condição inadequada
+
+```text
+NAME     UPDATED   UPDATING   DEGRADED   MACHINECOUNT   READY   UPDATED
+worker   False     True       False      9              8       8
+```
+
+Nesse cenário, ainda existe uma alteração em andamento.
+
+Precisamos identificar qual node está pendente.
+
+#### 8.4. Consultar a configuração desejada e atual
+
+```bash
+oc get nodes -o json | jq -r '
+  .items[]
+  | [
+      .metadata.name,
+      .metadata.annotations["machineconfiguration.openshift.io/currentConfig"],
+      .metadata.annotations["machineconfiguration.openshift.io/desiredConfig"],
+      .metadata.annotations["machineconfiguration.openshift.io/state"]
+    ]
+  | @tsv
+'
+```
+
+Exemplo ilustrativo:
+
+```text
+worker-0  rendered-worker-abc  rendered-worker-abc  Done
+worker-1  rendered-worker-abc  rendered-worker-abc  Done
+worker-2  rendered-worker-xyz  rendered-worker-abc  Working
+```
+
+O `worker-2` ainda está processando uma alteração.
+
+#### 8.5. Investigar o MachineConfigPool
+
+```bash
+oc describe machineconfigpool worker
+```
+
+Consulte os componentes responsáveis pela aplicação das configurações:
+
+```bash
+oc get pods \
+  -n openshift-machine-config-operator \
+  -o wide
+```
+
+#### 8.6. Critérios de aceite
+
+- [ ] Todos os pools esperados estão presentes.
+- [ ] `UPDATED=True`.
+- [ ] `UPDATING=False`.
+- [ ] `DEGRADED=False`.
+- [ ] Todos os nodes esperados estão atualizados.
+- [ ] Nenhum node possui configuração inesperadamente pendente.
+- [ ] Não existem alterações disruptivas concorrentes planejadas.
+
+---
+
+### 9. Etapa 6 — Validar a infraestrutura Metal3 e Bare Metal
+
+Na aula 10, aprendemos a investigar o provisionamento físico.
+
+Agora utilizaremos os mesmos componentes como parte do procedimento de aceite.
+
+#### 9.1. Verificar os Operators de infraestrutura
+
+```bash
+oc get co baremetal machine-api
+```
+
+#### 9.2. Consultar os BareMetalHosts
+
+```bash
+oc get bmh -n openshift-machine-api
+```
+
+#### 9.3. Consultar o estado detalhado
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o custom-columns='HOST:.metadata.name,STATE:.status.provisioning.state,STATUS:.status.operationalStatus,DESIRED:.spec.online,POWER:.status.poweredOn,ERROR:.status.errorType'
+```
+
+Exemplo:
+
+```text
+HOST       STATE                   STATUS   DESIRED   POWER   ERROR
+master-0   externally provisioned  OK       true      true
+master-1   externally provisioned  OK       true      true
+master-2   externally provisioned  OK       true      true
+worker-0   provisioned             OK       true      true
+worker-1   provisioned             OK       true      true
+worker-2   provisioned             OK       true      true
+```
+
+#### 9.4. Verificar as Machines
+
+```bash
+oc get machines \
+  -n openshift-machine-api \
+  -o wide
+```
+
+#### 9.5. Verificar os MachineSets
+
+```bash
+oc get machinesets \
+  -n openshift-machine-api
+```
+
+Exemplo:
+
+```text
+NAME                            DESIRED   CURRENT   READY   AVAILABLE
+mgmt-01-abc12-infra             3         3         3       3
+mgmt-01-abc12-virtualization    6         6         6       6
+```
+
+Os nomes dos MachineSets são exemplos da organização planejada.
+
+#### 9.6. Validar as associações
+
+```mermaid
+flowchart LR
+
+    BMH["BareMetalHost<br/>worker-0"]
+
+    MACHINE["Machine<br/>mgmt-worker-x7k2p"]
+
+    NODE["Node<br/>worker-0"]
+
+    BMC["iDRAC<br/>192.168.100.31"]
+
+    BMH -->|consumerRef| MACHINE
+    MACHINE -->|nodeRef| NODE
+    BMH --> BMC
+```
+
+Confirme que cada servidor operacional corresponde ao recurso correto.
+
+#### 9.7. Verificar os componentes Metal3
+
+```bash
+oc get pods \
+  -n openshift-machine-api \
+  -o wide
+```
+
+Confirme:
+
+- Infraestrutura Metal3 operacional.
+- Ausência de reinicializações recorrentes.
+- Ausência de falhas de provisionamento.
+- Gerenciamento dos BMCs disponível.
+- Correspondência entre o inventário físico e o lógico.
+
+Um servidor pode estar `Ready` enquanto seu BMC está inacessível. Essa condição precisa ser tratada antes de considerarmos o equipamento plenamente gerenciável.
+
+---
+
+### 10. Etapa 7 — Validar o etcd
+
+O Management Cluster passará a executar uma quantidade adicional de recursos Kubernetes relacionados à virtualização e aos Hosted Control Planes.
+
+Por isso, precisamos estabelecer uma linha de base de desempenho do etcd antes de adicionar essas cargas.
+
+#### 10.1. Verificar o Cluster Operator
+
+```bash
+oc get clusteroperator etcd
+```
+
+```bash
+oc describe clusteroperator etcd
+```
+
+#### 10.2. Verificar os Pods
+
+```bash
+oc get pods \
+  -n openshift-etcd \
+  -l k8s-app=etcd \
+  -o wide
+```
+
+Resultado ilustrativo:
+
+```text
+NAME            READY   STATUS    NODE
+etcd-master-0   5/5     Running   master-0
+etcd-master-1   5/5     Running   master-1
+etcd-master-2   5/5     Running   master-2
+```
+
+A quantidade de containers apresentada poderá variar.
+
+#### 10.3. Validar a distribuição entre racks
+
+Relacione os membros do etcd com os labels de topologia.
+
+```bash
+oc get nodes \
+  -l node-role.kubernetes.io/master \
+  -L topology.kubernetes.io/zone
+```
+
+Resultado esperado no laboratório:
+
+```text
+NAME       STATUS   ZONE
+master-0   Ready    rack-a
+master-1   Ready    rack-b
+master-2   Ready    rack-c
+```
+
+#### 10.4. Monitorar a latência de replicação
+
+No console:
+
+```text
+Observe → Metrics
+```
+
+Utilize:
+
+```promql
+1000 *
+histogram_quantile(
+  0.99,
+  rate(etcd_network_peer_round_trip_time_seconds_bucket[5m])
+)
+```
+
+O resultado será apresentado em milissegundos.
+
+#### 10.5. Monitorar o WAL fsync
+
+```promql
+1000 *
+histogram_quantile(
+  0.99,
+  rate(etcd_disk_wal_fsync_duration_seconds_bucket[2m])
+)
+```
+
+#### 10.6. Monitorar mudanças de líder
+
+```promql
+increase(etcd_server_leader_changes_seen_total[1h])
+```
+
+#### 10.7. Critérios de referência
+
+| Métrica | Referência documentada |
+|---|---:|
+| RTT entre membros | Inferior a 50 ms |
+| P99 de fsync | Inferior a 10 ms |
+| Mudanças de líder | Investigar recorrências inesperadas |
+| Membros disponíveis | 3 no ambiente saudável |
+
+A latência observada entre os peers do etcd inclui aspectos da replicação e não deve ser confundida diretamente com o tempo de resposta de um ping.
+
+#### 10.8. Por que registrar essas métricas agora?
+
+Considere a evolução futura:
+
+```mermaid
+flowchart LR
+
+    A[OCP recém-instalado]
+
+    B[OpenShift Virtualization]
+
+    C[Primeiras VMs]
+
+    D[HyperShift e MCE]
+
+    E[Múltiplos Hosted Clusters]
+
+    A --> B --> C --> D --> E
+```
+
+Ao registrar o comportamento inicial, poderemos comparar:
+
+- Latência da API.
+- Latência de disco.
+- Utilização dos recursos.
+- Tempo de resposta do etcd.
+- Mudanças na estabilidade dos componentes.
+
+Isso facilitará a identificação de degradações relacionadas ao crescimento da plataforma.
+
+---
+
+### 11. Etapa 8 — Validar os requisitos físicos de CPU
+
+Agora entraremos nos requisitos específicos do OpenShift Virtualization 4.22.
+
+Essa é uma das diferenças mais importantes em relação à administração de um OpenShift utilizado exclusivamente para containers.
+
+#### 11.1. Requisitos oficiais
+
+A documentação do OpenShift Virtualization 4.22 estabelece os seguintes requisitos de CPU:
+
+| Requisito | Descrição |
+|---|---|
+| Compatibilidade com RHEL | CPU suportada pelo RHEL 9 |
+| Arquitetura Intel/AMD | AMD64 ou Intel 64 bits com os requisitos de arquitetura aplicáveis |
+| Intel | Intel VT-x habilitado |
+| AMD | AMD-V habilitado |
+| Proteção de execução | Flag NX habilitada |
+| Compatibilidade entre servidores | Avaliar recursos de CPU para Live Migration |
+
+A documentação também contempla arquiteturas IBM Z e ARM64, com seus respectivos mecanismos de virtualização.
+
+Nosso laboratório continuará utilizando servidores x86_64.
+
+#### 11.2. Como funciona a relação entre KVM e OpenShift Virtualization?
+
+A arquitetura que estudaremos na Fase 3 utilizará os recursos de virtualização disponibilizados pelo hardware e pelo sistema operacional dos workers.
+
+```mermaid
+flowchart TB
+
+    subgraph WORKER["Worker físico do Management Cluster"]
+
+        VM[Máquina virtual]
+
+        QEMU[QEMU]
+
+        KVM[KVM]
+
+        LINUX[Kernel do RHCOS]
+
+        CPU[CPU física com extensões de virtualização]
+
+        VM --> QEMU
+        QEMU --> KVM
+        KVM --> LINUX
+        LINUX --> CPU
+    end
+```
+
+A presença de um worker operacional no OpenShift não comprova que seus recursos de virtualização estejam habilitados.
+
+Um servidor pode executar containers normalmente e ainda apresentar uma configuração inadequada para execução das máquinas virtuais.
+
+#### 11.3. Consultar o inventário de CPU pelo BareMetalHost
+
+```bash
+oc get bmh worker-0 \
+  -n openshift-machine-api \
+  -o json | jq '.status.hardware.cpu'
+```
+
+Exemplo ilustrativo:
+
+```json
+{
+  "arch": "x86_64",
+  "model": "Intel Xeon",
+  "count": 64,
+  "flags": [
+    "vmx",
+    "nx"
+  ]
+}
+```
+
+O campo `status.hardware.cpu.flags` pode disponibilizar as extensões identificadas durante a inspeção.
+
+#### 11.4. Consultar todos os servidores
+
+```bash
+oc get bmh \
+  -n openshift-machine-api \
+  -o json | jq -r '
+    .items[]
+    | [
+        .metadata.name,
+        (.status.hardware.cpu.arch // "N/D"),
+        (.status.hardware.cpu.model // "N/D"),
+        (.status.hardware.cpu.count // 0),
+        (
+          (.status.hardware.cpu.flags // [])
+          | map(select(. == "vmx" or . == "svm" or . == "nx"))
+          | join(",")
+        )
+      ]
+    | @tsv
+  '
+```
+
+Resultado ilustrativo:
+
+```text
+worker-0   x86_64   Intel Xeon   64   vmx,nx
+worker-1   x86_64   Intel Xeon   64   vmx,nx
+worker-2   x86_64   Intel Xeon   64   vmx,nx
+worker-3   x86_64   Intel Xeon   64   vmx,nx
+worker-4   x86_64   Intel Xeon   64   vmx,nx
+worker-5   x86_64   Intel Xeon   64   vmx,nx
+```
+
+| Flag | Interpretação para o laboratório x86 |
+|---|---|
+| `vmx` | Extensão de virtualização Intel |
+| `svm` | Extensão de virtualização AMD |
+| `nx` | No Execute |
+
+Essa consulta constitui uma triagem do inventário.
+
+A ausência de uma flag no recurso `BareMetalHost` pode decorrer também de informações de inspeção incompletas. O resultado deve ser confirmado no sistema operacional e no firmware do equipamento.
+
+#### 11.5. Validação complementar no sistema operacional
+
+Quando autorizado no ambiente, acesse o servidor físico:
+
+```bash
+ssh core@192.168.10.31
+```
+
+Como consultas complementares de diagnóstico Linux:
+
+```bash
+lscpu
+```
+
+```bash
+grep -Ewo 'vmx|svm|nx' /proc/cpuinfo | sort -u
+```
+
+```bash
+ls -l /dev/kvm
+```
+
+Resultados ilustrativos esperados em um equipamento Intel preparado:
+
+```text
+nx
+vmx
+```
+
+A existência do dispositivo `/dev/kvm` é uma evidência adicional sobre a disponibilidade local da infraestrutura KVM.
+
+Essas consultas são exemplos de inspeção operacional dos requisitos de CPU documentados. Não foi recuperado um procedimento oficial único do OpenShift Virtualization 4.22 que utilize esses três comandos como teste integral de pré-instalação.
+
+A homologação definitiva deverá incluir a execução de uma VM após a instalação do Operator.
+
+---
+
+### 12. Etapa 9 — Validar compatibilidade de CPU entre workers
+
+Esse assunto merece atenção especial para quem vem do VMware.
+
+No vSphere, você possivelmente já utilizou mecanismos de compatibilidade de CPU para permitir movimentações de VMs entre hosts de gerações diferentes.
+
+No OpenShift Virtualization, também precisamos planejar a compatibilidade dos processadores disponibilizados às máquinas virtuais.
+
+#### 12.1. Ambiente homogêneo
+
+```mermaid
+flowchart TB
+
+    VM[Máquina virtual]
+
+    W0[worker-0<br/>CPU geração A]
+    W1[worker-1<br/>CPU geração A]
+    W2[worker-2<br/>CPU geração A]
+
+    VM --> W0
+    VM --> W1
+    VM --> W2
+```
+
+Quando os servidores possuem modelos e capacidades equivalentes, o planejamento de compatibilidade tende a ser mais simples.
+
+#### 12.2. Ambiente heterogêneo
+
+```mermaid
+flowchart TB
+
+    VM[VM utilizando recursos da geração B]
+
+    W0[worker-0<br/>CPU geração A]
+    W1[worker-1<br/>CPU geração B]
+    W2[worker-2<br/>CPU geração B]
+
+    VM -. Compatibilidade a verificar .-> W0
+    VM --> W1
+    VM --> W2
+```
+
+A Red Hat alerta que workers com CPUs diferentes podem apresentar falhas de Live Migration devido às diferentes capacidades disponíveis.
+
+A documentação orienta considerar a capacidade adequada dos processadores e regras de afinidade dos nodes.
+
+#### 12.3. Inventário recomendado
+
+| Worker | Fabricante | Modelo | Geração | Virtualização | NX |
+|---|---|---|---|---|---|
+| worker-0 | Intel | Modelo A | Geração X | Sim | Sim |
+| worker-1 | Intel | Modelo A | Geração X | Sim | Sim |
+| worker-2 | Intel | Modelo A | Geração X | Sim | Sim |
+| worker-3 | Intel | Modelo A | Geração X | Sim | Sim |
+| worker-4 | Intel | Modelo A | Geração X | Sim | Sim |
+| worker-5 | Intel | Modelo A | Geração X | Sim | Sim |
+
+#### 12.4. Impacto na expansão futura
+
+Imagine que o ambiente receba três novos servidores dois anos depois.
+
+Mesmo que todos utilizem arquitetura x86_64, será necessário verificar quais recursos de CPU poderão ser utilizados pelas VMs que precisam migrar entre os diferentes grupos.
+
+A configuração de modelos de CPU das VMs e suas implicações práticas serão aprofundadas na Fase 3.
+
+---
+
+### 13. Etapa 10 — Validar o overhead do OpenShift Virtualization
+
+Esse é um dos assuntos mais importantes da preparação de capacidade.
+
+O OpenShift Virtualization adicionará componentes e processos ao Management Cluster. As máquinas virtuais também possuem custos adicionais em relação aos recursos configurados para o sistema operacional convidado.
+
+A documentação do OpenShift Virtualization 4.22 fornece estimativas baseadas na metodologia de testes da Red Hat.
+
+Esses valores podem variar conforme o ambiente.
+
+#### 13.1. Overhead de memória da plataforma
+
+| Componente | Estimativa documentada |
+|---|---:|
+| Por infra node | Aproximadamente 150 MiB |
+| Por worker node | Aproximadamente 360 MiB |
+| Recursos adicionais do ambiente | 2.179 MiB distribuídos entre infra nodes |
+
+Considerando nosso ambiente com três infra nodes e seis workers de virtualização:
+
+**Infra nodes**
+
+\[
+3 \times 150 = 450\ MiB
+\]
+
+**Workers**
+
+\[
+6 \times 360 = 2160\ MiB
+\]
+
+**Componentes adicionais**
+
+\[
+2179\ MiB
+\]
+
+**Total estimado**
+
+\[
+450 + 2160 + 2179 = 4789\ MiB
+\]
+
+\[
+4789 / 1024 \approx 4,68\ GiB
+\]
+
+Essa é uma estimativa adicional da camada de virtualização, considerando a divisão de funções do nosso exemplo.
+
+Ela não inclui toda a memória do OpenShift, dos Hosted Control Planes ou das VMs.
+
+#### 13.2. Overhead de CPU da plataforma
+
+A documentação apresenta:
+
+| Componente | Estimativa |
+|---|---:|
+| Infraestrutura | 4 cores adicionais distribuídos pelos nodes de infraestrutura |
+| Cada worker que executa VMs | 2 cores adicionais |
+| VMs | Dependente da configuração e do workload |
+
+Para seis workers:
+
+\[
+6 \times 2 = 12\ cores
+\]
+
+Somando a infraestrutura:
+
+\[
+12 + 4 = 16\ cores
+\]
+
+No modelo de referência, devemos considerar aproximadamente 16 cores adicionais para os componentes de gerenciamento da virtualização, além da demanda das VMs e da plataforma existente.
+
+> **Atenção:** essa é uma estimativa de planejamento de utilização. Ela não significa que o Operator reservará automaticamente exatamente 16 cores por meio de uma configuração única.
+
+#### 13.3. Overhead de armazenamento
+
+A documentação apresenta uma estimativa agregada de aproximadamente:
+
+```text
+10 GiB por node do cluster
+```
+
+Para 12 servidores:
+
+\[
+12 \times 10 = 120\ GiB
+\]
+
+Esse valor representa uma estimativa de impacto adicional em disco relacionado à instalação.
+
+Ele não corresponde ao armazenamento necessário para os discos virtuais das VMs.
+
+---
+
+### 14. Estimando o overhead de memória de cada máquina virtual
+
+A memória configurada para uma VM representa apenas uma parte do consumo da infraestrutura necessária para executá-la.
+
+A documentação do OpenShift Virtualization 4.22 apresenta a seguinte estimativa:
+
+\[
+Overhead \approx
+0,002 \times MemóriaSolicitada
++ 218\ MiB
++ 8\ MiB \times vCPUs
++ 16\ MiB \times DispositivosGráficos
++ Adicionais
+\]
+
+Utilize a memória solicitada em MiB para manter a consistência do cálculo.
+
+#### 14.1. Composição do overhead
+
+| Componente | Estimativa |
+|---|---:|
+| Parcela proporcional à memória | 0,2% |
+| Processos do `virt-launcher` | 218 MiB |
+| Por vCPU | 8 MiB |
+| Por dispositivo gráfico | 16 MiB |
+| Por dispositivo SR-IOV ou GPU | 1 GiB adicional |
+| SEV habilitado | 256 MiB adicionais |
+| TPM habilitado | 53 MiB adicionais |
+
+#### 14.2. Exemplo de worker virtual de um Hosted Cluster
+
+Considere uma VM com:
+
+| Recurso | Configuração |
+|---|---:|
+| vCPU | 8 |
+| Memória | 32 GiB |
+| Dispositivos gráficos | 1 |
+| GPU | Nenhuma |
+| SR-IOV | Nenhum |
+| TPM | Desabilitado |
+
+Convertendo a memória:
+
+\[
+32 \times 1024 = 32768\ MiB
+\]
+
+Aplicando a fórmula:
+
+\[
+0,002 \times 32768 + 218 + (8 \times 8) + 16
+\]
+
+\[
+65,536 + 218 + 64 + 16 = 363,536\ MiB
+\]
+
+O overhead estimado será aproximadamente:
+
+```text
+364 MiB por VM
+```
+
+Memória total estimada:
+
+```text
+Memória da VM:      32 GiB
+Overhead:            0,355 GiB
+Total estimado:     32,355 GiB
+```
+
+#### 14.3. Exemplo com múltiplos Hosted Clusters
+
+Considere dez Hosted Clusters com três workers virtuais cada.
+
+```text
+10 Hosted Clusters × 3 workers = 30 VMs
+```
+
+Cada VM possui:
+
+```text
+8 vCPUs
+32 GiB de memória
+```
+
+| Recurso | Total estimado |
+|---|---:|
+| VMs | 30 |
+| vCPUs configuradas | 240 |
+| Memória configurada | 960 GiB |
+| Overhead de memória das VMs | 10,65 GiB |
+| Memória total estimada das VMs | 970,65 GiB |
+
+Somando a estimativa anterior de overhead da plataforma:
+
+\[
+970,65 + 4,68 = 975,33\ GiB
+\]
+
+Ainda precisamos acrescentar:
+
+- Consumo do OpenShift.
+- Monitoramento.
+- Logging.
+- Storage, caso seja executado localmente.
+- HyperShift.
+- MCE.
+- Hosted Control Planes.
+- Reservas operacionais.
+- Margem para manutenção.
+
+A quantidade de vCPUs configuradas também não deve ser interpretada automaticamente como consumo equivalente de cores físicos. A documentação diferencia VMs com CPU dedicada, que possuem impacto de alocação de 1:1, dos demais modelos de utilização.
+
+---
+
+### 15. Etapa 11 — Validar a capacidade alocável dos workers
+
+Para dimensionar corretamente o ambiente, precisamos conhecer a capacidade que o Kubernetes disponibiliza para os workloads.
+
+#### 15.1. Consultar capacidade física e alocável
+
+```bash
+oc get nodes \
+  -o custom-columns='NODE:.metadata.name,CPU:.status.capacity.cpu,CPU_ALLOC:.status.allocatable.cpu,MEMORY:.status.capacity.memory,MEMORY_ALLOC:.status.allocatable.memory'
+```
+
+Exemplo conceitual:
+
+```text
+NODE       CPU   CPU_ALLOC   MEMORY       MEMORY_ALLOC
+worker-0   64    62000m      536870912Ki  510000000Ki
+worker-1   64    62000m      536870912Ki  510000000Ki
+worker-2   64    62000m      536870912Ki  510000000Ki
+```
+
+#### 15.2. Diferença entre os campos
+
+| Campo | Significado |
+|---|---|
+| `capacity` | Capacidade identificada no node |
+| `allocatable` | Recursos disponibilizados para agendamento |
+| Requests existentes | Recursos já solicitados pelos workloads |
+| Utilização efetiva | Recursos consumidos no momento da medição |
+
+Para visualizar os recursos solicitados em um servidor:
+
+```bash
+oc describe node worker-0
+```
+
+Observe a seção:
+
+```text
+Allocated resources:
+```
+
+Exemplo ilustrativo:
+
+```text
+Resource   Requests        Limits
+cpu        8200m           12000m
+memory     32768Mi         65536Mi
+```
+
+#### 15.3. Consultar utilização atual
+
+```bash
+oc adm top nodes
+```
+
+Se as métricas estiverem disponíveis:
+
+```text
+NAME       CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+worker-0   4200m        6%     32000Mi         6%
+worker-1   3900m        6%     30000Mi         5%
+worker-2   4500m        7%     35000Mi         7%
+```
+
+Uma utilização atual reduzida não significa necessariamente que toda a capacidade restante está disponível para novas VMs.
+
+O planejamento precisa considerar as solicitações de recursos, os limites de agendamento e a margem operacional.
+
+---
+
+### 16. Etapa 12 — Validar capacidade para Live Migration e manutenção
+
+A documentação do OpenShift Virtualization 4.22 estabelece requisitos específicos para Live Migration.
+
+Entre eles:
+
+- Armazenamento compartilhado com acesso `ReadWriteMany`.
+- Memória suficiente.
+- Largura de banda suficiente.
+- Compatibilidade de CPU entre origem e destino.
+- Capacidade para absorver as VMs evacuadas durante operações de drain.
+
+#### 16.1. Fórmula de reserva para Live Migration
+
+A documentação apresenta uma estimativa de memória adicional necessária:
+
+\[
+Reserva \approx
+NodesEmDrainSimultâneo
+\times
+MaiorTotalDeRequestsDeMemóriaDeVMsPorNode
+\]
+
+#### 16.2. Exemplo de capacidade necessária
+
+Considere seis workers.
+
+| Worker | Requests de memória das VMs |
+|---|---:|
+| worker-0 | 280 GiB |
+| worker-1 | 310 GiB |
+| worker-2 | 290 GiB |
+| worker-3 | 320 GiB |
+| worker-4 | 260 GiB |
+| worker-5 | 300 GiB |
+
+Maior valor:
+
+```text
+320 GiB
+```
+
+Para manutenção simultânea de um servidor:
+
+\[
+1 \times 320 = 320\ GiB
+\]
+
+Para manutenção simultânea de dois servidores:
+
+\[
+2 \times 320 = 640\ GiB
+\]
+
+Essa reserva precisa existir na capacidade efetivamente utilizável pelos destinos elegíveis.
+
+#### 16.3. Visualização do processo
+
+```mermaid
+flowchart TB
+
+    subgraph SOURCE["worker-3 — Manutenção"]
+
+        VM1[VM A<br/>64 GiB]
+        VM2[VM B<br/>128 GiB]
+        VM3[VM C<br/>128 GiB]
+
+    end
+
+    subgraph TARGETS["Destinos elegíveis"]
+
+        W0[worker-0]
+        W1[worker-1]
+        W2[worker-2]
+        W4[worker-4]
+        W5[worker-5]
+
+    end
+
+    VM1 --> W0
+    VM2 --> W1
+    VM3 --> W4
+```
+
+Mesmo que o cluster possua 320 GiB livres no total, uma VM com 128 GiB precisa encontrar um destino individual que consiga acomodá-la e atender às demais restrições.
+
+#### 16.4. Migrações simultâneas
+
+A documentação informa que o número padrão de migrações que podem ocorrer em paralelo no cluster é cinco.
+
+Esse valor corresponde ao paralelismo das operações de migração. Ele não representa a quantidade de nodes que podem ser colocados em manutenção simultaneamente com segurança.
+
+#### 16.5. Recomendação para nosso ambiente
+
+Inicialmente, adotaremos como estratégia operacional:
+
+- Manutenção de um worker físico por vez.
+- Verificação prévia da capacidade dos destinos.
+- Validação das restrições de CPU.
+- Verificação da disponibilidade de armazenamento.
+- Acompanhamento das migrações.
+- Confirmação da estabilização antes da próxima manutenção.
+
+Essa é uma proposta conservadora para a fase inicial de homologação do nosso ambiente.
+
+---
+
+### 17. Etapa 13 — Validar a infraestrutura de armazenamento
+
+O armazenamento será uma das principais dependências do OpenShift Virtualization.
+
+No VMware, estamos habituados a associar máquinas virtuais a datastores.
+
+No OpenShift Virtualization, precisaremos avaliar as características das StorageClasses, dos provisionadores e dos volumes persistentes.
+
+#### 17.1. Comparação conceitual com VMware
+
+| VMware vSphere | OpenShift Virtualization |
+|---|---|
+| Datastore | Infraestrutura de armazenamento disponibilizada pelo provisionador |
+| Storage Policy | Características associadas à StorageClass e à solução de storage |
+| Disco virtual | Volume utilizado pela VM |
+| VMDK | Representação de disco no ambiente VMware |
+| Provisionamento de disco | PVC e mecanismos de importação ou criação de dados |
+| Snapshot de storage | Recursos CSI e VolumeSnapshot, quando suportados |
+| Compartilhamento entre hosts | Acessibilidade do volume aos nodes elegíveis |
+
+A correspondência é conceitual. A arquitetura interna desses mecanismos será aprofundada na Fase 3.
+
+#### 17.2. Requisitos oficiais
+
+A documentação do OpenShift Virtualization 4.22 estabelece que:
+
+- O armazenamento deve ser suportado pelo OpenShift Container Platform.
+- É necessário configurar uma StorageClass padrão do OpenShift ou uma StorageClass padrão de virtualização.
+- A StorageClass padrão de virtualização possui precedência para criação de discos de VMs.
+- Se o provisionador suportar snapshots, uma `VolumeSnapshotClass` deve ser associada à StorageClass padrão.
+- O fluxo documentado de Live Migration requer armazenamento compartilhado `ReadWriteMany`.
+
+#### 17.3. Consultar as StorageClasses existentes
+
+```bash
+oc get storageclass
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME                    PROVISIONER          RECLAIMPOLICY   VOLUMEBINDINGMODE
+storage-standard        <CSI-DRIVER>         Delete          Immediate
+storage-virtualization  <CSI-DRIVER>         Delete          WaitForFirstConsumer
+```
+
+Os nomes e valores dependem da solução implantada.
+
+#### 17.4. Consultar as propriedades de cada classe
+
+```bash
+oc get storageclass storage-virtualization \
+  -o yaml
+```
+
+Avalie:
+
+- `provisioner`.
+- `parameters`.
+- `reclaimPolicy`.
+- `volumeBindingMode`.
+- `allowVolumeExpansion`.
+- Annotations de classe padrão.
+
+A existência de uma StorageClass não comprova que o backend suporta todos os modos de acesso ou recursos necessários à virtualização.
+
+---
+
+### 18. StorageClass padrão e virt-default StorageClass
+
+O OpenShift Virtualization permite utilizar uma classe padrão específica para workloads de virtualização.
+
+Essa configuração é especialmente interessante quando o Management Cluster possui diferentes categorias de armazenamento.
+
+#### 18.1. Exemplo arquitetural
+
+```mermaid
+flowchart TB
+
+    subgraph OCP["Management Cluster"]
+
+        APP[Aplicações tradicionais]
+
+        VM[Máquinas virtuais]
+
+        DEFAULT[StorageClass padrão do cluster]
+
+        VDEFAULT[StorageClass padrão de virtualização]
+
+        APP --> DEFAULT
+
+        VM --> VDEFAULT
+
+    end
+
+    DEFAULT --> S1[Storage de uso geral]
+
+    VDEFAULT --> S2[Storage destinado às VMs]
+```
+
+#### 18.2. Annotation da classe padrão do OpenShift
+
+```yaml
+storageclass.kubernetes.io/is-default-class: "true"
+```
+
+#### 18.3. Annotation da classe padrão de virtualização
+
+```yaml
+storageclass.kubevirt.io/is-default-virt-class: "true"
+```
+
+Quando as duas configurações existem, a classe padrão de virtualização possui precedência para os discos das VMs que utilizam a seleção padrão.
+
+#### 18.4. Identificar a StorageClass padrão do cluster
+
+```bash
+oc get sc -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.annotations[
+        "storageclass.kubernetes.io/is-default-class"
+      ] == "true"
+    )
+  | .metadata.name
+'
+```
+
+#### 18.5. Identificar a StorageClass padrão de virtualização
+
+```bash
+oc get sc -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.annotations[
+        "storageclass.kubevirt.io/is-default-virt-class"
+      ] == "true"
+    )
+  | .metadata.name
+'
+```
+
+#### 18.6. Exemplo de configuração futura
+
+Após definir e validar a classe destinada à virtualização, a configuração correspondente poderá ser realizada por meio da annotation.
+
+```bash
+oc patch storageclass storage-virtualization \
+  --type=merge \
+  -p '{
+    "metadata": {
+      "annotations": {
+        "storageclass.kubevirt.io/is-default-virt-class": "true"
+      }
+    }
+  }'
+```
+
+Esse comando modifica o comportamento de seleção de armazenamento. Ele é apresentado como exemplo de configuração para a futura implantação.
+
+Antes de executá-lo, confirme a compatibilidade do provisionador e a existência de outras classes marcadas como padrão de virtualização.
+
+A documentação recomenda manter apenas uma classe padrão por finalidade.
+
+#### 18.7. Impacto nas Boot Sources
+
+A documentação informa que as Boot Sources utilizam a StorageClass padrão.
+
+Alterações nessa configuração podem provocar atualizações das fontes de inicialização existentes.
+
+Quando não existe uma classe padrão aplicável, novos DataVolumes relacionados às Boot Sources podem permanecer aguardando o início da importação.
+
+Por esse motivo, o planejamento da StorageClass deve ocorrer antes da utilização efetiva da plataforma de virtualização.
+
+---
+
+### 19. Validando o suporte a snapshots
+
+Quando o provisionador oferece suporte a snapshots, precisamos confirmar a existência da configuração correspondente.
+
+#### 19.1. Consultar as classes de snapshot
+
+```bash
+oc get volumesnapshotclass
+```
+
+Exemplo:
+
+```text
+NAME                     DRIVER          DELETIONPOLICY
+virtualization-snapshot  <CSI-DRIVER>    Delete
+```
+
+#### 19.2. Comparar os drivers
+
+```bash
+oc get storageclass \
+  -o custom-columns='NAME:.metadata.name,DRIVER:.provisioner'
+```
+
+```bash
+oc get volumesnapshotclass \
+  -o custom-columns='NAME:.metadata.name,DRIVER:.driver'
+```
+
+Verifique se existe uma classe de snapshot correspondente ao provisionador utilizado pela StorageClass planejada.
+
+#### 19.3. Fluxo conceitual
+
+```mermaid
+flowchart LR
+
+    VM[Máquina virtual]
+
+    PVC[PVC do disco]
+
+    SC[StorageClass]
+
+    CSI[CSI Driver]
+
+    VSC[VolumeSnapshotClass]
+
+    SNAP[VolumeSnapshot]
+
+    VM --> PVC
+    PVC --> SC
+    SC --> CSI
+
+    VSC --> CSI
+    PVC --> SNAP
+    SNAP --> VSC
+```
+
+Essa validação inicial confirma a existência dos recursos de configuração.
+
+A criação, consistência e recuperação dos snapshots de uma VM precisarão ser testadas posteriormente.
+
+> **Importante:** a existência de snapshots não substitui uma estratégia de backup e disaster recovery.
+
+---
+
+### 20. Planejamento de armazenamento para Live Migration
+
+A documentação do OpenShift Virtualization 4.22 apresenta como requisito de Live Migration o armazenamento compartilhado com modo de acesso `ReadWriteMany`, ou RWX.
+
+#### 20.1. Arquitetura com armazenamento compartilhado
+
+```mermaid
+flowchart TB
+
+    subgraph WORKER1["Worker físico 1"]
+
+        VM1[VM em execução]
+
+    end
+
+    subgraph WORKER2["Worker físico 2"]
+
+        VM2[Destino da migração]
+
+    end
+
+    STORAGE[Volume compartilhado RWX]
+
+    VM1 --> STORAGE
+    VM2 --> STORAGE
+
+    VM1 -. Transferência do estado da VM .-> VM2
+```
+
+A escolha da solução de storage influenciará diretamente os procedimentos de manutenção dos servidores físicos.
+
+#### 20.2. Perguntas para a equipe de armazenamento
+
+Antes da implantação, precisamos responder:
+
+- O provisionador CSI é suportado pelo OpenShift 4.22?
+- A solução oferece acesso compartilhado RWX?
+- Quais modos de volume são suportados?
+- Existe suporte a snapshots?
+- Existe uma `VolumeSnapshotClass` apropriada?
+- O armazenamento permanecerá acessível após a perda de um rack?
+- Existe capacidade para expansão dos discos?
+- Qual é o comportamento durante falhas de caminho?
+- Qual é a latência sob carga?
+- Como ocorre a recuperação de volumes?
+
+A adequação de uma StorageClass às VMs deve ser confirmada com testes funcionais e documentação específica da solução selecionada.
+
+#### 20.3. Latência de armazenamento
+
+A documentação de armazenamento do OpenShift Virtualization 4.22 apresenta uma preocupação específica com a estabilidade de máquinas virtuais Windows.
+
+Para esses sistemas convidados, latências de I/O inferiores a 15 ms são apresentadas como uma faixa saudável de operação.
+
+Esse valor não deve ser generalizado como requisito universal de todas as VMs ou utilizado como substituto dos requisitos específicos do etcd.
+
+---
+
+### 21. Etapa 14 — Validar a infraestrutura de rede
+
+Nossa futura arquitetura de virtualização utilizará diferentes tipos de comunicação.
+
+#### 21.1. Redes planejadas
+
+| Rede | Finalidade |
+|---|---|
+| Baremetal Network | Comunicação principal dos servidores |
+| Out-of-Band | Administração dos BMCs |
+| Pod Network | Comunicação dos Pods |
+| Service Network | Endereçamento dos Services |
+| Rede de storage | Comunicação com armazenamento, quando aplicável |
+| Rede das VMs | Comunicação das interfaces das máquinas virtuais |
+| Rede de Live Migration | Transferência do estado das VMs |
+| Redes dos Hosted Clusters | Comunicação dos workers e seus serviços |
+
+Essas funções não exigem necessariamente uma interface física individual para cada rede. O projeto dependerá da infraestrutura disponível e dos requisitos de isolamento e desempenho.
+
+#### 21.2. Consultar o Network Operator
+
+```bash
+oc get clusteroperator network
+```
+
+```bash
+oc describe clusteroperator network
+```
+
+#### 21.3. Consultar a configuração de rede do cluster
+
+```bash
+oc get network.config.openshift.io cluster -o yaml
+```
+
+Verifique os valores correspondentes ao planejamento:
+
+```yaml
+spec:
+  networkType: OVNKubernetes
+
+  clusterNetwork:
+    - cidr: 10.128.0.0/14
+      hostPrefix: 23
+
+  serviceNetwork:
+    - 172.30.0.0/16
+```
+
+#### 21.4. Verificar os componentes OVN-Kubernetes
+
+```bash
+oc get pods \
+  -n openshift-ovn-kubernetes \
+  -o wide
+```
+
+#### 21.5. Verificar os componentes Multus
+
+```bash
+oc get pods \
+  -n openshift-multus \
+  -o wide
+```
+
+#### 21.6. Consultar as NetworkAttachmentDefinitions existentes
+
+```bash
+oc get network-attachment-definitions -A
+```
+
+É possível que o ambiente ainda não possua redes secundárias personalizadas.
+
+Isso não representa, por si só, um problema de pré-instalação.
+
+Na Fase 3, estudaremos como utilizar esses recursos para fornecer conectividade adicional às máquinas virtuais.
+
+---
+
+### 22. Preparando uma rede dedicada para Live Migration
+
+A Red Hat recomenda fortemente uma rede Multus dedicada para Live Migration.
+
+A finalidade é reduzir o impacto da transferência do estado das VMs sobre os workloads dos usuários.
+
+#### 22.1. Cenário com rede compartilhada
+
+```mermaid
+flowchart LR
+
+    W0[worker-0]
+    W1[worker-1]
+
+    NET[Rede compartilhada]
+
+    W0 -->|Comunicação do cluster| NET
+
+    W0 -->|Tráfego das VMs| NET
+
+    W0 -->|Live Migration| NET
+
+    NET --> W1
+```
+
+Uma migração que movimenta grandes volumes de memória poderá competir pelos recursos de rede também utilizados pelas aplicações.
+
+#### 22.2. Cenário com rede de migração dedicada
+
+```mermaid
+flowchart TB
+
+    subgraph W0["worker-0"]
+        M0[Rede principal]
+        L0[Rede de migração]
+    end
+
+    subgraph W1["worker-1"]
+        M1[Rede principal]
+        L1[Rede de migração]
+    end
+
+    MAIN[Rede principal do cluster]
+
+    MIG[Rede dedicada de Live Migration]
+
+    M0 --> MAIN
+    M1 --> MAIN
+
+    L0 --> MIG
+    L1 --> MIG
+```
+
+#### 22.3. Proposta de planejamento de VLANs
+
+Como evolução do laboratório, podemos considerar a seguinte divisão:
+
+| VLAN | Rede | Finalidade |
+|---:|---|---|
+| 10 | 192.168.10.0/24 | Baremetal Network |
+| 20 | 192.168.20.0/24 | Redes externas das VMs |
+| 30 | 192.168.30.0/24 | Live Migration |
+| 40 | 192.168.40.0/24 | Storage, quando aplicável |
+| 100 | 192.168.100.0/24 | Out-of-Band |
+
+Essa divisão é uma proposta de engenharia para estudo, não uma exigência de VLANs ou endereços da Red Hat.
+
+#### 22.4. Estimativa teórica de transferência
+
+Considere uma VM com 32 GiB de memória.
+
+Em um cálculo simplificado, ignorando overheads, concorrência e páginas de memória alteradas durante a migração:
+
+| Banda efetiva | Tempo teórico para transferir 32 GiB |
+|---:|---:|
+| 1 Gbit/s | Aproximadamente 275 segundos |
+| 10 Gbit/s | Aproximadamente 27,5 segundos |
+| 25 Gbit/s | Aproximadamente 11 segundos |
+| 100 Gbit/s | Aproximadamente 2,75 segundos |
+
+Esses tempos são cálculos aritméticos de transferência de dados.
+
+Eles não representam uma previsão do tempo real de Live Migration. A operação depende também das características da VM, da atividade de memória e da infraestrutura de rede.
+
+---
+
+### 23. Etapa 15 — Validar bonds, VLANs e MTU
+
+Na aula 3, planejamos bonds utilizando duas interfaces físicas.
+
+A documentação do OpenShift 4.22 apresenta os seguintes modos suportados pelo OpenShift Virtualization:
+
+| Modo | Nome |
+|---|---|
+| 1 | `active-backup` |
+| 2 | `balance-xor` |
+| 4 | `802.3ad` |
+
+Nosso ambiente utiliza:
+
+```yaml
+link-aggregation:
+  mode: active-backup
+```
+
+#### 23.1. Topologia esperada
+
+```mermaid
+flowchart TB
+
+    subgraph HOST["Worker físico"]
+
+        BOND[bond0]
+
+        N1[eno1]
+        N2[eno2]
+
+        BOND --> N1
+        BOND --> N2
+
+    end
+
+    N1 --> S1[Switch A]
+    N2 --> S2[Switch B]
+```
+
+#### 23.2. Consultas complementares no servidor
+
+Quando houver acesso administrativo ao RHCOS, inspecione o estado das interfaces.
+
+```bash
+ip -br address
+```
+
+```bash
+ip link show
+```
+
+```bash
+ip route
+```
+
+Para consultar as informações do bond existente:
+
+```bash
+cat /proc/net/bonding/bond0
+```
+
+Procure identificar:
+
+- Modo de bonding.
+- Interface ativa.
+- Interfaces participantes.
+- Estado dos links.
+- Endereço IP esperado.
+- MTU.
+- Rota padrão.
+
+Essas consultas complementam a verificação da configuração NMState utilizada durante o provisionamento.
+
+#### 23.3. Checklist de rede física
+
+- [ ] Interfaces físicas identificadas corretamente.
+- [ ] Ambas as portas apresentam conectividade esperada.
+- [ ] Bond configurado no modo planejado.
+- [ ] MTU compatível com a infraestrutura.
+- [ ] Gateway funcional.
+- [ ] DNS funcional.
+- [ ] VLANs previstas disponíveis nos switches.
+- [ ] Caminhos redundantes validados.
+- [ ] Redes futuras de virtualização planejadas.
+- [ ] Banda suficiente para manutenção e migração.
+
+#### 23.4. Alterações posteriores à instalação
+
+A documentação do OpenShift orienta utilizar o Kubernetes NMState Operator para alterações de interfaces após o deployment.
+
+O `networkConfig` original do `install-config.yaml` não deve ser utilizado como mecanismo de administração contínua da rede dos servidores já instalados.
+
+Na Fase 3, estudaremos o gerenciamento declarativo dessas interfaces.
+
+---
+
+### 24. Etapa 16 — Preparação para SR-IOV
+
+O SR-IOV é uma tecnologia que poderá ser utilizada em determinados cenários de virtualização que demandem características específicas de acesso à rede.
+
+A documentação de preparação de Bare Metal para OpenShift Virtualization estabelece que, quando existe intenção de utilizar SR-IOV, as interfaces físicas precisam ser suportadas pelo OpenShift Container Platform.
+
+#### 24.1. Levantamento necessário
+
+Antes de planejar essa funcionalidade, registre:
+
+- Fabricante das NICs.
+- Modelo.
+- Identificador PCI.
+- Versão de firmware.
+- Velocidade das interfaces.
+- Quantidade de portas.
+- Compatibilidade com o OpenShift.
+- Finalidade de cada interface.
+
+Parte dessas informações pode ser consultada pelo inventário do BareMetalHost.
+
+```bash
+oc get bmh worker-0 \
+  -n openshift-machine-api \
+  -o json | jq '.status.hardware.nics'
+```
+
+Exemplo ilustrativo:
+
+```json
+[
+  {
+    "name": "eno1",
+    "mac": "00:11:22:33:44:31",
+    "speedGbps": 25,
+    "pciAddress": "0000:18:00.0"
+  },
+  {
+    "name": "eno2",
+    "mac": "00:11:22:33:44:32",
+    "speedGbps": 25,
+    "pciAddress": "0000:18:00.1"
+  }
+]
+```
+
+#### 24.2. Precisamos de SR-IOV para começar?
+
+Não incluiremos SR-IOV como requisito básico do nosso laboratório de virtualização.
+
+A necessidade dessa funcionalidade deverá ser determinada pelas características das aplicações e dos Hosted Clusters.
+
+Quando for necessária, precisaremos realizar uma análise específica da compatibilidade do hardware e das consequências para mobilidade das VMs, incluindo as operações de migração.
+
+---
+
+### 25. Etapa 17 — Validar o Image Registry
+
+Em instalações Bare Metal, o armazenamento do Registry merece uma validação específica.
+
+A documentação orienta configurar armazenamento persistente para o Registry após a instalação nos cenários aplicáveis.
+
+#### 25.1. Consultar o Operator
+
+```bash
+oc get clusteroperator image-registry
+```
+
+#### 25.2. Consultar a configuração
+
+```bash
+oc get configs.imageregistry.operator.openshift.io \
+  cluster \
+  -o yaml
+```
+
+Para visualizar os principais parâmetros:
+
+```bash
+oc get configs.imageregistry.operator.openshift.io \
+  cluster \
+  -o json | jq '{
+    managementState: .spec.managementState,
+    replicas: .spec.replicas,
+    storage: .spec.storage,
+    rolloutStrategy: .spec.rolloutStrategy
+  }'
+```
+
+#### 25.3. Consultar os componentes
+
+```bash
+oc get pods \
+  -n openshift-image-registry \
+  -o wide
+```
+
+```bash
+oc get pvc \
+  -n openshift-image-registry
+```
+
+A ausência de PVC pode ser esperada quando o Registry utiliza um backend diferente de armazenamento, como armazenamento de objetos.
+
+#### 25.4. Requisitos de disponibilidade
+
+Para o cenário de configuração do Registry por PVC, a documentação apresenta:
+
+| Configuração | Característica |
+|---|---|
+| RWO | Suportado com uma réplica e estratégia `Recreate` |
+| RWX | Necessário para duas ou mais réplicas com alta disponibilidade |
+| Capacidade | Pelo menos 100 GiB no procedimento documentado |
+
+A documentação também informa que configurações de Registry sobre block storage com uma única réplica não fornecem alta disponibilidade.
+
+#### 25.5. Relação com OpenShift Virtualization
+
+É importante distinguir os diferentes consumidores de storage.
+
+```mermaid
+flowchart TB
+
+    STORAGE[Infraestrutura de armazenamento]
+
+    STORAGE --> REG[Image Registry]
+
+    STORAGE --> MON[Monitoramento]
+
+    STORAGE --> DISKS[Discos das VMs]
+
+    STORAGE --> HCP[Volumes dos Hosted Control Planes]
+
+    STORAGE --> APPS[Aplicações]
+```
+
+O Registry interno possui finalidade e requisitos próprios. Seu armazenamento não deve ser confundido com os volumes utilizados como discos das máquinas virtuais.
+
+A validação do Registry integra o aceite operacional da plataforma. Sua configuração específica não deve ser tratada indiscriminadamente como pré-requisito universal de instalação do Operator de virtualização.
+
+---
+
+### 26. Etapa 18 — Validar monitoramento e alertas
+
+Antes de introduzir novas cargas, precisamos garantir que a infraestrutura atual esteja observável.
+
+#### 26.1. Consultar o Monitoring Operator
+
+```bash
+oc get clusteroperator monitoring
+```
+
+#### 26.2. Consultar os componentes
+
+```bash
+oc get pods \
+  -n openshift-monitoring \
+  -o wide
+```
+
+#### 26.3. Consultar alertas ativos
+
+No console do OpenShift:
+
+```text
+Observe → Alerting → Alerts
+```
+
+Ou, utilizando PromQL:
+
+```promql
+ALERTS{alertstate="firing"}
+```
+
+Para visualizar alertas críticos:
+
+```promql
+ALERTS{
+  alertstate="firing",
+  severity="critical"
+}
+```
+
+Avalie os alertas por contexto.
+
+Uma condição permanente de monitoramento ou uma regra informativa pode possuir comportamento esperado. O aceite deve identificar os alertas acionáveis e explicar os demais.
+
+#### 26.4. Métricas para estabelecer uma linha de base
+
+| Métrica | Objetivo |
+|---|---|
+| Utilização de CPU por node | Identificar consumo inicial |
+| Utilização de memória | Quantificar recursos ocupados |
+| Requests de CPU | Identificar capacidade comprometida |
+| Requests de memória | Planejar capacidade disponível |
+| Etcd peer RTT | Avaliar replicação |
+| Etcd WAL fsync | Avaliar persistência |
+| Reinicialização de Pods | Identificar instabilidade |
+| Saúde dos Operators | Avaliar a plataforma |
+| Saúde do OVN | Avaliar a rede |
+| Latência da API | Acompanhar impacto do crescimento |
+
+#### 26.5. Quando registrar a linha de base?
+
+Sugiro manter registros nos seguintes momentos:
+
+| Marco | Ambiente |
+|---|---|
+| T0 | OpenShift recém-instalado e estabilizado |
+| T1 | Storage e serviços de infraestrutura configurados |
+| T2 | OpenShift Virtualization instalado |
+| T3 | Primeiras máquinas virtuais executando |
+| T4 | HyperShift e MCE instalados |
+| T5 | Primeiro Hosted Cluster operacional |
+| T6 | Múltiplos Hosted Clusters executando |
+
+Essa organização permitirá avaliar o custo incremental de cada camada.
+
+---
+
+### 27. Etapa 19 — Validar os Failure Domains
+
+Na aula anterior, planejamos a distribuição física dos servidores.
+
+Agora precisamos confirmar se a implementação corresponde ao projeto.
+
+#### 27.1. Consultar os labels de topologia
+
+```bash
+oc get nodes \
+  -L topology.kubernetes.io/region \
+  -L topology.kubernetes.io/zone
+```
+
+#### 27.2. Identificar equipamentos sem zona
+
+```bash
+oc get nodes -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.labels["topology.kubernetes.io/zone"] == null
+    )
+  | .metadata.name
+'
+```
+
+#### 27.3. Consultar a quantidade de nodes por zona
+
+```bash
+oc get nodes -o json | jq '
+  [
+    .items[]
+    | (.metadata.labels["topology.kubernetes.io/zone"]
+      // "SEM-ZONA")
+  ]
+  | group_by(.)
+  | map({
+      zone: .[0],
+      nodes: length
+    })
+'
+```
+
+Resultado esperado:
+
+```json
+[
+  {
+    "zone": "rack-a",
+    "nodes": 4
+  },
+  {
+    "zone": "rack-b",
+    "nodes": 4
+  },
+  {
+    "zone": "rack-c",
+    "nodes": 4
+  }
+]
+```
+
+#### 27.4. Validar a correspondência física
+
+| Rack | Masters | Infra | Virtualização |
+|---|---:|---:|---:|
+| rack-a | 1 | 1 | 2 |
+| rack-b | 1 | 1 | 2 |
+| rack-c | 1 | 1 | 2 |
+
+Essa distribuição permitirá utilizar os labels de zona posteriormente no agendamento dos Hosted Control Planes.
+
+A documentação específica do HyperShift orienta o uso de `topology.kubernetes.io/zone` para a distribuição de componentes de control planes altamente disponíveis.
+
+---
+
+### 28. Etapa 20 — Simular a capacidade após a perda de um rack
+
+Vamos consolidar o dimensionamento físico e os requisitos de virtualização.
+
+#### 28.1. Capacidade instalada
+
+| Recurso | Por worker | Total |
+|---|---:|---:|
+| Workers | 1 | 6 |
+| CPU física no exemplo | 64 | 384 |
+| Memória | 512 GiB | 3.072 GiB |
+
+#### 28.2. Capacidade após falhas
+
+| Cenário | Workers | CPU bruta | Memória bruta |
+|---|---:|---:|---:|
+| Normal | 6 | 384 | 3.072 GiB |
+| Perda de um worker | 5 | 320 | 2.560 GiB |
+| Perda de um rack | 4 | 256 | 2.048 GiB |
+| Perda de rack e manutenção adicional | 3 | 192 | 1.536 GiB |
+
+#### 28.3. Considerando dez Hosted Clusters
+
+Utilizaremos o exemplo anterior:
+
+```text
+10 Hosted Clusters
+3 workers virtuais por cluster
+8 vCPUs por worker virtual
+32 GiB por worker virtual
+```
+
+Demanda estimada das VMs:
+
+```text
+30 VMs
+240 vCPUs configuradas
+970,65 GiB de memória incluindo overhead estimado
+```
+
+#### 28.4. Comparação de ocupação bruta de memória
+
+| Cenário | Capacidade | Demanda das VMs | Ocupação |
+|---|---:|---:|---:|
+| Normal | 3.072 GiB | 970,65 GiB | 31,60% |
+| Perda de um servidor | 2.560 GiB | 970,65 GiB | 37,92% |
+| Perda de um rack | 2.048 GiB | 970,65 GiB | 47,40% |
+| Perda de rack e outro worker | 1.536 GiB | 970,65 GiB | 63,19% |
+
+```mermaid
+xychart-beta
+    title "Memória física e demanda estimada das VMs"
+    x-axis ["Normal", "1 worker", "1 rack", "1 rack + 1 worker"]
+    y-axis "Memória GiB" 0 --> 3200
+    bar [3072, 2560, 2048, 1536]
+    line [971, 971, 971, 971]
+```
+
+Esses cálculos indicam que existe margem bruta de memória no exemplo.
+
+Entretanto, a análise de CPU apresenta uma situação diferente.
+
+Se todas as VMs utilizassem CPU dedicada, as 240 vCPUs representariam uma demanda muito próxima dos 256 cores físicos restantes após a perda de um rack.
+
+Ainda seria necessário considerar o consumo da plataforma, os recursos efetivamente alocáveis e a distribuição dos processos.
+
+Isso demonstra por que o dimensionamento precisa avaliar várias dimensões simultaneamente.
+
+#### 28.5. O que ainda falta validar?
+
+- Recursos alocáveis reais.
+- Requests dos componentes existentes.
+- Overhead real das VMs.
+- Demanda efetiva de CPU.
+- Compatibilidade entre processadores.
+- Restrições de agendamento.
+- Capacidade de storage.
+- Desempenho da rede.
+- Consumo dos Hosted Control Planes.
+- Distribuição dos workloads.
+
+**A disponibilidade de memória isoladamente não permite aprovar o ambiente para produção.**
+
+---
+
+### 29. Etapa 21 — Definir a separação de funções dos servidores
+
+A documentação de planejamento dos Hosted Control Planes e do OpenShift Virtualization permite que pensemos antecipadamente em quais servidores deverão hospedar cada tipo de carga.
+
+Para nosso projeto, adotaremos inicialmente a seguinte estratégia.
+
+| Grupo | Responsabilidade planejada |
+|---|---|
+| Masters | Control plane do Management Cluster |
+| Infra nodes | Serviços de infraestrutura e futuros Hosted Control Planes |
+| Workers | Execução das VMs dos Hosted Clusters |
+| Storage nodes, se aplicável | Serviços da solução de armazenamento |
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster"]
+
+        subgraph MASTERS["Masters"]
+            API[Kubernetes API]
+            ETCD[Etcd]
+            CTRL[Controllers]
+        end
+
+        subgraph INFRA["Infra nodes"]
+            ROUTERS[Ingress]
+            MON[Monitoramento]
+            HCP[Hosted Control Planes]
+        end
+
+        subgraph WORKERS["Virtualization workers"]
+            VM1[VM Hosted Cluster A]
+            VM2[VM Hosted Cluster B]
+            VM3[VM Hosted Cluster C]
+        end
+
+    end
+
+    MASTERS --> INFRA
+    MASTERS --> WORKERS
+```
+
+O diagrama representa uma proposta de distribuição futura.
+
+A colocação efetiva dependerá da configuração dos respectivos Operators, requisitos de capacidade, labels, selectors, afinidades e tolerations.
+
+Não aplicaremos taints de isolamento indiscriminadamente nesta fase. Primeiro precisamos compreender as regras de placement do OpenShift Virtualization e dos componentes do HyperShift.
+
+---
+
+### 30. O que pode ser validado antes e depois da instalação do OpenShift Virtualization?
+
+Essa distinção evita que consideremos como homologadas funcionalidades que ainda não foram efetivamente testadas.
+
+| Item | Antes da instalação | Após a instalação |
+|---|---|---|
+| Saúde do OpenShift | ✅ | ✅ |
+| Saúde dos BareMetalHosts | ✅ | ✅ |
+| Topologia HA | ✅ | ✅ |
+| Compatibilidade de CPU | ✅ Inventário | ✅ Teste funcional |
+| Extensões de virtualização | ✅ Inspeção | ✅ Execução de VM |
+| Capacidade de memória | ✅ Estimativa | ✅ Medição real |
+| StorageClass | ✅ Configuração | ✅ Uso por discos virtuais |
+| Suporte RWX | ✅ Verificação do backend | ✅ Teste de migração |
+| VolumeSnapshotClass | ✅ Existência | ✅ Snapshot e recuperação |
+| Rede Multus | ✅ Infraestrutura | ✅ Conectividade das VMs |
+| Bonds e VLANs | ✅ | ✅ |
+| Live Migration | Planejamento | ✅ Teste real |
+| Eviction de VMs | Planejamento | ✅ Teste real |
+| Importação de imagens | Planejamento | ✅ Teste real |
+| Boot Sources | Planejamento | ✅ Validação |
+| Hosted Clusters | Planejamento | Fase 4 |
+
+---
+
+### 31. Cenários de reprovação do ambiente
+
+Vamos analisar situações em que o OpenShift pode estar aparentemente saudável, mas ainda não estar pronto para o objetivo do projeto.
+
+#### 31.1. Cenário 1 — CPU sem virtualização habilitada
+
+```text
+Cluster Operators: Healthy
+Nodes: Ready
+BareMetalHosts: OK
+Extensões VT-x ou AMD-V: Desabilitadas
+```
+
+**Resultado do aceite:** reprovado para utilização daqueles servidores como hosts de virtualização.
+
+Ação necessária:
+
+- Verificar o suporte do processador.
+- Verificar o firmware.
+- Habilitar os recursos necessários conforme o hardware.
+- Revalidar o servidor após a manutenção.
+
+---
+
+#### 31.2. Cenário 2 — StorageClass sem suporte a RWX
+
+```text
+OpenShift: Healthy
+StorageClass: disponível
+Provisionamento de PVC: funcional
+RWX: indisponível
+```
+
+**Resultado do aceite:** pendência para a arquitetura de Live Migration planejada.
+
+O armazenamento poderá atender a outros tipos de workloads, mas não satisfaz o requisito de storage compartilhado da Live Migration estudada nesta aula.
+
+---
+
+#### 31.3. Cenário 3 — MachineConfigPool degradado
+
+```text
+NAME     UPDATED   UPDATING   DEGRADED
+worker   False     False      True
+```
+
+**Resultado do aceite:** reprovado segundo os critérios operacionais do projeto.
+
+Precisamos corrigir a configuração dos servidores antes de introduzir componentes adicionais.
+
+---
+
+#### 31.4. Cenário 4 — Hardware heterogêneo
+
+```text
+worker-0: CPU geração A
+worker-1: CPU geração A
+worker-2: CPU geração B
+worker-3: CPU geração B
+```
+
+**Resultado do aceite:** condicionado à estratégia de compatibilidade de CPU e aos testes de mobilidade.
+
+A heterogeneidade não representa automaticamente uma proibição de instalação do OpenShift Virtualization.
+
+Entretanto, pode reduzir o conjunto de destinos elegíveis para Live Migration.
+
+---
+
+#### 31.5. Cenário 5 — Cluster sem capacidade para manutenção
+
+```text
+Memória alocável:       2.800 GiB
+Requests existentes:    2.650 GiB
+Capacidade restante:      150 GiB
+Maior worker a evacuar:   450 GiB
+```
+
+O ambiente não possui margem suficiente para absorver a demanda solicitada daquele servidor no cenário apresentado.
+
+**Resultado do aceite:** reprovado para a estratégia de manutenção sem interrupção planejada.
+
+Será necessário revisar a capacidade, distribuição ou demanda antes da homologação.
+
+---
+
+#### 31.6. Cenário 6 — BMC indisponível com Node operacional
+
+```text
+Node: Ready
+Machine: Running
+BareMetalHost: registration error
+```
+
+**Resultado do aceite:** pendência de gerenciamento físico.
+
+O equipamento poderá continuar executando workloads, mas sua recuperação e manutenção remota estarão comprometidas.
+
+Essa situação deverá ser resolvida antes de considerá-lo plenamente operacional para nosso projeto.
+
+---
+
+### 32. Checklist final de aceite do Management Cluster
+
+Esta seção consolida os critérios que utilizaremos para encerrar a Fase 2.
+
+Os itens combinam requisitos oficiais e critérios operacionais propostos para a arquitetura do laboratório.
+
+#### 32.1. OpenShift Container Platform
+
+- [ ] OpenShift Container Platform 4.22 instalado.
+- [ ] Release e digest identificados.
+- [ ] Instalação concluída.
+- [ ] API acessível.
+- [ ] Console web acessível.
+- [ ] Autenticação funcional.
+- [ ] ClusterVersion disponível.
+- [ ] Cluster Operators estabilizados.
+- [ ] Alertas críticos investigados.
+- [ ] Monitoramento operacional.
+
+#### 32.2. Control plane
+
+- [ ] Três masters instalados.
+- [ ] `controlPlaneTopology: HighlyAvailable`.
+- [ ] Topologia de infraestrutura conferida.
+- [ ] Masters em `Ready`.
+- [ ] Etcd saudável.
+- [ ] Membros distribuídos entre racks.
+- [ ] Latência de replicação validada.
+- [ ] P99 de fsync validado.
+- [ ] Backup do etcd disponível.
+
+#### 32.3. Machine API e Bare Metal
+
+- [ ] Cluster Baremetal Operator disponível.
+- [ ] Machine API operacional.
+- [ ] Metal3 operacional.
+- [ ] BareMetalHosts identificados.
+- [ ] BMCs acessíveis.
+- [ ] Credenciais válidas.
+- [ ] Machines operacionais.
+- [ ] Associações entre Machine e Node conferidas.
+- [ ] MachineSets com quantidade esperada.
+- [ ] Ausência de provisionamentos incompletos.
+- [ ] Procedimento de expansão conhecido.
+- [ ] Procedimento de substituição conhecido.
+
+#### 32.4. Sistema operacional
+
+- [ ] RHCOS operacional.
+- [ ] MachineConfigPools atualizados.
+- [ ] Nenhum pool degradado.
+- [ ] Nenhum node com pressão de memória.
+- [ ] Nenhum node com pressão de disco.
+- [ ] Nenhum node com pressão de processos.
+- [ ] Sincronização de horário disponível.
+- [ ] Configurações de rede coerentes.
+
+#### 32.5. Hardware de virtualização
+
+- [ ] Processadores suportados pelo RHEL 9.
+- [ ] Arquitetura compatível.
+- [ ] Intel VT-x ou AMD-V habilitado.
+- [ ] NX habilitado.
+- [ ] Disponibilidade de KVM investigada.
+- [ ] Modelos de CPU inventariados.
+- [ ] Compatibilidade para Live Migration avaliada.
+- [ ] Firmware dos servidores inventariado.
+- [ ] Capacidade de CPU e memória dimensionada.
+- [ ] Overhead de virtualização considerado.
+
+#### 32.6. Armazenamento
+
+- [ ] Solução de armazenamento suportada.
+- [ ] Provisionamento persistente disponível.
+- [ ] StorageClass padrão definida.
+- [ ] Estratégia de `virt-default` planejada.
+- [ ] RWX disponível para a arquitetura de migração.
+- [ ] VolumeSnapshotClass verificada quando aplicável.
+- [ ] Capacidade para discos das VMs dimensionada.
+- [ ] Latência e desempenho avaliados.
+- [ ] Disponibilidade durante falhas considerada.
+- [ ] Storage do Image Registry planejado e configurado conforme utilização.
+
+#### 32.7. Rede
+
+- [ ] Network Operator saudável.
+- [ ] OVN-Kubernetes operacional.
+- [ ] Multus operacional.
+- [ ] IPs estáticos conferidos.
+- [ ] Bonds configurados.
+- [ ] Redundância de interfaces validada.
+- [ ] VLANs planejadas.
+- [ ] MTU coerente.
+- [ ] DNS direto e reverso funcional.
+- [ ] API VIP operacional.
+- [ ] Ingress VIP operacional.
+- [ ] Rede de gerenciamento Out-of-Band operacional.
+- [ ] Rede dedicada de Live Migration planejada.
+- [ ] Interfaces adicionais inventariadas.
+- [ ] Compatibilidade de SR-IOV verificada, se necessário.
+
+#### 32.8. Alta disponibilidade e capacidade
+
+- [ ] Failure Domains documentados.
+- [ ] Labels de topologia conferidos.
+- [ ] Correspondência entre topologia física e lógica.
+- [ ] Capacidade após perda de um servidor calculada.
+- [ ] Capacidade após perda de um rack calculada.
+- [ ] Reserva para Live Migration dimensionada.
+- [ ] Recursos alocáveis avaliados.
+- [ ] Requests existentes registrados.
+- [ ] Linha de base de desempenho documentada.
+- [ ] Dependências compartilhadas identificadas.
+
+---
+
+### 33. Modelo de relatório de aceite
+
+Ao finalizar a instalação de um Management Cluster em produção, sugiro registrar o resultado utilizando uma matriz semelhante à apresentada abaixo.
+
+Os valores estão propositalmente pendentes, pois representam um modelo a ser preenchido após as verificações reais.
+
+| Categoria | Critério | Resultado |
+|---|---|---|
+| OpenShift | Versão e instalação | ⬜ Pendente |
+| Operators | Saúde e estabilidade | ⬜ Pendente |
+| Control plane | Topologia HA | ⬜ Pendente |
+| Etcd | Quórum e desempenho | ⬜ Pendente |
+| Bare Metal | Gerenciamento físico | ⬜ Pendente |
+| Machine API | Reconciliação das Machines | ⬜ Pendente |
+| MCO | Configurações aplicadas | ⬜ Pendente |
+| CPU | Virtualização e NX | ⬜ Pendente |
+| Memória | Capacidade e reservas | ⬜ Pendente |
+| Storage | Classes e disponibilidade | ⬜ Pendente |
+| Snapshots | Compatibilidade CSI | ⬜ Pendente |
+| Networking | Conectividade e redundância | ⬜ Pendente |
+| Live Migration | Pré-requisitos | ⬜ Pendente |
+| Failure Domains | Distribuição física | ⬜ Pendente |
+| Monitoramento | Alertas e métricas | ⬜ Pendente |
+| Recuperação | Backup e procedimentos | ⬜ Pendente |
+
+#### 33.1. Classificação proposta
+
+| Resultado | Significado |
+|---|---|
+| 🟢 Aprovado | Critério verificado e atendido |
+| 🟡 Aprovado com ressalvas | Existe uma limitação conhecida e avaliada |
+| 🔴 Reprovado | Existe um impedimento para o objetivo planejado |
+| ⬜ Pendente | Validação ainda não executada |
+| ⚪ Não aplicável | Funcionalidade fora do escopo atual |
+
+O resultado geral deverá distinguir a autorização para instalar o OpenShift Virtualization da autorização para receber workloads de produção.
+
+---
+
+### 34. O que aprendemos durante a Fase 2?
+
+Ao longo das onze aulas, construímos o conhecimento necessário para compreender a camada física e operacional do Management Cluster.
+
+| Aula | Conhecimento desenvolvido |
+|---|---|
+| 01 | Requisitos físicos e dimensionamento |
+| 02 | Arquitetura e funcionamento da instalação IPI Bare Metal |
+| 03 | Provisioning Network, Baremetal Network, bonds, VLANs e MTU |
+| 04 | DNS, DHCP, VIPs e Load Balancing |
+| 05 | Construção do install-config.yaml |
+| 06 | Preparação do provisioner e execução da instalação |
+| 07 | BMO, Ironic, BareMetalHost e Machine API |
+| 08 | Expansão, remoção e substituição de servidores |
+| 09 | Failure Domains e alta disponibilidade |
+| 10 | Troubleshooting da instalação e do provisionamento |
+| 11 | Validação pós-instalação e preparação para virtualização |
+
+A arquitetura física estudada pode ser resumida pelo seguinte diagrama.
+
+```mermaid
+flowchart TB
+
+    subgraph PHYSICAL["Infraestrutura física"]
+
+        POWER[Energia redundante]
+
+        NETWORK[Redes e switches]
+
+        STORAGE[Armazenamento]
+
+        BMC[BMC e Redfish]
+
+        SERVERS[Servidores Bare Metal]
+
+        POWER --> SERVERS
+        NETWORK --> SERVERS
+        STORAGE --> SERVERS
+        BMC --> SERVERS
+
+    end
+
+    subgraph OCP["Management Cluster — OpenShift 4.22"]
+
+        RHCOS[RHCOS]
+
+        CP[Control Plane e etcd]
+
+        METAL[Metal3 e Machine API]
+
+        COMPUTE[Workers físicos]
+
+        INFRA[Infra nodes]
+
+        RHCOS --> CP
+        RHCOS --> COMPUTE
+        RHCOS --> INFRA
+
+        CP --> METAL
+
+    end
+
+    SERVERS --> RHCOS
+
+    METAL --> BMC
+
+    subgraph NEXT["Próximas fases"]
+
+        VIRT[OpenShift Virtualization]
+
+        HCP[Hosted Control Planes]
+
+        VMS[Workers virtualizados]
+
+        VIRT --> VMS
+
+        HCP --> VMS
+
+    end
+
+    COMPUTE --> VIRT
+    INFRA --> HCP
+
+    style PHYSICAL fill:#eeeeee
+    style OCP fill:#dbeafe
+    style NEXT fill:#d8f3dc
+```
+
+---
+
+### 35. Encerramento da Fase 2
+
+Com esta aula, concluímos o conteúdo programático da **Fase 2 — Bare Metal e instalação do Management Cluster**.
+
+Isso representa a conclusão do bloco de estudos teóricos e operacionais. A comprovação de autonomia prática dependerá da execução dos procedimentos e testes em um ambiente real ou de laboratório.
+
+A partir deste ponto, podemos iniciar a **Fase 3 — OpenShift Virtualization**.
+
+Nessa próxima fase, estudaremos como o Management Cluster utiliza os recursos físicos dos servidores para executar máquinas virtuais, incluindo a arquitetura do KubeVirt, o HyperConverged Operator, os componentes de execução, armazenamento, networking, scheduling e Live Migration.
+
+O primeiro objetivo será compreender internamente a arquitetura da plataforma antes de instalar qualquer Operator.
+
+[Próxima fase — OpenShift Virtualization](fase-03-openshift-virtualization.md)
+
+[↑ Voltar ao índice da Fase 2](#indice)
+
+---
+
+### Referências oficiais consultadas
+
+#### Red Hat OpenShift Container Platform 4.22 — Validação pós-instalação
+
+- [Validate cluster health after installation](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/validate-validate_cluster_health_after_installation_intro)
+- [Check machine config pool status](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/discover-checking_mco_status)
+- [Key performance metrics](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-observability_key_performance_metrics)
+
+#### Red Hat OpenShift Container Platform 4.22 — Requisitos Bare Metal para virtualização
+
+- [Bare-metal cluster installation requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_verify_bare_metal_ipi_prerequisites)
+- [High availability requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_ha_prepare_to_install_on_bare_metal)
+- [SR-IOV requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_sr_iov_prepare_to_install_on_bare_metal)
+- [Configuring host network interfaces for dual-port NIC](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-configuring_host_dual_network_interfaces_in_the_install_config_yaml_file_install_a_bare_metal_ipi_cluster)
+
+#### Red Hat OpenShift Container Platform 4.22 — Gerenciamento de hardware
+
+- [Cluster Baremetal Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-cluster_bare_metal_operator_capability)
+- [Bare Metal Operator architecture](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-bmo_bare_metal_operator_architecture_configure_bare_metal_post_installation)
+- [The BareMetalHost status](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-the_baremetalhost_status)
+- [Machine API overview](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-machine_api_overview)
+- [Machine phases](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-machine_about_phases)
+
+#### Red Hat OpenShift Container Platform 4.22 — Etcd e disponibilidade
+
+- [Validate the hardware for etcd](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-etcd_verify_hardware)
+- [Cluster latency requirements for etcd](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-recommended_cluster_latency_etcd_2)
+- [How etcd peer round-trip time affects performance](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/observe-etcd_peer_round_trip)
+- [Label management cluster nodes — Hosted Control Planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_labels_taints)
+
+#### Red Hat OpenShift Container Platform 4.22 — Image Registry
+
+- [Configure registry storage for bare metal and other manual installations](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-registry_configuring_storage_baremetal_generic)
+- [Configure block registry storage for bare metal](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-installation_registry_storage_block_recreate_rollout_bare_metal_3)
+
+#### Red Hat OpenShift Virtualization 4.22 — Hardware e dimensionamento
+
+- [Cluster CPU requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cpu_requirements)
+- [Physical resource overhead requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cluster_resource_requirements)
+
+#### Red Hat OpenShift Virtualization 4.22 — Armazenamento e mobilidade
+
+- [Storage requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_storage_requirements)
+- [Configure the default and virt-default storage classes](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_configuring_default_and_virt_default_storage_class)
+- [Live migration requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_live_migration_requirements)
