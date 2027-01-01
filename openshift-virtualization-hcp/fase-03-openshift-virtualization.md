@@ -5217,3 +5217,2321 @@ Na próxima aula, acompanharemos o ciclo de vida completo de uma máquina virtua
 
 ---
 
+<a name="aula-03"></a>
+
+## Aula 03 — Ciclo de vida e administração de máquinas virtuais
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**  
+**Versão de referência — OpenShift Virtualization 4.22 / OpenShift Container Platform 4.22**
+
+---
+
+## 1. Objetivo da aula
+
+Na aula anterior, instalamos o OpenShift Virtualization e estudamos a configuração inicial do HyperConverged Operator (HCO).
+
+Agora precisamos compreender o que acontece quando uma máquina virtual é criada, iniciada, interrompida ou reiniciada dentro do OpenShift.
+
+Esse conhecimento será particularmente importante quando começarmos a trabalhar com Hosted Control Planes, pois os workers dos nossos Hosted Clusters serão máquinas virtuais executadas no Management Cluster.
+
+Ao final desta aula, você deverá ser capaz de:
+
+- Diferenciar `VirtualMachine` de `VirtualMachineInstance`.
+- Compreender como uma VM é executada dentro de um Pod.
+- Identificar os componentes responsáveis pelo ciclo de vida de uma VM.
+- Administrar máquinas virtuais utilizando `oc` e `virtctl`.
+- Compreender as estratégias de execução.
+- Identificar em qual etapa do provisionamento uma VM apresenta problemas.
+- Relacionar os recursos de virtualização aos futuros workers dos Hosted Clusters.
+
+Não aprofundaremos ainda as configurações de storage, networking, scheduling e Live Migration. Esses assuntos serão tratados nas próximas aulas.
+
+---
+
+## 2. Mudança de paradigma em relação ao VMware
+
+Como você já possui experiência com OpenShift instalado sobre VMware vSphere, vale começar estabelecendo algumas correspondências conceituais.
+
+| VMware vSphere | OpenShift Virtualization |
+|---|---|
+| vCenter | API do OpenShift e componentes de gerenciamento do KubeVirt |
+| ESXi Host | Node físico do OpenShift habilitado para virtualização |
+| Configuração da VM | `VirtualMachine` |
+| Instância da VM ligada | `VirtualMachineInstance` |
+| Processo de execução da VM | QEMU/KVM no contexto do `virt-launcher` |
+| Datastore | Infraestrutura de armazenamento disponibilizada por StorageClasses |
+| Disco virtual | Volume associado à VM, frequentemente provisionado por PVC |
+| VM Hardware Configuration | `spec.template.spec.domain` |
+| Power On / Power Off | `virtctl start` / `virtctl stop` |
+| VM Console | `virtctl console` ou console gráfico |
+| vMotion | Live Migration |
+
+Essas correspondências são didáticas. Os mecanismos internos e as garantias operacionais são diferentes entre as plataformas.
+
+A principal mudança é que, no OpenShift Virtualization, a administração de máquinas virtuais segue o modelo declarativo do Kubernetes.
+
+Você possui:
+
+- Recursos que representam a configuração desejada.
+- Controllers que reconciliam essa configuração.
+- Recursos que representam a execução atual.
+- Pods responsáveis por hospedar a execução das VMs.
+- Eventos, condições e métricas que permitem acompanhar o processo.
+
+Isso significa que boa parte da experiência que você já possui com troubleshooting de Kubernetes será aproveitada diretamente na administração da virtualização.
+
+---
+
+## 3. Os três principais recursos do ciclo de vida
+
+Para administrar OpenShift Virtualization, é fundamental compreender a relação entre três elementos.
+
+| Recurso | Abreviação | Responsabilidade |
+|---|---|---|
+| VirtualMachine | VM | Armazenar a configuração e controlar o estado desejado da máquina virtual |
+| VirtualMachineInstance | VMI | Representar uma instância de execução da máquina virtual |
+| virt-launcher | Pod | Hospedar o ambiente de execução da máquina virtual |
+
+A relação pode ser representada da seguinte maneira.
+
+```mermaid
+flowchart TD
+    VM["VirtualMachine<br/>Configuração e estado desejado"]
+    VMI["VirtualMachineInstance<br/>Instância de execução"]
+    POD["Pod virt-launcher<br/>Ambiente de execução"]
+    LIBVIRT["libvirt"]
+    QEMU["QEMU"]
+    KVM["KVM / Kernel Linux"]
+    HW["Servidor físico Bare Metal"]
+
+    VM --> VMI
+    VMI --> POD
+    POD --> LIBVIRT
+    LIBVIRT --> QEMU
+    QEMU --> KVM
+    KVM --> HW
+```
+
+Essa hierarquia será uma das principais referências durante o troubleshooting.
+
+Quando uma máquina virtual apresentar problemas, precisamos identificar se a falha está:
+
+1. Na configuração da VM.
+2. Na criação ou execução da VMI.
+3. No agendamento ou inicialização do `virt-launcher`.
+4. No ambiente de virtualização do servidor físico.
+5. No sistema operacional executado dentro da VM.
+
+---
+
+## 4. VirtualMachine — VM
+
+A `VirtualMachine` é o recurso que representa a definição persistente de uma máquina virtual no OpenShift.
+
+Ela pertence ao seguinte API Group.
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+```
+
+Nesse recurso são definidas características como:
+
+- Nome e namespace.
+- Estratégia de execução.
+- CPU e memória.
+- Discos e volumes.
+- Interfaces de rede.
+- Configurações de hardware virtual.
+- Preferências de sistema operacional.
+- Restrições de scheduling.
+
+Uma VM pode existir mesmo estando desligada.
+
+Essa característica é fundamental para compreender a diferença entre VM e VMI.
+
+### 4.1. Estrutura de uma VirtualMachine
+
+Considere o seguinte exemplo baseado no procedimento oficial de criação de uma VM RHEL 9 utilizando um ContainerDisk.
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-rhel-9
+  namespace: virt-lab
+spec:
+  instancetype:
+    name: u1.small
+
+  preference:
+    name: rhel.9
+
+  runStrategy: Always
+
+  template:
+    spec:
+      domain:
+        devices: {}
+        resources: {}
+
+      terminationGracePeriodSeconds: 180
+
+      volumes:
+        - name: vm-rhel-9-containerdisk-0
+          containerDisk:
+            image: registry.redhat.io/rhel9/rhel-guest-image:9.5
+```
+
+O exemplo foi adaptado para o namespace do nosso laboratório.
+
+### 4.2. Entendendo os principais campos
+
+#### `metadata.name`
+
+```yaml
+metadata:
+  name: vm-rhel-9
+```
+
+Identifica a máquina virtual dentro do namespace.
+
+#### `spec.instancetype`
+
+```yaml
+instancetype:
+  name: u1.small
+```
+
+Define um perfil de dimensionamento da máquina virtual.
+
+Os InstanceTypes permitem padronizar características de hardware virtual, evitando que seja necessário declarar individualmente todos os recursos em cada VM.
+
+Podemos consultar os perfis disponíveis no cluster.
+
+```bash
+oc get virtualmachineclusterinstancetypes
+```
+
+Para consultar um perfil específico:
+
+```bash
+oc get virtualmachineclusterinstancetype u1.small -o yaml
+```
+
+Isso permite verificar quais recursos estão associados ao perfil antes de utilizá-lo.
+
+#### `spec.preference`
+
+```yaml
+preference:
+  name: rhel.9
+```
+
+Define preferências relacionadas ao sistema operacional convidado.
+
+O OpenShift Virtualization disponibiliza preferências comuns para diferentes sistemas operacionais.
+
+Para consultá-las:
+
+```bash
+oc get virtualmachineclusterpreferences
+```
+
+Para examinar a preferência utilizada no exemplo:
+
+```bash
+oc get virtualmachineclusterpreference rhel.9 -o yaml
+```
+
+Neste momento, é suficiente entender a separação entre os dois recursos.
+
+| Recurso | Finalidade |
+|---|---|
+| InstanceType | Dimensionamento dos recursos da VM |
+| Preference | Preferências de configuração do sistema operacional convidado |
+
+Não precisamos estudar agora a criação de perfis personalizados para cada família de sistema operacional.
+
+#### `spec.runStrategy`
+
+```yaml
+runStrategy: Always
+```
+
+Determina como o OpenShift Virtualization deve administrar o estado de execução da VM.
+
+Estudaremos esse campo em detalhes na seção 8.
+
+#### `spec.template`
+
+```yaml
+template:
+  spec:
+```
+
+Contém a configuração utilizada para criar a instância de execução da máquina virtual.
+
+Compare com a estrutura de um Deployment que você já conhece.
+
+| Deployment | VirtualMachine |
+|---|---|
+| `spec.template` | `spec.template` |
+| Template utilizado para criar Pods | Template utilizado para criar VMIs |
+| Pod | VirtualMachineInstance |
+
+A analogia ajuda a compreender o processo de reconciliação, embora os controllers e o ciclo de vida sejam diferentes.
+
+#### `spec.template.spec.domain`
+
+```yaml
+domain:
+  devices: {}
+  resources: {}
+```
+
+Representa configurações do domínio de virtualização, incluindo recursos computacionais e dispositivos virtuais.
+
+Neste exemplo, parte dessas configurações será determinada pelo InstanceType e pela Preference.
+
+#### `spec.template.spec.volumes`
+
+```yaml
+volumes:
+  - name: vm-rhel-9-containerdisk-0
+    containerDisk:
+      image: registry.redhat.io/rhel9/rhel-guest-image:9.5
+```
+
+Determina a origem do disco utilizado pela máquina virtual.
+
+O procedimento oficial utiliza uma imagem de disco disponibilizada em um registry de containers.
+
+> **Importante para o laboratório:** utilizaremos esse método para estudar o ciclo de vida da VM sem introduzir ainda toda a complexidade do provisionamento de discos persistentes. Esse exemplo não representa o modelo de armazenamento que adotaremos para os workers dos Hosted Clusters.
+
+---
+
+## 5. VirtualMachineInstance — VMI
+
+A `VirtualMachineInstance` representa uma instância de execução de uma máquina virtual.
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachineInstance
+```
+
+Enquanto a VM representa a configuração armazenada, a VMI representa a instância que está sendo inicializada ou executada.
+
+Uma mesma VM pode possuir diferentes VMIs ao longo de sua existência.
+
+### 5.1. Relação entre VM e VMI
+
+Considere uma máquina virtual chamada `vm-app-01`.
+
+Quando ela está desligada, temos a seguinte situação.
+
+```mermaid
+flowchart TD
+    VM["VirtualMachine<br/>vm-app-01<br/>Stopped"]
+
+    VM -.-> VMI["VMI inexistente"]
+    VMI -.-> POD["virt-launcher inexistente"]
+
+    style VM fill:#dbeafe,stroke:#2563eb,color:#000
+    style VMI fill:#eeeeee,stroke:#999999,color:#555
+    style POD fill:#eeeeee,stroke:#999999,color:#555
+```
+
+Quando solicitamos sua inicialização, uma VMI é criada e o ambiente de execução é provisionado.
+
+```mermaid
+flowchart TD
+    VM["VirtualMachine<br/>vm-app-01"]
+    VMI["VirtualMachineInstance<br/>vm-app-01"]
+    POD["Pod<br/>virt-launcher-vm-app-01-xxxxx"]
+
+    VM --> VMI
+    VMI --> POD
+
+    style VM fill:#dbeafe,stroke:#2563eb,color:#000
+    style VMI fill:#dcfce7,stroke:#16a34a,color:#000
+    style POD fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+Quando a máquina virtual é desligada e permanece nesse estado, a configuração da VM continua existindo, enquanto a instância de execução e seu Pod são encerrados.
+
+### 5.2. Comparação entre VM e VMI
+
+| Característica | VirtualMachine | VirtualMachineInstance |
+|---|---|---|
+| Representa a configuração da VM | Sim | Representa a configuração da instância |
+| Pode existir com a VM desligada | Sim | Normalmente não |
+| Possui estratégia de execução | Sim | Não controla a estratégia da VM |
+| Representa uma execução específica | Não | Sim |
+| Permite identificar o servidor de execução | Indiretamente | Sim |
+| Possui informações da execução atual | Resumidas | Detalhadas |
+| É normalmente administrada pelo usuário | Sim | Normalmente pelos controllers |
+
+### 5.3. Consultando as VMIs
+
+Para listar todas as instâncias existentes no cluster:
+
+```bash
+oc get vmi -A
+```
+
+Para consultar um namespace específico:
+
+```bash
+oc get vmi -n virt-lab
+```
+
+Para visualizar informações adicionais:
+
+```bash
+oc get vmi -n virt-lab -o wide
+```
+
+Exemplo ilustrativo de saída:
+
+```text
+NAME        AGE   PHASE     IP            NODENAME   READY
+vm-rhel-9   12m   Running   10.128.4.25   worker-2   True
+```
+
+Essa consulta responde rapidamente a perguntas importantes.
+
+- A instância foi criada?
+- Está em execução?
+- Em qual servidor físico foi agendada?
+- Possui endereço IP?
+- Está pronta segundo as condições de virtualização?
+
+Para uma análise mais detalhada:
+
+```bash
+oc describe vmi vm-rhel-9 -n virt-lab
+```
+
+Ou:
+
+```bash
+oc get vmi vm-rhel-9 -n virt-lab -o yaml
+```
+
+Os campos que normalmente merecem atenção são:
+
+```yaml
+metadata:
+  uid:
+  ownerReferences:
+
+spec:
+  domain:
+  networks:
+  volumes:
+
+status:
+  phase:
+  nodeName:
+  interfaces:
+  conditions:
+```
+
+### 5.4. Uma VMI pode existir sem uma VM?
+
+Sim.
+
+A documentação do OpenShift Virtualization 4.22 permite a criação de VMIs independentes, chamadas de **Standalone VMIs**.
+
+Nesse cenário, a VMI é criada diretamente, sem uma `VirtualMachine` controlando seu ciclo de vida.
+
+```mermaid
+flowchart LR
+    subgraph A["Modelo administrado"]
+        VM1["VirtualMachine"] --> VMI1["VMI"]
+        VMI1 --> POD1["virt-launcher"]
+    end
+
+    subgraph B["Modelo independente"]
+        VMI2["Standalone VMI"] --> POD2["virt-launcher"]
+    end
+```
+
+Esse recurso pode ser utilizado por automações ou ambientes específicos.
+
+Para nossa arquitetura, concentraremos os estudos no modelo administrado por `VirtualMachine`.
+
+> **Atenção:** antes de remover uma VMI manualmente, verifique quem é responsável pelo seu gerenciamento. Uma VMI administrada por uma VM pode ser recriada conforme a estratégia de execução configurada.
+
+---
+
+## 6. virt-launcher — Onde a máquina virtual realmente executa
+
+O `virt-launcher` é um dos componentes mais importantes para compreender a arquitetura do OpenShift Virtualization.
+
+Quando uma VMI é criada, o `virt-controller` cria um Pod correspondente.
+
+Esse Pod hospeda o ambiente responsável pela execução da máquina virtual.
+
+### 6.1. Arquitetura de execução
+
+```mermaid
+flowchart TB
+    subgraph NODE["Servidor físico — worker-2"]
+        subgraph RHCOS["Red Hat Enterprise Linux CoreOS"]
+            KERNEL["Kernel Linux"]
+            KVM["KVM"]
+
+            subgraph POD["Pod virt-launcher-vm-rhel-9-xxxxx"]
+                LIBVIRT["libvirt"]
+                QEMU["QEMU"]
+
+                subgraph GUEST["Máquina virtual"]
+                    OS["RHEL 9"]
+                    APP["Aplicações"]
+                end
+            end
+
+            HANDLER["virt-handler"]
+        end
+
+        CPU["CPU física com virtualização"]
+        RAM["Memória física"]
+    end
+
+    HANDLER --> LIBVIRT
+    LIBVIRT --> QEMU
+    QEMU --> OS
+    OS --> APP
+    QEMU --> KVM
+    KVM --> KERNEL
+    KERNEL --> CPU
+    KERNEL --> RAM
+```
+
+O Pod permite integrar o ambiente de execução da VM aos mecanismos de administração do Kubernetes.
+
+A máquina virtual possui seu próprio sistema operacional convidado, enquanto o ambiente de execução utiliza os recursos de virtualização do servidor físico.
+
+### 6.2. Responsabilidade dos componentes
+
+| Componente | Responsabilidade |
+|---|---|
+| `virt-launcher` | Hospedar o ambiente de execução da VM |
+| libvirt | Administrar o domínio de virtualização |
+| QEMU | Executar a máquina virtual e fornecer dispositivos virtuais |
+| KVM | Disponibilizar os mecanismos de virtualização do kernel Linux |
+| `virt-handler` | Coordenar as operações da VM no node físico |
+
+### 6.3. Localizando os Pods virt-launcher
+
+Para localizar todas as VMs em execução no cluster:
+
+```bash
+oc get pods -A -l kubevirt.io=virt-launcher -o wide
+```
+
+Exemplo ilustrativo:
+
+```text
+NAMESPACE   NAME                             READY   STATUS    NODE
+virt-lab    virt-launcher-vm-rhel-9-r8x7m    1/1     Running   worker-2
+projeto-a   virt-launcher-vm-app-01-k2msd    1/1     Running   worker-0
+projeto-b   virt-launcher-vm-db-01-j9n7p     1/1     Running   worker-4
+```
+
+A quantidade de containers pode variar conforme a configuração da VM.
+
+Para localizar os Pods de uma VM específica no laboratório:
+
+```bash
+oc get pods -n virt-lab -o wide
+```
+
+Para examinar o Pod:
+
+```bash
+oc describe pod virt-launcher-vm-rhel-9-r8x7m \
+  -n virt-lab
+```
+
+Substitua o nome pelo Pod existente no seu ambiente.
+
+### 6.4. Por que isso é importante para troubleshooting?
+
+Porque uma VM pode deixar de iniciar devido a problemas que você já conhece na administração de OpenShift.
+
+Por exemplo:
+
+- Falta de CPU ou memória disponível.
+- Restrições de scheduling.
+- Taints sem tolerations correspondentes.
+- Problemas de montagem de volumes.
+- Falhas ao acessar o registry.
+- Problemas na criação das interfaces de rede.
+- Indisponibilidade do servidor físico.
+
+Nessas situações, os eventos do Pod `virt-launcher` são uma fonte importante de diagnóstico.
+
+> **Regra operacional:** evite utilizar a exclusão direta do Pod `virt-launcher` como procedimento rotineiro de reinicialização de uma VM. Utilize as operações de gerenciamento da máquina virtual e investigue primeiro quem controla seu ciclo de vida.
+
+---
+
+## 7. Fluxo completo de inicialização de uma máquina virtual
+
+Agora podemos relacionar os componentes estudados na Aula 01 com os recursos apresentados nesta aula.
+
+### 7.1. Componentes envolvidos
+
+| Componente | Local de execução | Função no processo |
+|---|---|---|
+| `virt-api` | Management Cluster | Disponibilizar as operações da API de virtualização |
+| `virt-controller` | Management Cluster | Reconciliar recursos de virtualização e criar os Pods de execução |
+| `kube-scheduler` | Control Plane do Management Cluster | Selecionar o node para o Pod |
+| `kubelet` | Node físico | Administrar a execução do Pod |
+| `virt-handler` | Node físico | Coordenar as operações locais de virtualização |
+| `virt-launcher` | Node selecionado | Hospedar a execução da VM |
+| QEMU/KVM | Node selecionado | Executar a máquina virtual |
+
+### 7.2. Diagrama de sequência
+
+O diagrama abaixo apresenta o fluxo lógico simplificado, omitindo detalhes internos das APIs e das reconciliações intermediárias.
+
+```mermaid
+sequenceDiagram
+    participant ADM as Administrador
+    participant API as API OpenShift / virt-api
+    participant CTRL as virt-controller
+    participant SCH as kube-scheduler
+    participant KUB as kubelet
+    participant VH as virt-handler
+    participant VL as virt-launcher
+    participant GUEST as Sistema operacional
+
+    ADM->>API: Cria ou inicia a VM
+    API->>CTRL: Estado desejado disponível
+
+    CTRL->>API: Cria a VMI
+    CTRL->>API: Cria o Pod virt-launcher
+
+    SCH->>API: Seleciona o node físico
+
+    API->>KUB: Pod atribuído ao node
+    KUB->>VL: Inicializa o Pod
+
+    VH->>VL: Solicita operações de virtualização
+    VL->>GUEST: Inicializa a máquina virtual
+
+    VH->>API: Atualiza informações da VMI
+    CTRL->>API: Reconcilia status da VM
+
+    ADM->>API: Consulta VM e VMI
+```
+
+### 7.3. Etapa 1 — Criação da VM
+
+O administrador cria uma `VirtualMachine`.
+
+```bash
+oc create -f vm-rhel-9.yaml
+```
+
+A API recebe e armazena a definição do recurso.
+
+Nesse momento, a existência do objeto VM ainda não garante que o sistema operacional esteja executando.
+
+### 7.4. Etapa 2 — Criação da VMI
+
+O controller avalia a estratégia de execução da VM.
+
+Caso a VM deva estar ligada, uma VMI é criada utilizando a configuração definida no template.
+
+Podemos acompanhar essa etapa com:
+
+```bash
+oc get vmi -n virt-lab -w
+```
+
+### 7.5. Etapa 3 — Criação do virt-launcher
+
+O `virt-controller` observa a existência da VMI e cria o Pod correspondente.
+
+```bash
+oc get pods -n virt-lab -w
+```
+
+Nesse momento passam a ser relevantes as dependências de infraestrutura, como CPU, memória, volumes, dispositivos e rede.
+
+### 7.6. Etapa 4 — Scheduling
+
+O scheduler do Management Cluster seleciona um node elegível para executar o Pod.
+
+No nosso laboratório, configuramos na aula anterior os seguintes servidores para workloads de virtualização.
+
+| Node | Zona física | Label |
+|---|---|---|
+| worker-0 | rack-a | `workload-profile=virtualization` |
+| worker-1 | rack-a | `workload-profile=virtualization` |
+| worker-2 | rack-b | `workload-profile=virtualization` |
+| worker-3 | rack-b | `workload-profile=virtualization` |
+| worker-4 | rack-c | `workload-profile=virtualization` |
+| worker-5 | rack-c | `workload-profile=virtualization` |
+
+Podemos verificar os candidatos configurados.
+
+```bash
+oc get nodes \
+  -l workload-profile=virtualization \
+  -L topology.kubernetes.io/zone
+```
+
+O fato de um node pertencer a esse conjunto não garante que ele tenha capacidade disponível para executar determinada VM.
+
+Estudaremos os critérios de scheduling na Aula 08.
+
+### 7.7. Etapa 5 — Inicialização da VM
+
+Após a criação do ambiente de execução, o `virt-handler` coordena as operações necessárias com o `virt-launcher`.
+
+O domínio de virtualização é inicializado e o sistema operacional convidado inicia seu processo de boot.
+
+### 7.8. Etapa 6 — Atualização do estado
+
+Os componentes atualizam os estados da VMI e da VM.
+
+Podemos acompanhar o resultado utilizando:
+
+```bash
+oc get vm -n virt-lab
+```
+
+```bash
+oc get vmi -n virt-lab -o wide
+```
+
+```bash
+oc get pods -n virt-lab -o wide
+```
+
+É importante compreender que essas três consultas representam perspectivas diferentes sobre a mesma máquina virtual.
+
+---
+
+## 8. RunStrategy — Estratégias de execução
+
+O campo `spec.runStrategy` determina como o OpenShift Virtualization deve administrar o estado operacional de uma VM.
+
+Esse é um dos assuntos mais importantes desta aula, especialmente para entender o comportamento de uma máquina virtual após desligamentos e falhas.
+
+A documentação do OpenShift Virtualization 4.22 apresenta as seguintes estratégias.
+
+| Estratégia | Comportamento |
+|---|---|
+| `Always` | Mantém uma VMI em execução e recria a instância quando ela é encerrada |
+| `RerunOnFailure` | Recria a instância quando a execução anterior termina em falha |
+| `Manual` | Permite controlar manualmente o estado da instância |
+| `Halted` | Mantém a máquina virtual desligada |
+
+Quando nenhuma estratégia é configurada, a documentação indica `Halted` como padrão.
+
+### 8.1. Always
+
+```yaml
+spec:
+  runStrategy: Always
+```
+
+Indica que a máquina virtual deve permanecer em execução.
+
+Caso a instância seja encerrada, uma nova VMI será criada para recuperar o estado desejado.
+
+```mermaid
+flowchart LR
+    VM["VM<br/>Always"]
+    VMI1["VMI 1<br/>Running"]
+    FAIL["Encerramento"]
+    VMI2["VMI 2<br/>Running"]
+
+    VM --> VMI1
+    VMI1 --> FAIL
+    FAIL --> VMI2
+    VM -.-> VMI2
+
+    style FAIL fill:#fee2e2,stroke:#dc2626,color:#000
+    style VMI2 fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+Considere que um administrador acessou o sistema operacional convidado e executou:
+
+```bash
+shutdown -h now
+```
+
+Com `Always`, o encerramento da instância não altera, por si só, o estado desejado definido na VM.
+
+Por isso, a máquina poderá voltar a iniciar.
+
+Essa é uma diferença importante para quem está habituado a administrar VMs diretamente pelo sistema operacional convidado.
+
+> **Cuidado:** a recriação de uma VMI depende da disponibilidade de recursos, storage, rede e da capacidade de reconciliação do cluster. `Always` não fornece uma garantia de recuperação instantânea.
+
+### 8.2. RerunOnFailure
+
+```yaml
+spec:
+  runStrategy: RerunOnFailure
+```
+
+Essa estratégia diferencia um encerramento bem-sucedido de uma falha.
+
+| Evento | Comportamento esperado |
+|---|---|
+| Falha da instância | Uma nova VMI é criada |
+| Desligamento bem-sucedido do sistema operacional | A instância permanece desligada |
+| Solicitação explícita de inicialização | A VM pode ser iniciada novamente |
+
+É útil para situações em que se deseja recuperação após falhas sem impedir desligamentos intencionais do sistema operacional.
+
+A documentação também alerta que configurar `RerunOnFailure` representa uma solicitação explícita de inicialização.
+
+### 8.3. Manual
+
+```yaml
+spec:
+  runStrategy: Manual
+```
+
+O administrador controla o estado da VM utilizando operações explícitas.
+
+```bash
+virtctl start vm-rhel-9 -n virt-lab
+```
+
+```bash
+virtctl stop vm-rhel-9 -n virt-lab
+```
+
+```bash
+virtctl restart vm-rhel-9 -n virt-lab
+```
+
+A VM não é reiniciada automaticamente após o encerramento da instância.
+
+Essa será a estratégia mais interessante para nossos primeiros exercícios de laboratório, porque permite observar individualmente cada transição.
+
+### 8.4. Halted
+
+```yaml
+spec:
+  runStrategy: Halted
+```
+
+Determina que a VM deve permanecer desligada.
+
+O recurso `VirtualMachine` continua existindo, mas não existe uma instância de execução ativa.
+
+### 8.5. Como o virtctl altera a estratégia de execução
+
+Esse comportamento merece atenção especial.
+
+Os comandos `virtctl start`, `virtctl stop` e `virtctl restart` podem alterar o valor de `runStrategy`.
+
+A tabela abaixo reproduz o comportamento documentado para a versão 4.22.
+
+| Estratégia inicial | `virtctl start` | `virtctl stop` | `virtctl restart` |
+|---|---|---|---|
+| `Always` | — | `Halted` | `Always` |
+| `RerunOnFailure` | `RerunOnFailure` | `RerunOnFailure` | `RerunOnFailure` |
+| `Manual` | `Manual` | `Manual` | `Manual` |
+| `Halted` | `Always` | — | — |
+
+O traço representa as operações sem transição indicada na tabela oficial.
+
+Observe especialmente esta sequência.
+
+```mermaid
+flowchart LR
+    A["runStrategy: Always<br/>VM ligada"]
+    B["runStrategy: Halted<br/>VM desligada"]
+
+    A -->|"virtctl stop"| B
+    B -->|"virtctl start"| A
+```
+
+Isso explica por que uma VM configurada originalmente com `Always` pode permanecer desligada após uma operação administrativa de `virtctl stop`.
+
+O comando modifica o estado desejado da VM.
+
+### 8.6. Impacto em ambientes GitOps
+
+Considere uma VM administrada pelo Argo CD cujo manifesto armazenado no Git contém:
+
+```yaml
+spec:
+  runStrategy: Always
+```
+
+Um administrador executa:
+
+```bash
+virtctl stop vm-app-01 -n projeto-a
+```
+
+O recurso passa a possuir:
+
+```yaml
+spec:
+  runStrategy: Halted
+```
+
+Se a aplicação GitOps estiver configurada para corrigir automaticamente essa divergência, o valor `Always` poderá ser restaurado e a VM poderá iniciar novamente.
+
+Esse é um exemplo de interação entre dois mecanismos de reconciliação.
+
+```mermaid
+flowchart TD
+    GIT["Git<br/>runStrategy: Always"]
+    ARGO["Argo CD"]
+    VM["VirtualMachine"]
+    ADM["Administrador<br/>virtctl stop"]
+    H["runStrategy: Halted"]
+
+    GIT --> ARGO
+    ARGO -->|"Sincronização"| VM
+    ADM --> H
+    H --> VM
+    VM -.->|"Divergência detectada"| ARGO
+```
+
+> **Recomendação operacional:** antes de alterar o estado de uma VM, identifique se ela é administrada por GitOps, por algum Operator ou por outro mecanismo de automação. Essa preocupação será ainda mais relevante quando trabalharmos com VMs provisionadas pelo HyperShift.
+
+---
+
+## 9. Administração utilizando oc e virtctl
+
+O OpenShift Virtualization disponibiliza duas ferramentas que utilizaremos frequentemente.
+
+### 9.1. oc
+
+O `oc` é utilizado para administrar e consultar os recursos da API do OpenShift.
+
+Entre as operações mais relevantes estão:
+
+- Listagem de VMs e VMIs.
+- Consulta de manifests.
+- Inspeção de condições.
+- Consulta de eventos.
+- Inspeção de Pods.
+- Criação e alteração de recursos.
+- Consulta de logs.
+
+### 9.2. virtctl
+
+O `virtctl` é a ferramenta de linha de comando especializada nas operações de virtualização.
+
+Entre suas funções estão:
+
+- Iniciar uma VM.
+- Desligar uma VM.
+- Reiniciar uma VM.
+- Acessar o console serial.
+- Acessar o console gráfico.
+- Gerar manifests de máquinas virtuais.
+
+### 9.3. Comparação operacional
+
+| Operação | Ferramenta | Comando |
+|---|---|---|
+| Listar VMs | `oc` | `oc get vm` |
+| Listar instâncias | `oc` | `oc get vmi` |
+| Consultar configuração | `oc` | `oc get vm <nome> -o yaml` |
+| Consultar eventos da VM | `oc` | `oc describe vm <nome>` |
+| Identificar o servidor físico | `oc` | `oc get vmi -o wide` |
+| Iniciar VM | `virtctl` | `virtctl start <nome>` |
+| Desligar VM | `virtctl` | `virtctl stop <nome>` |
+| Reiniciar VM | `virtctl` | `virtctl restart <nome>` |
+| Console serial | `virtctl` | `virtctl console <nome>` |
+| Console gráfico | `virtctl` | `virtctl vnc <nome>` |
+| Gerar definição de VM | `virtctl` | `virtctl create vm` |
+| Excluir VM | `oc` | `oc delete vm <nome>` |
+
+### 9.4. Verificando as ferramentas
+
+Antes dos exercícios, valide o acesso ao Management Cluster.
+
+```bash
+oc whoami
+```
+
+```bash
+oc whoami --show-server
+```
+
+No contexto do nosso laboratório, esperamos estar conectados à API do Management Cluster.
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+Verifique também a disponibilidade dos clientes.
+
+```bash
+oc version
+```
+
+```bash
+virtctl version
+```
+
+Para consultar as operações disponíveis:
+
+```bash
+virtctl help
+```
+
+Para consultar os parâmetros de um comando específico:
+
+```bash
+virtctl create vm --help
+```
+
+```bash
+virtctl start --help
+```
+
+```bash
+virtctl stop --help
+```
+
+---
+
+## 10. Laboratório prático — Criando a primeira máquina virtual
+
+Vamos criar uma VM de laboratório para acompanhar seu ciclo de vida completo.
+
+Utilizaremos o procedimento oficial de criação de uma máquina virtual RHEL 9 a partir de um ContainerDisk.
+
+### 10.1. Características do laboratório
+
+| Parâmetro | Valor |
+|---|---|
+| Management Cluster | `mgmt-01.example.com` |
+| Namespace | `virt-lab` |
+| Nome da VM | `vm-rhel-9` |
+| Sistema operacional | RHEL 9 |
+| InstanceType | `u1.small` |
+| Preference | `rhel.9` |
+| Estratégia de execução | `Manual` |
+| Origem do disco | ContainerDisk |
+| Registry | `registry.redhat.io` |
+
+A versão da imagem RHEL utilizada acompanha o exemplo da documentação oficial. Ela é independente da versão 4.22 do OpenShift Virtualization.
+
+### 10.2. Pré-requisitos
+
+Antes de iniciar:
+
+- OpenShift Virtualization instalado e operacional.
+- Nodes físicos habilitados para virtualização.
+- Clientes `oc` e `virtctl` disponíveis.
+- Permissões para criação de máquinas virtuais.
+- Credenciais válidas para acessar o registry da imagem.
+- Recursos computacionais disponíveis.
+
+Os resultados apresentados a seguir são ilustrativos. Os comandos não foram executados em um cluster real.
+
+### 10.3. Criar o projeto
+
+```bash
+oc new-project virt-lab
+```
+
+Verifique o projeto atual.
+
+```bash
+oc project
+```
+
+Resultado esperado:
+
+```text
+Using project "virt-lab" on server
+"https://api.mgmt-01.example.com:6443".
+```
+
+### 10.4. Gerar o manifesto da VM
+
+Execute:
+
+```bash
+virtctl create vm \
+  --name vm-rhel-9 \
+  --instancetype u1.small \
+  --preference rhel.9 \
+  --volume-containerdisk \
+  src:registry.redhat.io/rhel9/rhel-guest-image:9.5 \
+  > vm-rhel-9.yaml
+```
+
+Esse comando gera a definição YAML da VM.
+
+A criação do recurso no cluster será realizada posteriormente pelo `oc`.
+
+Examine o arquivo:
+
+```bash
+cat vm-rhel-9.yaml
+```
+
+Localize o campo:
+
+```yaml
+runStrategy: Always
+```
+
+Para este exercício, altere-o para:
+
+```yaml
+runStrategy: Manual
+```
+
+Essa é uma adaptação intencional do exemplo oficial para permitir que acompanhemos a criação da VM antes da inicialização da VMI.
+
+### 10.5. Criar a VirtualMachine
+
+```bash
+oc create -f vm-rhel-9.yaml -n virt-lab
+```
+
+Resultado esperado:
+
+```text
+virtualmachine.kubevirt.io/vm-rhel-9 created
+```
+
+Consulte o recurso.
+
+```bash
+oc get vm -n virt-lab
+```
+
+Saída esperada:
+
+```text
+NAME        AGE   STATUS    READY
+vm-rhel-9   15s   Stopped   False
+```
+
+Agora consulte as instâncias.
+
+```bash
+oc get vmi -n virt-lab
+```
+
+Resultado esperado:
+
+```text
+No resources found in virt-lab namespace.
+```
+
+Consulte também os Pods.
+
+```bash
+oc get pods -n virt-lab
+```
+
+Nesse momento, não esperamos um `virt-launcher` associado à VM.
+
+Temos a primeira confirmação prática de que uma `VirtualMachine` pode existir sem uma instância de execução.
+
+---
+
+## 11. Laboratório prático — Iniciando e acompanhando a VM
+
+A melhor forma de compreender o processo de reconciliação é acompanhar os recursos simultaneamente.
+
+Abra quatro terminais.
+
+### Terminal 1 — VirtualMachine
+
+```bash
+oc get vm -n virt-lab -w
+```
+
+### Terminal 2 — VirtualMachineInstance
+
+```bash
+oc get vmi -n virt-lab -w
+```
+
+### Terminal 3 — Pods
+
+```bash
+oc get pods -n virt-lab -w
+```
+
+### Terminal 4 — Eventos
+
+```bash
+oc get events -n virt-lab -w
+```
+
+Em outro terminal, solicite a inicialização.
+
+```bash
+virtctl start vm-rhel-9 -n virt-lab
+```
+
+### 11.1. O que devemos observar
+
+O fluxo esperado é semelhante ao seguinte.
+
+| Momento | VM | VMI | virt-launcher |
+|---|---|---|---|
+| Antes da inicialização | Stopped | Inexistente | Inexistente |
+| Solicitação de inicialização | Starting | Em criação | Em criação |
+| Agendamento | Starting | Scheduling | Pending |
+| Inicialização | Starting | Em inicialização | Running |
+| Execução estabelecida | Running | Running | Running |
+
+A tabela apresenta uma sequência didática. Algumas transições podem ocorrer rapidamente, e os estados exibidos podem variar conforme as dependências da VM.
+
+### 11.2. Validar a execução
+
+```bash
+oc get vm -n virt-lab
+```
+
+Exemplo esperado:
+
+```text
+NAME        AGE   STATUS    READY
+vm-rhel-9   5m    Running   True
+```
+
+```bash
+oc get vmi -n virt-lab -o wide
+```
+
+Exemplo esperado:
+
+```text
+NAME        AGE   PHASE     IP            NODENAME   READY
+vm-rhel-9   2m    Running   10.128.4.25   worker-2   True
+```
+
+```bash
+oc get pods -n virt-lab -o wide
+```
+
+Exemplo esperado:
+
+```text
+NAME                            READY   STATUS    NODE
+virt-launcher-vm-rhel-9-r8x7m   1/1     Running   worker-2
+```
+
+Podemos representar o resultado da seguinte forma.
+
+```mermaid
+flowchart TD
+    subgraph MGMT["Management Cluster"]
+        subgraph NS["Namespace virt-lab"]
+            VM["VirtualMachine<br/>vm-rhel-9"]
+            VMI["VirtualMachineInstance<br/>vm-rhel-9"]
+        end
+
+        subgraph NODE["worker-2 — rack-b"]
+            POD["virt-launcher-vm-rhel-9-r8x7m"]
+            QEMU["QEMU / KVM"]
+            RHEL["RHEL 9"]
+        end
+
+        VM --> VMI
+        VMI --> POD
+        POD --> QEMU
+        QEMU --> RHEL
+    end
+```
+
+---
+
+## 12. Acessando o console da máquina virtual
+
+### 12.1. Console serial
+
+Execute:
+
+```bash
+virtctl console vm-rhel-9 -n virt-lab
+```
+
+A documentação apresenta uma conexão bem-sucedida semelhante à seguinte.
+
+```text
+Successfully connected to vm-rhel-9 console.
+The escape sequence is ^]
+```
+
+Para sair da sessão, utilize:
+
+```text
+Ctrl + ]
+```
+
+O console serial é particularmente útil quando a VM apresenta:
+
+- Problemas durante o boot.
+- Falhas de configuração de rede.
+- Problemas que impedem acesso remoto.
+- Erros de inicialização do sistema operacional.
+- Falhas durante o primeiro boot.
+
+A conexão ao console não garante que existam credenciais configuradas para autenticação dentro do sistema operacional. O exemplo utilizado nesta aula não configura um usuário e uma senha por meio de cloud-init.
+
+### 12.2. Console gráfico
+
+Também é possível solicitar acesso gráfico.
+
+```bash
+virtctl vnc vm-rhel-9 -n virt-lab
+```
+
+O acesso gráfico depende da disponibilidade do cliente apropriado, como o `virt-viewer`, e de uma sessão gráfica funcional.
+
+Se a operação for executada remotamente via SSH, a documentação orienta considerar o encaminhamento da sessão gráfica com `ssh -X` ou `ssh -Y`.
+
+### 12.3. Diferença entre console e logs do Pod
+
+É fundamental distinguir essas duas operações.
+
+```bash
+virtctl console vm-rhel-9 -n virt-lab
+```
+
+Acessa o console serial da máquina virtual.
+
+Já o comando:
+
+```bash
+oc logs virt-launcher-vm-rhel-9-r8x7m \
+  -n virt-lab \
+  -c compute
+```
+
+Consulta os logs do container de execução da virtualização.
+
+Antes de escolher o container, você pode verificar os nomes disponíveis.
+
+```bash
+oc get pod virt-launcher-vm-rhel-9-r8x7m \
+  -n virt-lab \
+  -o jsonpath='{.spec.containers[*].name}{"\n"}'
+```
+
+| Ferramenta | Perspectiva de diagnóstico |
+|---|---|
+| `oc describe vm` | Configuração e eventos da máquina virtual |
+| `oc describe vmi` | Estado da instância de execução |
+| `oc describe pod` | Scheduling, volumes e inicialização do Pod |
+| `oc logs` | Ambiente de execução da virtualização |
+| `virtctl console` | Sistema operacional convidado |
+| `virtctl vnc` | Console gráfico da máquina virtual |
+
+Essa separação será muito útil quando estivermos diagnosticando workers RHCOS de Hosted Clusters.
+
+---
+
+## 13. Identificando a localização física de uma VM
+
+Em uma infraestrutura com múltiplos Hosted Clusters, frequentemente precisaremos responder a perguntas como:
+
+- Quais VMs estão executando no `worker-2`?
+- Quais Hosted Clusters podem ser afetados pela manutenção desse servidor?
+- Existem várias VMs críticas concentradas no mesmo rack?
+- Qual servidor físico está hospedando determinado worker virtual?
+
+### 13.1. Identificar o node de uma VM
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{.status.nodeName}{"\n"}'
+```
+
+Resultado ilustrativo:
+
+```text
+worker-2
+```
+
+### 13.2. Identificar a zona física
+
+```bash
+oc get node worker-2 \
+  -L topology.kubernetes.io/zone
+```
+
+Resultado ilustrativo:
+
+```text
+NAME       STATUS   ROLES    ZONE
+worker-2   Ready    worker   rack-b
+```
+
+### 13.3. Criar um inventário das VMIs
+
+```bash
+oc get vmi -A \
+  -o custom-columns='NAMESPACE:.metadata.namespace,VM:.metadata.name,NODE:.status.nodeName,PHASE:.status.phase,IP:.status.interfaces[0].ipAddress'
+```
+
+Exemplo ilustrativo:
+
+```text
+NAMESPACE   VM           NODE       PHASE     IP
+virt-lab    vm-rhel-9    worker-2   Running   10.128.4.25
+projeto-a   vm-app-01    worker-0   Running   10.128.0.18
+projeto-b   vm-db-01     worker-4   Running   10.128.8.36
+projeto-c   vm-app-02    worker-2   Running   10.128.4.27
+```
+
+O comando apresenta apenas o endereço da primeira interface da VMI. Uma VM com múltiplas interfaces exige uma consulta mais detalhada.
+
+### 13.4. Identificar todas as VMIs de um servidor físico
+
+Se o cliente administrativo possuir `jq`, podemos filtrar diretamente o JSON retornado pela API.
+
+```bash
+oc get vmi -A -o json | jq -r '
+  .items[]
+  | select(.status.nodeName == "worker-2")
+  | [
+      .metadata.namespace,
+      .metadata.name,
+      .status.phase
+    ]
+  | @tsv
+'
+```
+
+Resultado ilustrativo:
+
+```text
+virt-lab    vm-rhel-9    Running
+projeto-c   vm-app-02    Running
+```
+
+Esse inventário será parte importante do planejamento de manutenção dos servidores físicos.
+
+---
+
+## 14. Desligamento e reinicialização de máquinas virtuais
+
+### 14.1. Desligar a VM
+
+```bash
+virtctl stop vm-rhel-9 -n virt-lab
+```
+
+Acompanhe a operação.
+
+```bash
+oc get vm -n virt-lab -w
+```
+
+```bash
+oc get vmi -n virt-lab -w
+```
+
+```bash
+oc get pods -n virt-lab -w
+```
+
+Após a conclusão do desligamento, esperamos o seguinte estado.
+
+| Recurso | Situação |
+|---|---|
+| VirtualMachine | Existente |
+| VirtualMachineInstance | Removida |
+| Pod virt-launcher | Encerrado |
+| Configuração da VM | Preservada |
+| Estratégia de execução | Manual |
+
+### 14.2. Iniciar novamente
+
+```bash
+virtctl start vm-rhel-9 -n virt-lab
+```
+
+Uma nova instância de execução será criada.
+
+Embora o nome da VMI possa ser o mesmo, sua identidade Kubernetes pode ser diferente.
+
+Podemos verificar isso utilizando o UID.
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{.metadata.uid}{"\n"}'
+```
+
+Exemplo:
+
+```text
+a918c7f8-17a2-4c62-b621-72435ad7a310
+```
+
+Registre esse valor, desligue e inicie novamente a VM.
+
+Depois consulte o UID outra vez.
+
+Essa comparação permite identificar a substituição da instância de execução.
+
+### 14.3. Reiniciar a VM
+
+```bash
+virtctl restart vm-rhel-9 -n virt-lab
+```
+
+Observe os recursos durante a operação.
+
+```bash
+oc get vmi -n virt-lab -w
+```
+
+```bash
+oc get pods -n virt-lab -w
+```
+
+Acompanhe especialmente:
+
+- UID da VMI.
+- Nome do Pod `virt-launcher`.
+- Node selecionado.
+- Estado da VM.
+- Eventos de inicialização.
+
+### 14.4. Diferenças entre operações administrativas
+
+| Operação | Configuração da VM | Instância de execução |
+|---|---|---|
+| `virtctl start` | Preservada | Criada quando necessário |
+| `virtctl stop` | Preservada | Encerrada |
+| `virtctl restart` | Preservada | Reiniciada |
+| `oc delete vm` | Removida | Removida juntamente com a VM |
+| Exclusão direta da VMI | Preservada | Removida, sujeita à reconciliação |
+
+> **Atenção:** a preservação da configuração da VM e a persistência dos dados armazenados nos seus discos são assuntos distintos. O comportamento dos dados precisa ser avaliado conforme o tipo e o gerenciamento dos volumes utilizados.
+
+---
+
+## 15. Alterando a configuração de uma VM existente
+
+Assim como outros recursos Kubernetes, uma `VirtualMachine` pode ser alterada por meio da API.
+
+Por exemplo, consulte sua configuração atual.
+
+```bash
+oc get vm vm-rhel-9 -n virt-lab -o yaml
+```
+
+Para editar:
+
+```bash
+oc edit vm vm-rhel-9 -n virt-lab
+```
+
+Também podemos utilizar `oc patch`.
+
+### 15.1. Alterando a estratégia de execução
+
+No laboratório, podemos alterar a estratégia de `Manual` para `Always`.
+
+```bash
+oc patch vm vm-rhel-9 \
+  -n virt-lab \
+  --type=merge \
+  -p '{"spec":{"runStrategy":"Always"}}'
+```
+
+Verifique o resultado.
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{.spec.runStrategy}{"\n"}'
+```
+
+Resultado esperado:
+
+```text
+Always
+```
+
+Se a VM estiver desligada, essa modificação poderá provocar sua inicialização.
+
+### 15.2. Alterações que exigem reinicialização
+
+Nem todas as modificações realizadas em uma VM podem ser aplicadas imediatamente à VMI existente.
+
+A documentação oficial explica que determinadas configurações podem ser aplicadas dinamicamente, enquanto outras geram a condição:
+
+```text
+RestartRequired
+```
+
+Para consultar as condições da VM:
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{range .status.conditions[*]}{.type}{" = "}{.status}{"\n"}{end}'
+```
+
+Exemplo ilustrativo:
+
+```text
+Ready = True
+RestartRequired = True
+```
+
+Isso indica que existe uma alteração pendente que precisa de reinicialização para ser efetivada.
+
+Após uma reinicialização apropriada, a condição deve ser removida quando a nova configuração estiver aplicada.
+
+```bash
+virtctl restart vm-rhel-9 -n virt-lab
+```
+
+> **Em produção:** antes de reiniciar uma VM, identifique os serviços hospedados, as dependências da aplicação, a capacidade de recuperação e a existência de outros controllers responsáveis pelo recurso.
+
+---
+
+## 16. Identificando a relação entre VM, VMI e Pod
+
+Essa é uma das técnicas de troubleshooting que mais utilizaremos durante a administração de Hosted Clusters.
+
+O Kubernetes disponibiliza o campo `metadata.ownerReferences`, que permite identificar relações de propriedade entre objetos.
+
+### 16.1. Consultar a propriedade da VMI
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{.metadata.ownerReferences}{"\n"}'
+```
+
+Exemplo ilustrativo simplificado:
+
+```json
+[
+  {
+    "apiVersion": "kubevirt.io/v1",
+    "kind": "VirtualMachine",
+    "name": "vm-rhel-9",
+    "controller": true
+  }
+]
+```
+
+Isso permite verificar se a instância é administrada por uma VM.
+
+### 16.2. Consultar a propriedade do virt-launcher
+
+Primeiro, identifique o Pod.
+
+```bash
+oc get pods -n virt-lab
+```
+
+Depois consulte suas referências.
+
+```bash
+oc get pod virt-launcher-vm-rhel-9-r8x7m \
+  -n virt-lab \
+  -o jsonpath='{.metadata.ownerReferences}{"\n"}'
+```
+
+Exemplo ilustrativo simplificado:
+
+```json
+[
+  {
+    "apiVersion": "kubevirt.io/v1",
+    "kind": "VirtualMachineInstance",
+    "name": "vm-rhel-9"
+  }
+]
+```
+
+Temos então a relação que procurávamos.
+
+```mermaid
+flowchart BT
+    POD["Pod virt-launcher"]
+    VMI["VirtualMachineInstance"]
+    VM["VirtualMachine"]
+
+    POD -->|"ownerReferences"| VMI
+    VMI -->|"ownerReferences"| VM
+```
+
+### 16.3. Por que essa consulta será importante para o HyperShift?
+
+Quando o provisionamento das VMs for realizado por componentes de gerenciamento de infraestrutura, precisaremos identificar também quem administra a própria `VirtualMachine`.
+
+O primeiro passo será inspecionar suas referências, labels e annotations.
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o yaml
+```
+
+Ou, utilizando `jq`:
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '{
+    ownerReferences: .metadata.ownerReferences,
+    labels: .metadata.labels,
+    annotations: .metadata.annotations
+  }'
+```
+
+Isso ajuda a determinar se uma alteração manual poderá ser posteriormente reconciliada por outro componente.
+
+A ausência de `ownerReferences`, isoladamente, não descarta a existência de gerenciamento externo por GitOps ou outras automações.
+
+---
+
+## 17. Troubleshooting do ciclo de vida de uma VM
+
+Neste momento, nosso objetivo é desenvolver uma metodologia de diagnóstico inicial.
+
+O troubleshooting aprofundado da camada de virtualização será abordado na Aula 10.
+
+### 17.1. Fluxo recomendado de investigação
+
+```mermaid
+flowchart TD
+    START["VM não está funcionando"]
+    VM{"VirtualMachine existe?"}
+    STRATEGY{"Deveria estar ligada?"}
+    VMI{"VMI existe?"}
+    POD{"virt-launcher existe?"}
+    RUN{"Pod está Running?"}
+    READY{"VMI está Running e Ready?"}
+    OS{"Sistema operacional iniciou?"}
+
+    A["Investigar criação e controller responsável"]
+    B["Verificar runStrategy"]
+    C["Verificar condições da VM e eventos"]
+    D["Investigar reconciliação e dependências"]
+    E["Investigar scheduling, storage, imagem e rede"]
+    F["Investigar virtualização e logs"]
+    G["Acessar console e investigar o guest"]
+    OK["Investigar serviços e conectividade"]
+
+    START --> VM
+    VM -->|Não| A
+    VM -->|Sim| STRATEGY
+    STRATEGY -->|Não| B
+    STRATEGY -->|Sim| VMI
+    VMI -->|Não| C
+    VMI -->|Sim| POD
+    POD -->|Não| D
+    POD -->|Sim| RUN
+    RUN -->|Não| E
+    RUN -->|Sim| READY
+    READY -->|Não| F
+    READY -->|Sim| OS
+    OS -->|Não| G
+    OS -->|Sim| OK
+```
+
+### 17.2. Cenário 1 — VM existe, mas não existe VMI
+
+```bash
+oc get vm -n virt-lab
+```
+
+```text
+NAME        AGE   STATUS    READY
+vm-rhel-9   10m   Stopped   False
+```
+
+```bash
+oc get vmi -n virt-lab
+```
+
+```text
+No resources found in virt-lab namespace.
+```
+
+Primeiro verifique:
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{.spec.runStrategy}{"\n"}'
+```
+
+Se o resultado for:
+
+```text
+Halted
+```
+
+O comportamento é esperado.
+
+Se a estratégia for `Manual`, verifique se houve uma solicitação de inicialização.
+
+Se a estratégia for `Always`, examine as condições e os eventos.
+
+```bash
+oc describe vm vm-rhel-9 -n virt-lab
+```
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+A ausência de VMI precisa ser interpretada de acordo com o estado desejado da VM.
+
+### 17.3. Cenário 2 — VMI criada e virt-launcher Pending
+
+```bash
+oc get pods -n virt-lab
+```
+
+```text
+NAME                            READY   STATUS    AGE
+virt-launcher-vm-rhel-9-r8x7m   0/1     Pending   8m
+```
+
+Consulte:
+
+```bash
+oc describe pod virt-launcher-vm-rhel-9-r8x7m \
+  -n virt-lab
+```
+
+Exemplo ilustrativo de evento:
+
+```text
+Warning  FailedScheduling
+
+0/6 nodes are available:
+3 Insufficient memory,
+2 node(s) didn't match Pod's node affinity/selector,
+1 node(s) had untolerated taint.
+```
+
+Nesse cenário, os primeiros itens que devem ser investigados são:
+
+- Capacidade computacional disponível.
+- Requests de CPU e memória.
+- Node selectors.
+- Affinity e anti-affinity.
+- Taints e tolerations.
+- Disponibilidade dos volumes.
+
+Ainda não existe motivo para iniciar uma investigação dentro do RHEL convidado, pois o ambiente de execução sequer foi agendado.
+
+### 17.4. Cenário 3 — Falha ao acessar a imagem
+
+No exemplo do ContainerDisk, um problema de acesso ao registry pode resultar em estados como:
+
+```text
+ErrImagePull
+```
+
+ou:
+
+```text
+ImagePullBackOff
+```
+
+Consulte os eventos do Pod.
+
+```bash
+oc describe pod virt-launcher-vm-rhel-9-r8x7m \
+  -n virt-lab
+```
+
+Investigue:
+
+- Autenticação no registry.
+- Pull secrets.
+- Resolução DNS.
+- Conectividade externa.
+- Proxy.
+- Certificados de confiança.
+- Existência da imagem e da tag configuradas.
+
+Esse é um exemplo de como uma falha de infraestrutura de containers pode impedir a inicialização de uma máquina virtual.
+
+### 17.5. Cenário 4 — virt-launcher Running, mas VMI com problemas
+
+Consulte a instância.
+
+```bash
+oc describe vmi vm-rhel-9 -n virt-lab
+```
+
+Identifique o node físico.
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{.status.nodeName}{"\n"}'
+```
+
+Localize o `virt-handler` do servidor correspondente.
+
+```bash
+oc get pods -n openshift-cnv -o wide | grep virt-handler
+```
+
+Examine também os logs do ambiente de execução.
+
+```bash
+oc logs virt-launcher-vm-rhel-9-r8x7m \
+  -n virt-lab \
+  -c compute \
+  --tail=100
+```
+
+A investigação passa a se concentrar na comunicação entre os componentes de virtualização e na inicialização do domínio da VM.
+
+### 17.6. Cenário 5 — VM Running, mas o sistema operacional está inacessível
+
+Suponha a seguinte situação.
+
+```text
+VM             Running
+VMI            Running
+virt-launcher  Running
+SSH            Indisponível
+```
+
+O próximo passo será acessar o console.
+
+```bash
+virtctl console vm-rhel-9 -n virt-lab
+```
+
+Entre as hipóteses de investigação estão:
+
+- Sistema operacional ainda inicializando.
+- Falha de boot.
+- Problema de configuração de rede.
+- Endereço IP incorreto.
+- Serviço SSH indisponível.
+- Firewall do sistema operacional convidado.
+- Falha na configuração inicial do guest.
+
+O estado `Running` da virtualização, isoladamente, não comprova a disponibilidade dos serviços executados dentro da VM.
+
+Essa distinção será essencial para trabalhar com Hosted Clusters.
+
+---
+
+## 18. Aplicação prática na arquitetura de Hosted Control Planes
+
+Até aqui trabalhamos com uma máquina virtual criada manualmente.
+
+Na arquitetura que pretendemos implementar, a criação das VMs dos workers será conduzida pela camada de gerenciamento de infraestrutura dos Hosted Clusters.
+
+O modelo conceitual será o seguinte.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster — Bare Metal"]
+
+        subgraph HCP["Gerenciamento do Hosted Cluster"]
+            HC["HostedCluster"]
+            NP["NodePool"]
+            INFRA["Controllers de provisionamento<br/>de infraestrutura KubeVirt"]
+
+            HC --> NP
+            NP --> INFRA
+        end
+
+        subgraph VIRT["OpenShift Virtualization"]
+            VM["VirtualMachine"]
+            VMI["VirtualMachineInstance"]
+            POD["virt-launcher"]
+
+            VM --> VMI
+            VMI --> POD
+        end
+
+        INFRA --> VM
+
+        subgraph PHYSICAL["Servidor físico worker-2"]
+            QEMU["QEMU / KVM"]
+            RHCOS["VM com RHCOS"]
+            KUBELET["kubelet do Hosted Cluster"]
+
+            QEMU --> RHCOS
+            RHCOS --> KUBELET
+        end
+
+        POD --> QEMU
+    end
+
+    subgraph GUEST["Hosted Cluster"]
+        API["Kubernetes API"]
+        NODE["Node worker virtual"]
+        APPS["Pods das aplicações"]
+
+        API --> NODE
+        NODE --> APPS
+    end
+
+    KUBELET -->|"Registro e comunicação"| API
+```
+
+O diagrama representa as dependências lógicas. Os recursos intermediários específicos do provisionamento do HyperShift serão retomados na Fase 4.
+
+### 18.1. Dois níveis de prontidão
+
+Considere o futuro worker `hc-prod-01-worker-0`.
+
+No Management Cluster, podemos encontrar:
+
+```text
+VirtualMachine          Running
+VirtualMachineInstance  Running
+virt-launcher           Running
+```
+
+Entretanto, no Hosted Cluster, o mesmo worker pode apresentar:
+
+```text
+NAME                  STATUS
+hc-prod-01-worker-0   NotReady
+```
+
+Essas informações não são contraditórias.
+
+A primeira representa a execução da infraestrutura virtual.
+
+A segunda representa o estado do node perante a API do Hosted Cluster.
+
+### 18.2. Camadas de validação
+
+| Camada | Recurso | O que precisamos verificar |
+|---|---|---|
+| Infraestrutura física | Node do Management Cluster | Servidor disponível e operacional |
+| Virtualização | VirtualMachine | Configuração e estado desejado |
+| Virtualização | VMI | Instância em execução |
+| Virtualização | virt-launcher | Ambiente de execução operacional |
+| Sistema operacional | RHCOS | Boot e configuração concluídos |
+| Hosted Cluster | Node | Registro e condição Ready |
+| Aplicação | Pods | Workloads disponíveis |
+
+Uma camada operacional não garante automaticamente a saúde das camadas superiores.
+
+### 18.3. Cenário de produção
+
+Imagine que o Management Cluster hospede três Hosted Clusters.
+
+| Hosted Cluster | Workers virtuais |
+|---|---:|
+| hc-prod-01 | 6 |
+| hc-prod-02 | 6 |
+| hc-dev-01 | 3 |
+| **Total** | **15** |
+
+Durante uma investigação, você identifica que três workers virtuais indisponíveis estão associados ao servidor físico `worker-2`.
+
+```mermaid
+flowchart TB
+    HOST["Servidor físico worker-2"]
+
+    VM1["VM worker<br/>hc-prod-01"]
+    VM2["VM worker<br/>hc-prod-02"]
+    VM3["VM worker<br/>hc-dev-01"]
+
+    HOST --> VM1
+    HOST --> VM2
+    HOST --> VM3
+
+    VM1 --> HC1["Hosted Cluster Produção 01"]
+    VM2 --> HC2["Hosted Cluster Produção 02"]
+    VM3 --> HC3["Hosted Cluster Desenvolvimento 01"]
+
+    style HOST fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+Nesse cenário, a correlação entre VMI e servidor físico ajuda a identificar uma possível causa compartilhada entre diferentes Hosted Clusters.
+
+Essa é uma das razões pelas quais precisamos dominar comandos como:
+
+```bash
+oc get vmi -A -o wide
+```
+
+```bash
+oc get pods -A -l kubevirt.io=virt-launcher -o wide
+```
+
+```bash
+oc get nodes -L topology.kubernetes.io/zone
+```
+
+O diagnóstico passa a considerar simultaneamente a infraestrutura física, a virtualização e os clusters consumidores.
+
+### 18.4. Cuidados com VMs administradas pelo HyperShift
+
+Quando começarmos a operar os Hosted Clusters, precisaremos respeitar a cadeia de gerenciamento dos recursos.
+
+| Operação | VM independente | VM pertencente a um Hosted Cluster |
+|---|---|---|
+| Inspecionar VM e VMI | Sim | Sim |
+| Consultar eventos | Sim | Sim |
+| Consultar logs do virt-launcher | Sim | Sim |
+| Acessar console para diagnóstico | Conforme permissões | Conforme permissões e procedimento operacional |
+| Alterar CPU e memória diretamente | Conforme gerenciamento da VM | Avaliar configuração do NodePool e controllers |
+| Excluir VM manualmente | Conforme procedimento administrativo | Avaliar primeiro o ciclo de vida gerenciado |
+| Alterar quantidade de VMs | Administração individual ou automação | Administração pelo recurso de gerenciamento correspondente |
+| Alterar `runStrategy` | Conforme necessidade | Verificar antes o gerenciamento pelo provisionador |
+
+> **Recomendação para produção:** utilize os recursos do OpenShift Virtualization para observar e diagnosticar os workers virtuais. Antes de executar intervenções que alterem seu ciclo de vida, identifique qual componente é responsável pela configuração desejada.
+
+---
+
+## 19. Exercícios de fixação
+
+Recomendo executar os seguintes exercícios antes de avançar para storage.
+
+### Exercício 1 — Identidade da VM e da VMI
+
+1. Crie uma VM com `runStrategy: Manual`.
+2. Consulte o UID da VM.
+3. Inicie a VM.
+4. Consulte o UID da VMI.
+5. Desligue a VM.
+6. Inicie-a novamente.
+7. Compare os identificadores.
+
+**Objetivo:** compreender quais recursos representam a configuração e quais representam uma execução específica.
+
+### Exercício 2 — Estratégias de execução
+
+1. Configure uma VM de laboratório com `Always`.
+2. Confirme que está em execução.
+3. Execute `virtctl stop`.
+4. Consulte o valor de `spec.runStrategy`.
+5. Execute `virtctl start`.
+6. Consulte novamente o valor.
+
+**Objetivo:** compreender como as operações administrativas podem alterar o estado desejado.
+
+### Exercício 3 — Mapeamento físico
+
+1. Identifique uma VMI.
+2. Localize seu Pod `virt-launcher`.
+3. Identifique o servidor físico de execução.
+4. Identifique o rack correspondente.
+5. Liste as demais VMIs executadas no mesmo servidor.
+
+**Objetivo:** desenvolver a capacidade de correlacionar indisponibilidades entre a camada física e a virtual.
+
+### Exercício 4 — Diagnóstico por camadas
+
+Utilizando uma VM de laboratório, consulte:
+
+```bash
+oc describe vm vm-rhel-9 -n virt-lab
+```
+
+```bash
+oc describe vmi vm-rhel-9 -n virt-lab
+```
+
+```bash
+oc get pods -n virt-lab -o wide
+```
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+```bash
+virtctl console vm-rhel-9 -n virt-lab
+```
+
+Identifique quais informações estão disponíveis em cada camada e quais hipóteses de falha cada consulta permite investigar.
+
+---
+
+## 20. Limpeza do laboratório
+
+Caso não deseje manter a VM criada durante os exercícios, desligue-a.
+
+```bash
+virtctl stop vm-rhel-9 -n virt-lab
+```
+
+Confirme o estado.
+
+```bash
+oc get vm,vmi -n virt-lab
+```
+
+Depois remova a VM de laboratório.
+
+```bash
+oc delete vm vm-rhel-9 -n virt-lab
+```
+
+Verifique os recursos restantes.
+
+```bash
+oc get vm,vmi,pods,pvc -n virt-lab
+```
+
+A documentação estabelece que, quando uma VM é excluída, sua VMI associada também é excluída.
+
+> **Atenção:** em VMs com discos persistentes, investigue separadamente a propriedade e o ciclo de vida dos PVCs e DataVolumes antes de executar uma exclusão. Esse será um dos assuntos das próximas aulas.
+
+---
+
+## 21. Comandos essenciais para consulta rápida
+
+### Inventário
+
+```bash
+oc get vm -A
+
+oc get vmi -A -o wide
+
+oc get pods -A -l kubevirt.io=virt-launcher -o wide
+```
+
+### Administração
+
+```bash
+virtctl start vm-rhel-9 -n virt-lab
+
+virtctl stop vm-rhel-9 -n virt-lab
+
+virtctl restart vm-rhel-9 -n virt-lab
+```
+
+### Acesso
+
+```bash
+virtctl console vm-rhel-9 -n virt-lab
+
+virtctl vnc vm-rhel-9 -n virt-lab
+```
+
+### Troubleshooting
+
+```bash
+oc describe vm vm-rhel-9 -n virt-lab
+
+oc describe vmi vm-rhel-9 -n virt-lab
+
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+### Identificação do servidor físico
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{.status.nodeName}{"\n"}'
+```
+
+### Estratégia de execução
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o jsonpath='{.spec.runStrategy}{"\n"}'
+```
+
+---
+
+## 22. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, considero importante que você consiga responder às seguintes perguntas.
+
+- [ ] Qual é a diferença entre uma VM e uma VMI?
+- [ ] Uma máquina virtual desligada continua existindo na API do OpenShift?
+- [ ] Qual componente cria o Pod `virt-launcher`?
+- [ ] Qual é a responsabilidade do `virt-handler`?
+- [ ] Onde o QEMU executa nessa arquitetura?
+- [ ] Como identificar o servidor físico que hospeda uma VM?
+- [ ] Qual é a diferença entre `Always`, `Manual`, `Halted` e `RerunOnFailure`?
+- [ ] Por que `virtctl stop` pode alterar a estratégia de execução?
+- [ ] Como identificar uma alteração que exige reinicialização?
+- [ ] Como distinguir uma falha de scheduling de uma falha de boot?
+- [ ] Por que uma VMI em estado Running não garante que um worker do Hosted Cluster esteja Ready?
+- [ ] Por que precisamos identificar o controller responsável pela VM antes de realizar alterações manuais?
+
+Com esses conhecimentos, teremos uma base suficiente para administrar o ciclo de vida das VMs e iniciar o diagnóstico de problemas sem precisar aprofundar, neste momento, os detalhes internos do libvirt ou do QEMU.
+
+---
+
+## 23. Próxima aula
+
+Na **Aula 04 — Arquitetura de armazenamento para OpenShift Virtualization e HCP**, começaremos a estudar uma das decisões de infraestrutura mais importantes para nosso ambiente.
+
+Precisaremos compreender como os discos das máquinas virtuais serão disponibilizados e quais características do storage influenciam a disponibilidade, a mobilidade e a manutenção dos workers virtuais.
+
+A próxima aula deverá concentrar-se em:
+
+- StorageClasses e StorageProfiles.
+- PVC e PV no contexto da virtualização.
+- `Filesystem` e `Block`.
+- `ReadWriteOnce` e `ReadWriteMany`.
+- Storage compartilhado.
+- Requisitos de armazenamento para Live Migration.
+- StorageClass padrão de virtualização.
+- Requisitos específicos para Hosted Control Planes sobre KubeVirt.
+- Diferenças entre o armazenamento das VMs e o armazenamento consumido pelas aplicações dos Hosted Clusters.
+
+**Pergunta sugerida para continuidade:**
+
+> Vamos continuar a Fase 3, Aula 04. Explique a arquitetura de armazenamento do OpenShift Virtualization 4.22 para hospedar múltiplos Hosted Clusters, incluindo StorageClasses, StorageProfiles, PVCs, volumeMode Block e Filesystem, RWO, RWX, requisitos de Live Migration e os requisitos específicos de storage para HCP sobre KubeVirt. Utilize exclusivamente o MCP da Red Hat.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+**Red Hat OpenShift Virtualization 4.22**
+
+1. [OpenShift Virtualization Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator)  
+   Arquitetura e responsabilidades de `virt-api`, `virt-controller`, `virt-handler` e `virt-launcher`.
+
+2. [Virtual machine instances](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_vmis)  
+   Relação entre VM e VMI, instâncias independentes, exclusão de recursos e condição `RestartRequired`.
+
+3. [Run and eviction strategies](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_run_eviction_strategies)  
+   Estratégias de execução e comportamento dos comandos `virtctl start`, `virtctl stop` e `virtctl restart`.
+
+4. [Create a VM from a container disk with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_creating_vm_container_disk_cli)  
+   Criação de máquinas virtuais utilizando `virtctl`, ContainerDisk, InstanceTypes, Preferences e validação do provisionamento.
+
+5. [Connect to the serial console with virtctl](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_connecting_serial_console_virtctl)  
+   Acesso ao console serial e requisitos para operações de console.
+
+---
+
