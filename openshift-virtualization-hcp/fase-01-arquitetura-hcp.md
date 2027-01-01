@@ -26,58 +26,6 @@ dependências entre Management Cluster e Hosted Clusters.
 
 ---
 
-## Conteúdo programático
-
-### Aula 01 — Arquitetura de Hosted Control Planes sobre OpenShift Virtualization
-
-- Management Cluster e Hosted Clusters.
-- Arquitetura de control planes hospedados.
-- OpenShift Virtualization e KubeVirt.
-- HyperShift e Multicluster Engine.
-- Distribuição dos componentes entre clusters.
-- Comparação com OpenShift IPI tradicional no VMware.
-
-### Aula 02 — Arquitetura interna do HyperShift Operator e Control Plane Operator
-
-- Responsabilidades dos Operators.
-- HostedCluster.
-- HostedControlPlane.
-- NodePool.
-- Reconciliação dos recursos.
-- Dependências entre os componentes.
-
-### Aula 03 — Ciclo de vida dos workers KubeVirt
-
-- Criação e reconciliação do NodePool.
-- Provisionamento das máquinas virtuais.
-- Recursos e controllers envolvidos.
-- Inicialização do RHCOS.
-- Processamento do Ignition.
-- Registro do kubelet.
-- Transição do Node para Ready.
-
-### Aula 04 — Comunicação entre workers KubeVirt e Hosted Control Plane
-
-- Comunicação entre control plane e data plane.
-- Konnectivity.
-- Endpoints da API.
-- Endpoints de Ignition.
-- Comunicação com o kubelet.
-- Fluxos de oc logs, oc exec e oc port-forward.
-- Troubleshooting de conectividade.
-
-### Aula 05 — Domínios de falha e impactos da indisponibilidade do Management Cluster
-
-- Dependências entre Management Cluster e Hosted Clusters.
-- Falhas parciais do Management Cluster.
-- Indisponibilidade total do Management Cluster.
-- Impactos sobre os Hosted Control Planes.
-- Impactos sobre os workers KubeVirt.
-- Impactos sobre as aplicações.
-- Considerações de disponibilidade e recuperação.
-
----
-
 [Próxima fase — Bare Metal e instalação do Management Cluster](fase-02-bare-metal.md)
 
 # Fase 1 — Arquitetura e fundamentos de Hosted Control Planes
