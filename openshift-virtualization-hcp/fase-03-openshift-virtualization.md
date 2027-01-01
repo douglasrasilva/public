@@ -7535,3 +7535,2282 @@ A próxima aula deverá concentrar-se em:
 
 ---
 
+<a name="aula-04"></a>
+
+## Aula 04 — Arquitetura de armazenamento para OpenShift Virtualization e HCP
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**  
+**Versões de referência — OpenShift Virtualization 4.22 e OpenShift Container Platform 4.22**
+
+---
+
+## 1. Objetivo da aula
+
+O armazenamento é uma das decisões de arquitetura mais importantes para a implantação de uma infraestrutura de Hosted Control Planes sobre OpenShift Virtualization.
+
+Uma escolha inadequada da solução de storage pode comprometer:
+
+- Provisionamento dos workers virtuais.
+- Desempenho das máquinas virtuais.
+- Disponibilidade dos Hosted Clusters.
+- Persistência dos dados das aplicações.
+- Live Migration.
+- Manutenção dos servidores físicos.
+- Atualizações do Management Cluster.
+- Escalabilidade da infraestrutura.
+
+Como você já possui experiência com CSI, PersistentVolumes, PersistentVolumeClaims e StorageClasses, concentraremos nossos estudos nas particularidades introduzidas pelo OpenShift Virtualization e pelo HyperShift.
+
+Ao final desta aula, você deverá conseguir avaliar se uma solução de armazenamento é adequada para hospedar múltiplos Hosted Clusters.
+
+> **Principal recomendação da documentação 4.22:** para obter os melhores resultados com discos de máquinas virtuais, utilize armazenamento com `volumeMode: Block` e `accessModes: ReadWriteMany` (RWX).
+
+Entenderemos os motivos técnicos dessa recomendação ao longo da aula.
+
+---
+
+## 2. Os três consumidores de storage na arquitetura HCP
+
+Em um ambiente OpenShift tradicional instalado sobre VMware, você provavelmente está habituado a trabalhar principalmente com dois tipos de armazenamento:
+
+- Datastores responsáveis pelos discos das VMs do OpenShift.
+- Storage disponibilizado pelo CSI para as aplicações executadas no cluster.
+
+Em uma arquitetura de Hosted Control Planes sobre OpenShift Virtualization, precisamos distinguir três consumidores principais de armazenamento.
+
+| Consumidor | Finalidade | Local de gerenciamento |
+|---|---|---|
+| Hosted Control Plane | Persistência dos dados do etcd | Management Cluster |
+| Workers virtuais | Discos de sistema operacional das VMs | Management Cluster |
+| Aplicações | Persistência dos dados das aplicações | Hosted Cluster, com integração à infraestrutura de storage |
+
+A documentação oficial estabelece que, quando nenhuma configuração avançada de armazenamento é fornecida, a StorageClass padrão é utilizada para as imagens das VMs KubeVirt, o mapeamento do KubeVirt CSI e os volumes do etcd.
+
+Essa informação é especialmente importante durante o planejamento do Management Cluster.
+
+### 2.1. Arquitetura geral
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster — Bare Metal"]
+
+        subgraph HCP["Hosted Control Plane"]
+            API["kube-apiserver"]
+            ETCD["etcd"]
+            PVCETCD["PVCs do etcd"]
+
+            API --> ETCD
+            ETCD --> PVCETCD
+        end
+
+        subgraph VIRT["OpenShift Virtualization"]
+
+            VM1["Worker VM 01"]
+            VM2["Worker VM 02"]
+            VM3["Worker VM 03"]
+
+            PVC1["PVC Root Disk 01"]
+            PVC2["PVC Root Disk 02"]
+            PVC3["PVC Root Disk 03"]
+
+            VM1 --> PVC1
+            VM2 --> PVC2
+            VM3 --> PVC3
+        end
+
+        KCSI["KubeVirt CSI"]
+        PVCAPP["Volumes de infraestrutura<br/>das aplicações"]
+
+        KCSI --> PVCAPP
+
+        SC1["StorageClass etcd"]
+        SC2["StorageClass VMs"]
+        SC3["StorageClass aplicações"]
+
+        PVCETCD --> SC1
+
+        PVC1 --> SC2
+        PVC2 --> SC2
+        PVC3 --> SC2
+
+        PVCAPP --> SC3
+
+        CSI["CSI da infraestrutura"]
+
+        SC1 --> CSI
+        SC2 --> CSI
+        SC3 --> CSI
+    end
+
+    subgraph HOSTED["Hosted Cluster"]
+        APP["Aplicações"]
+        GUESTPVC["PVCs das aplicações"]
+        GUESTSC["StorageClass do Hosted Cluster"]
+
+        APP --> GUESTPVC
+        GUESTPVC --> GUESTSC
+    end
+
+    GUESTSC --> KCSI
+
+    CSI --> STORAGE["Infraestrutura de armazenamento"]
+
+    style STORAGE fill:#dbeafe,stroke:#2563eb,color:#000
+    style KCSI fill:#fef3c7,stroke:#d97706,color:#000
+```
+
+O diagrama representa a separação lógica dos consumidores de armazenamento. As três StorageClasses podem utilizar o mesmo backend físico ou soluções diferentes, dependendo do projeto.
+
+### 2.2. Por que separar esses consumidores?
+
+Porque possuem características operacionais diferentes.
+
+| Característica | etcd | Root disk das VMs | Aplicações |
+|---|---|---|---|
+| Sensibilidade à latência | Muito alta | Alta | Depende da aplicação |
+| Necessidade de persistência | Sim | Sim | Conforme o workload |
+| Participa da Live Migration da VM | Não diretamente | Sim | Sim, quando o volume está associado à VM |
+| Necessidade de RWX para migração da VM | Não se aplica diretamente | Sim | Sim, na infraestrutura correspondente |
+| Crescimento de capacidade | Por Hosted Cluster | Por worker virtual | Por aplicação |
+| Impacto de uma falha | Control plane | Worker virtual | Serviço consumidor |
+
+Essa separação será utilizada como referência para as demais decisões da aula.
+
+---
+
+## 3. Comparação com o modelo de armazenamento VMware
+
+Antes de aprofundarmos o funcionamento dos recursos, vamos estabelecer uma comparação com a arquitetura que você já conhece.
+
+### 3.1. OpenShift instalado sobre VMware
+
+```mermaid
+flowchart TB
+    subgraph VMWARE["VMware vSphere"]
+        subgraph ESXI["ESXi"]
+            VM["VM OpenShift Worker"]
+            VMDK["Disco VMDK"]
+
+            VM --> VMDK
+        end
+
+        DS["Datastore"]
+        VMDK --> DS
+    end
+
+    DS --> SAN["Storage SAN / NAS"]
+```
+
+Nesse modelo, o VMware administra os discos virtuais das máquinas que compõem o cluster.
+
+O OpenShift executado dentro dessas VMs pode utilizar o vSphere CSI para disponibilizar volumes às aplicações.
+
+### 3.2. OpenShift Virtualization
+
+```mermaid
+flowchart TB
+    subgraph OCP["Management Cluster"]
+        VM["VirtualMachine"]
+        VMI["VirtualMachineInstance"]
+        POD["virt-launcher"]
+
+        PVC["PersistentVolumeClaim"]
+        PV["PersistentVolume"]
+        SC["StorageClass"]
+        CSI["CSI Driver"]
+
+        VM --> VMI
+        VMI --> POD
+        POD --> PVC
+        PVC --> PV
+        PVC -.-> SC
+        SC --> CSI
+    end
+
+    PV --> STORAGE["Backend de armazenamento"]
+    CSI --> STORAGE
+```
+
+Nesse cenário, o próprio OpenShift administra os recursos utilizados para disponibilizar os discos das máquinas virtuais.
+
+### 3.3. Correspondência conceitual
+
+| VMware | OpenShift Virtualization |
+|---|---|
+| Datastore | Backend disponibilizado por uma StorageClass |
+| Disco virtual VMDK | Volume utilizado pela VM |
+| Storage Policy | StorageClass e políticas do provisionador |
+| Configuração de disco da VM | `spec.template.spec.volumes` |
+| Provisionamento de disco | PVC, CSI e, quando aplicável, DataVolume |
+| Disco compartilhado entre hosts para vMotion | Storage compartilhado compatível com RWX para Live Migration |
+| Detalhes do disco virtual | PVC, PV, DataVolume e configuração da VM |
+
+Uma diferença operacional importante é que agora você possui acesso direto, pela API do OpenShift, aos objetos responsáveis pelo armazenamento da máquina virtual.
+
+Isso permite investigar o provisionamento e o ciclo de vida dos discos utilizando as mesmas ferramentas que já utiliza para administrar aplicações.
+
+---
+
+## 4. StorageClass no OpenShift Virtualization
+
+Uma StorageClass continua representando a forma como o armazenamento persistente é provisionado.
+
+Entretanto, agora precisamos avaliar características adicionais para atender aos workloads de virtualização.
+
+### 4.1. Características que precisam ser avaliadas
+
+| Característica | Importância para virtualização |
+|---|---|
+| Provisioner CSI | Determina a integração com o backend |
+| Suporte a Block | Permite apresentar volumes em formato de bloco |
+| Suporte a Filesystem | Permite apresentar volumes com sistema de arquivos |
+| Suporte a RWO | Permite acesso de escrita por um node |
+| Suporte a RWX | Permite compartilhamento entre nodes e viabiliza Live Migration |
+| Suporte a snapshots | Utilização de snapshots de discos, quando configurados |
+| Suporte a cloning | Possibilita estratégias de provisionamento por clonagem |
+| Expansão de volumes | Permite avaliar o crescimento dos discos |
+| VolumeBindingMode | Influencia o momento e as restrições de provisionamento |
+| ReclaimPolicy | Determina o tratamento do PV após a liberação do PVC |
+| Latência e IOPS | Influenciam o desempenho das VMs |
+| Topologia | Pode restringir a movimentação das VMs entre servidores |
+
+Uma StorageClass capaz de atender aplicações tradicionais pode apresentar limitações quando utilizada para virtualização.
+
+### 4.2. Consultando as StorageClasses
+
+```bash
+oc get storageclass
+```
+
+Ou:
+
+```bash
+oc get sc
+```
+
+Exemplo ilustrativo de um ambiente utilizando OpenShift Data Foundation (ODF).
+
+```text
+NAME                          PROVISIONER
+ocs-storagecluster-ceph-rbd   openshift-storage.rbd.csi.ceph.com
+ocs-storagecluster-cephfs     openshift-storage.cephfs.csi.ceph.com
+```
+
+Utilizaremos ODF como referência didática porque a documentação oficial apresenta explicitamente a comparação entre Ceph RBD e CephFS.
+
+Isso não significa que o nosso projeto esteja obrigado a utilizar ODF. A solução definitiva dependerá do CSI e das capacidades efetivamente suportadas pela infraestrutura disponível.
+
+Para examinar uma StorageClass:
+
+```bash
+oc get sc ocs-storagecluster-ceph-rbd -o yaml
+```
+
+Exemplo simplificado:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ocs-storagecluster-ceph-rbd
+
+provisioner: openshift-storage.rbd.csi.ceph.com
+
+reclaimPolicy: Delete
+
+allowVolumeExpansion: true
+
+volumeBindingMode: Immediate
+```
+
+Os parâmetros específicos do backend foram omitidos.
+
+> **Atenção:** a existência de uma StorageClass não comprova automaticamente que todas as combinações de `accessModes` e `volumeMode` sejam suportadas. Precisamos avaliar o provisionador, o StorageProfile e o provisionamento efetivo dos volumes.
+
+---
+
+## 5. StorageClass padrão e virt-default
+
+O OpenShift Virtualization introduz uma particularidade importante em relação à seleção da StorageClass padrão.
+
+Podemos ter dois padrões distintos.
+
+| Tipo | Finalidade |
+|---|---|
+| Cluster Default StorageClass | Armazenamento padrão do OpenShift |
+| Virtualization Default StorageClass | Armazenamento padrão específico para workloads de virtualização |
+
+### 5.1. StorageClass padrão do OpenShift
+
+É identificada pela annotation:
+
+```yaml
+metadata:
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+```
+
+Ela é utilizada pelo mecanismo padrão de seleção de armazenamento do Kubernetes.
+
+### 5.2. StorageClass padrão do OpenShift Virtualization
+
+É identificada pela annotation:
+
+```yaml
+metadata:
+  annotations:
+    storageclass.kubevirt.io/is-default-virt-class: "true"
+```
+
+Também é chamada de `virt-default`.
+
+Quando os dois padrões existem, a StorageClass específica de virtualização possui precedência na criação dos discos de VMs que utilizam essa seleção automática.
+
+```mermaid
+flowchart TD
+    START["Criação de um disco de VM"]
+
+    EXPLICIT{"StorageClass definida<br/>explicitamente?"}
+
+    VIRT{"Existe uma<br/>virt-default?"}
+
+    DEFAULT{"Existe uma StorageClass<br/>padrão do cluster?"}
+
+    A["Utilizar classe especificada"]
+    B["Utilizar virt-default"]
+    C["Utilizar padrão do cluster"]
+    D["Configuração de storage necessária"]
+
+    START --> EXPLICIT
+
+    EXPLICIT -->|Sim| A
+    EXPLICIT -->|Não| VIRT
+
+    VIRT -->|Sim| B
+    VIRT -->|Não| DEFAULT
+
+    DEFAULT -->|Sim| C
+    DEFAULT -->|Não| D
+
+    style B fill:#dcfce7,stroke:#16a34a,color:#000
+    style D fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+### 5.3. Exemplo de arquitetura
+
+Imagine que possuímos as seguintes StorageClasses.
+
+| StorageClass | Finalidade | Cluster Default | Virt-default |
+|---|---|---|---|
+| `storage-general` | Workloads convencionais | Sim | Não |
+| `storage-virt` | Discos das VMs | Não | Sim |
+| `storage-etcd` | Volumes do etcd | Não | Não |
+
+Nesse modelo, podemos manter a configuração padrão das aplicações existentes e utilizar outra solução otimizada para máquinas virtuais.
+
+### 5.4. Identificando os padrões configurados
+
+Para localizar a StorageClass padrão do cluster:
+
+```bash
+oc get sc -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.annotations[
+        "storageclass.kubernetes.io/is-default-class"
+      ] == "true"
+    )
+  | .metadata.name
+'
+```
+
+Para localizar a StorageClass padrão de virtualização:
+
+```bash
+oc get sc -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.annotations[
+        "storageclass.kubevirt.io/is-default-virt-class"
+      ] == "true"
+    )
+  | .metadata.name
+'
+```
+
+### 5.5. Configurando uma virt-default
+
+Considere que a StorageClass `storage-virt` já existe e foi homologada para a virtualização.
+
+```bash
+oc patch storageclass storage-virt \
+  --type=merge \
+  -p '{
+    "metadata": {
+      "annotations": {
+        "storageclass.kubevirt.io/is-default-virt-class": "true"
+      }
+    }
+  }'
+```
+
+Se já existir outra StorageClass marcada como `virt-default`, remova essa marcação antes de definir a nova.
+
+```bash
+oc patch storageclass storage-virt-antiga \
+  --type=merge \
+  -p '{
+    "metadata": {
+      "annotations": {
+        "storageclass.kubevirt.io/is-default-virt-class": "false"
+      }
+    }
+  }'
+```
+
+A documentação recomenda manter somente uma StorageClass padrão para cada finalidade.
+
+> **Cuidado em produção:** alterações na StorageClass padrão podem afetar o gerenciamento das boot sources do OpenShift Virtualization. A documentação informa que as boot sources existentes são atualizadas automaticamente quando o padrão é alterado.
+
+Para ambientes HCP, recomendo especificar explicitamente as classes dos discos dos workers, do etcd e dos mapeamentos CSI durante o provisionamento. Isso reduz a dependência de padrões implícitos do Management Cluster.
+
+---
+
+## 6. StorageProfile — O conhecimento que o CDI possui sobre o storage
+
+O `StorageProfile` é um recurso particularmente importante no OpenShift Virtualization.
+
+Ele pertence ao API Group do Containerized Data Importer (CDI).
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: StorageProfile
+```
+
+Seu objetivo é permitir que o CDI conheça os parâmetros recomendados para provisionar volumes utilizando determinada StorageClass.
+
+### 6.1. Por que precisamos de um StorageProfile?
+
+Considere uma solicitação de criação de um disco de 120 GiB para uma VM.
+
+Essa solicitação pode informar a StorageClass e a capacidade desejada, mas omitir determinadas características.
+
+Por exemplo:
+
+- O volume deve ser `Block` ou `Filesystem`?
+- Deve utilizar `ReadWriteOnce` ou `ReadWriteMany`?
+- Qual configuração é apropriada para o provisionador?
+
+O StorageProfile permite preencher parâmetros padrão quando eles não estão explicitamente definidos no DataVolume.
+
+```mermaid
+flowchart TD
+    DV["DataVolume<br/>120 GiB"]
+    SC["StorageClass<br/>storage-virt"]
+    PROFILE["StorageProfile<br/>storage-virt"]
+
+    CDI["Containerized Data Importer"]
+
+    PVC["PersistentVolumeClaim<br/>120 GiB<br/>RWX + Block"]
+
+    CSI["CSI Driver"]
+    PV["PersistentVolume"]
+
+    DV --> CDI
+    SC --> CDI
+    PROFILE --> CDI
+
+    CDI --> PVC
+    PVC --> CSI
+    CSI --> PV
+```
+
+### 6.2. StorageClass versus StorageProfile
+
+| Característica | StorageClass | StorageProfile |
+|---|---|---|
+| API Group | `storage.k8s.io` | `cdi.kubevirt.io` |
+| Componente associado | Kubernetes e CSI | CDI |
+| Define o provisionador | Sim | Não |
+| Define parâmetros do backend | Sim | Não substitui os parâmetros do CSI |
+| Define preferências de volume para o CDI | Indiretamente | Sim |
+| Pode informar modos de acesso recomendados | Não diretamente como padrão de PVC do CDI | Sim |
+| Pode definir estratégia padrão de clonagem | Não diretamente para o CDI | Sim |
+
+### 6.3. Consultando os StorageProfiles
+
+```bash
+oc get storageprofile
+```
+
+Ou:
+
+```bash
+oc get storageprofiles
+```
+
+Para consultar um perfil específico:
+
+```bash
+oc get storageprofile storage-virt -o yaml
+```
+
+Exemplo ilustrativo simplificado:
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: StorageProfile
+metadata:
+  name: storage-virt
+
+spec: {}
+
+status:
+  storageClass: storage-virt
+  provisioner: exemplo.csi.storage.com
+
+  claimPropertySets:
+    - accessModes:
+        - ReadWriteMany
+      volumeMode: Block
+
+    - accessModes:
+        - ReadWriteOnce
+      volumeMode: Filesystem
+```
+
+Nesse exemplo, o perfil apresenta combinações conhecidas para a classe de armazenamento.
+
+Os campos mais relevantes são:
+
+| Campo | Significado |
+|---|---|
+| `metadata.name` | StorageClass correspondente |
+| `spec.claimPropertySets` | Configurações personalizadas pelo administrador |
+| `status.claimPropertySets` | Combinações identificadas e disponibilizadas pelo CDI |
+| `status.provisioner` | Provisionador associado |
+| `status.storageClass` | StorageClass correspondente |
+
+### 6.4. Obtendo um inventário dos perfis
+
+```bash
+oc get storageprofile -o json | jq -r '
+  .items[] |
+  .metadata.name as $sc |
+  (.status.claimPropertySets // [])[] |
+  [
+    $sc,
+    (.accessModes | join(",")),
+    .volumeMode
+  ] | @tsv
+'
+```
+
+Exemplo ilustrativo:
+
+```text
+storage-virt       ReadWriteMany   Block
+storage-virt       ReadWriteOnce   Filesystem
+storage-general    ReadWriteOnce   Filesystem
+storage-shared     ReadWriteMany   Filesystem
+```
+
+Esse comando é uma boa forma de iniciar a avaliação da infraestrutura disponível para virtualização.
+
+### 6.5. Quando o CDI não reconhece o provisionador
+
+A documentação informa que uma seção `status` vazia em um StorageProfile pode indicar que o CDI não reconhece o provisionador.
+
+Exemplo:
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: StorageProfile
+metadata:
+  name: storage-externo
+
+spec: {}
+
+status: {}
+```
+
+Nesse cenário, pode ser necessário configurar explicitamente os parâmetros do perfil.
+
+Isso é particularmente relevante em ambientes que utilizam soluções corporativas de storage com drivers CSI de terceiros.
+
+### 6.6. Personalizando um StorageProfile
+
+Primeiro, é necessário confirmar que o backend e o driver CSI realmente suportam a combinação desejada.
+
+Depois, podemos editar o recurso:
+
+```bash
+oc edit storageprofile storage-virt
+```
+
+Exemplo de configuração personalizada para uma classe previamente validada com RWX Block:
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: StorageProfile
+metadata:
+  name: storage-virt
+
+spec:
+  claimPropertySets:
+    - accessModes:
+        - ReadWriteMany
+      volumeMode: Block
+```
+
+> **Atenção:** configurar `ReadWriteMany` e `Block` no StorageProfile não adiciona essas capacidades ao backend. Uma configuração incompatível pode causar falhas de provisionamento.
+
+A documentação também alerta que, quando um DataVolume omite atributos necessários e esses atributos não estão disponíveis no StorageProfile, o PVC correspondente pode não ser criado.
+
+Esse comportamento será importante na próxima aula, quando estudaremos o CDI e os DataVolumes.
+
+---
+
+## 7. PersistentVolumeClaim — Representação do disco da VM
+
+No OpenShift Virtualization, um disco persistente pode ser disponibilizado para uma máquina virtual utilizando um PVC.
+
+Considere o seguinte exemplo didático.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vm-rhel-9-rootdisk
+  namespace: virt-lab
+
+spec:
+  storageClassName: storage-virt
+
+  accessModes:
+    - ReadWriteMany
+
+  volumeMode: Block
+
+  resources:
+    requests:
+      storage: 120Gi
+```
+
+### 7.1. Entendendo a configuração
+
+| Campo | Valor | Finalidade |
+|---|---|---|
+| `storageClassName` | `storage-virt` | Seleciona a classe de armazenamento |
+| `accessModes` | `ReadWriteMany` | Solicita acesso compartilhado entre nodes |
+| `volumeMode` | `Block` | Solicita um dispositivo de bloco |
+| `storage` | `120Gi` | Solicita a capacidade do volume |
+
+Esse PVC representa uma solicitação de armazenamento.
+
+A simples criação desse recurso não instala um sistema operacional no disco.
+
+Para transformar esse armazenamento em um disco inicializável, precisamos de um processo de preparação, importação ou clonagem da imagem.
+
+É justamente nesse ponto que entra o CDI, assunto da Aula 05.
+
+### 7.2. Associação do PVC à VM
+
+O trecho abaixo representa parte da configuração de uma VM utilizando um PVC existente.
+
+```yaml
+spec:
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+            - name: rootdisk
+              disk:
+                bus: virtio
+
+      volumes:
+        - name: rootdisk
+          persistentVolumeClaim:
+            claimName: vm-rhel-9-rootdisk
+```
+
+Observe a ligação entre os dois campos.
+
+```yaml
+disks:
+  - name: rootdisk
+```
+
+```yaml
+volumes:
+  - name: rootdisk
+```
+
+O primeiro descreve o dispositivo apresentado à máquina virtual.
+
+O segundo informa a origem do armazenamento associado ao dispositivo.
+
+```mermaid
+flowchart LR
+    subgraph VM["VirtualMachine"]
+        DISK["Disco virtual<br/>rootdisk"]
+        VOL["Volume<br/>rootdisk"]
+
+        DISK --> VOL
+    end
+
+    VOL --> PVC["PVC<br/>vm-rhel-9-rootdisk"]
+    PVC --> PV["PersistentVolume"]
+    PV --> BACKEND["Storage Backend"]
+```
+
+### 7.3. Consultando os discos persistentes
+
+```bash
+oc get pvc -n virt-lab
+```
+
+Exemplo:
+
+```text
+NAME                 STATUS   CAPACITY   ACCESS MODES   STORAGECLASS
+vm-rhel-9-rootdisk   Bound    120Gi      RWX            storage-virt
+```
+
+Uma consulta mais completa:
+
+```bash
+oc get pvc -n virt-lab \
+  -o custom-columns='NAME:.metadata.name,STATUS:.status.phase,CLASS:.spec.storageClassName,ACCESS:.spec.accessModes,MODE:.spec.volumeMode,SIZE:.status.capacity.storage'
+```
+
+Exemplo:
+
+```text
+NAME                 STATUS   CLASS          ACCESS           MODE    SIZE
+vm-rhel-9-rootdisk   Bound    storage-virt   [ReadWriteMany]  Block   120Gi
+```
+
+Para consultar o PV associado:
+
+```bash
+oc get pvc vm-rhel-9-rootdisk \
+  -n virt-lab \
+  -o jsonpath='{.spec.volumeName}{"\n"}'
+```
+
+Depois:
+
+```bash
+oc describe pv <nome-do-pv>
+```
+
+Essa sequência permite acompanhar a relação completa entre a VM e o armazenamento provisionado.
+
+---
+
+## 8. VolumeMode — Block versus Filesystem
+
+Chegamos a uma das diferenças mais importantes para quem já administra PVCs em ambientes OpenShift tradicionais.
+
+O campo `volumeMode` determina como o armazenamento será apresentado ao consumidor.
+
+Os dois modos que precisamos compreender são:
+
+- `Filesystem`
+- `Block`
+
+### 8.1. Filesystem
+
+```yaml
+volumeMode: Filesystem
+```
+
+Nesse modo, o armazenamento é disponibilizado como um sistema de arquivos.
+
+Quando utilizado para armazenar discos de uma VM, existem camadas adicionais entre o sistema operacional convidado e o backend.
+
+```mermaid
+flowchart TB
+    A["Aplicação dentro da VM"]
+    B["Filesystem do sistema operacional convidado"]
+    C["Disco virtual"]
+    D["QEMU"]
+    E["Arquivo de imagem do disco"]
+    F["Filesystem do volume de infraestrutura"]
+    G["Storage Backend"]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+    F --> G
+
+    style E fill:#fef3c7,stroke:#d97706,color:#000
+    style F fill:#fef3c7,stroke:#d97706,color:#000
+```
+
+O disco virtual pode ser armazenado como um arquivo dentro do sistema de arquivos disponibilizado pelo volume.
+
+Isso introduz camadas adicionais de armazenamento e uma necessidade de considerar a sobrecarga do sistema de arquivos.
+
+### 8.2. Block
+
+```yaml
+volumeMode: Block
+```
+
+Nesse modo, o volume é disponibilizado como um dispositivo de bloco bruto.
+
+A máquina virtual utiliza o dispositivo por meio de sua camada de virtualização.
+
+```mermaid
+flowchart TB
+    A["Aplicação dentro da VM"]
+    B["Filesystem do sistema operacional convidado"]
+    C["Disco virtual"]
+    D["QEMU"]
+    E["Dispositivo de bloco"]
+    F["Storage Backend"]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+
+    style E fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+A documentação do OpenShift Virtualization 4.22 recomenda o modo Block porque ele apresenta desempenho significativamente melhor para discos de máquinas virtuais.
+
+O motivo está relacionado à eliminação de camadas adicionais, como o sistema de arquivos intermediário e o arquivo de imagem do disco.
+
+### 8.3. Comparação
+
+| Característica | Filesystem | Block |
+|---|---|---|
+| Apresentação ao consumidor | Sistema de arquivos | Dispositivo de bloco |
+| Armazenamento do disco virtual | Arquivo de imagem | Dispositivo de bloco |
+| Camadas intermediárias | Mais | Menos |
+| Overhead de filesystem na infraestrutura | Presente | Evitado nessa camada |
+| Recomendação para discos de VMs | Alternativa conforme backend | Preferencial |
+| Pode suportar RWX | Depende do CSI | Depende do CSI |
+| Pode suportar Live Migration | Sim, com requisitos atendidos | Sim, com requisitos atendidos |
+
+### 8.4. Block significa que o RHCOS não terá filesystem?
+
+Não.
+
+Essa é uma distinção fundamental.
+
+O `volumeMode: Block` refere-se à forma como o armazenamento é apresentado pela infraestrutura à camada de virtualização.
+
+Dentro da VM, o sistema operacional continua administrando suas partições e sistemas de arquivos.
+
+```mermaid
+flowchart TB
+    subgraph GUEST["Worker virtual RHCOS"]
+        FS["Filesystem do RHCOS"]
+        PART["Partições"]
+        DISK["Disco virtual"]
+
+        FS --> PART
+        PART --> DISK
+    end
+
+    DISK --> QEMU["QEMU"]
+
+    subgraph MGMT["Management Cluster"]
+        PVC["PVC — volumeMode: Block"]
+        PV["PersistentVolume"]
+
+        PVC --> PV
+    end
+
+    QEMU --> PVC
+    PV --> STORAGE["Storage físico"]
+```
+
+Portanto, é perfeitamente possível possuir um PVC Block no Management Cluster e um sistema de arquivos convencional dentro da VM.
+
+---
+
+## 9. AccessModes — RWO versus RWX
+
+O campo `accessModes` representa outra dimensão da configuração de armazenamento.
+
+Enquanto `volumeMode` determina como o volume é apresentado, `accessModes` determina as possibilidades de acesso ao volume.
+
+### 9.1. ReadWriteOnce — RWO
+
+```yaml
+accessModes:
+  - ReadWriteOnce
+```
+
+Permite que o volume seja utilizado em modo de leitura e escrita por um único node de cada vez.
+
+```mermaid
+flowchart TB
+    N1["worker-0"]
+    N2["worker-1"]
+    N3["worker-2"]
+
+    PVC["PVC RWO"]
+
+    N1 -->|"Leitura e escrita"| PVC
+    N2 -.->|"Sem acesso simultâneo"| PVC
+    N3 -.->|"Sem acesso simultâneo"| PVC
+
+    style N1 fill:#dcfce7,stroke:#16a34a,color:#000
+    style N2 fill:#eeeeee,stroke:#999999,color:#555
+    style N3 fill:#eeeeee,stroke:#999999,color:#555
+```
+
+É importante lembrar que `ReadWriteOnce` se refere ao node, e não necessariamente a um único Pod.
+
+Uma VM pode executar normalmente com um volume RWO.
+
+A limitação relevante surge quando precisamos realizar Live Migration entre diferentes servidores físicos.
+
+### 9.2. ReadWriteMany — RWX
+
+```yaml
+accessModes:
+  - ReadWriteMany
+```
+
+Permite que o volume seja disponibilizado para leitura e escrita por múltiplos nodes.
+
+```mermaid
+flowchart TB
+    N1["worker-0"]
+    N2["worker-1"]
+    N3["worker-2"]
+
+    PVC["PVC RWX"]
+
+    N1 -->|"Acesso compartilhado"| PVC
+    N2 -->|"Acesso compartilhado"| PVC
+    N3 -->|"Acesso compartilhado"| PVC
+
+    style PVC fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+Essa capacidade permite que os servidores de origem e destino tenham acesso ao armazenamento necessário durante uma Live Migration.
+
+### 9.3. Comparação operacional
+
+| Característica | RWO | RWX |
+|---|---|---|
+| Escrita simultânea por múltiplos nodes | Não | Sim |
+| Execução convencional de VM | Sim | Sim |
+| Live Migration de VM com esse PVC | Não | Sim, atendidos os demais requisitos |
+| Utilização como root disk de worker HCP migrável | Inadequado | Recomendado |
+| Mapeamento de infraestrutura pelo KubeVirt CSI 4.22 | Não atende ao requisito documentado | Atende ao requisito de acesso |
+
+### 9.4. RWX significa que duas VMs podem utilizar livremente o mesmo disco?
+
+Não devemos interpretar a capacidade RWX dessa forma.
+
+Ela permite o acesso compartilhado disponibilizado pelo backend.
+
+A consistência dos dados depende também de como os consumidores coordenam as operações de escrita.
+
+No caso de uma Live Migration, o mecanismo de virtualização coordena a transição da execução entre origem e destino.
+
+Isso não equivale a autorizar dois sistemas operacionais independentes a escreverem simultaneamente no mesmo disco de sistema operacional.
+
+> **Cuidado:** não utilize a capacidade RWX como justificativa para associar indiscriminadamente o mesmo disco de boot a máquinas virtuais diferentes.
+
+---
+
+## 10. Combinando Block, Filesystem, RWO e RWX
+
+Um erro comum durante o planejamento é tratar `Block` como sinônimo de RWO e `Filesystem` como sinônimo de RWX.
+
+São características independentes.
+
+Dependendo do backend e do provisionador CSI, podemos encontrar diferentes combinações.
+
+| AccessMode | VolumeMode | Execução de VM | Live Migration pelo critério de storage | Avaliação para HCP |
+|---|---|---|---|---|
+| RWO | Filesystem | Sim | Não | Inadequado para workers migráveis |
+| RWO | Block | Sim | Não | Bom potencial de desempenho, com restrição de mobilidade |
+| RWX | Filesystem | Sim | Sim | Possível, com overhead adicional |
+| **RWX** | **Block** | **Sim** | **Sim** | **Combinação preferencial** |
+
+Todas as combinações dependem do suporte efetivo do driver CSI e do backend.
+
+### 10.1. Matriz de decisão
+
+```mermaid
+flowchart TD
+    START["Avaliação da StorageClass"]
+
+    RWX{"Suporta RWX?"}
+    BLOCK{"Suporta Block com RWX?"}
+
+    A["Sem suporte à Live Migration<br/>para VMs com esse PVC"]
+    B["RWX + Filesystem<br/>Avaliar desempenho e overhead"]
+    C["RWX + Block<br/>Combinação preferencial"]
+
+    START --> RWX
+
+    RWX -->|Não| A
+    RWX -->|Sim| BLOCK
+
+    BLOCK -->|Não| B
+    BLOCK -->|Sim| C
+
+    style A fill:#fee2e2,stroke:#dc2626,color:#000
+    style B fill:#fef3c7,stroke:#d97706,color:#000
+    style C fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+Para a arquitetura que estamos estudando, a pergunta que precisamos fazer ao fabricante da solução de storage é bastante específica.
+
+> O driver CSI suporta provisionamento dinâmico de PVCs com `accessModes: ReadWriteMany` e `volumeMode: Block` simultaneamente, em uma configuração suportada para OpenShift Virtualization 4.22?
+
+Essa pergunta é mais relevante do que simplesmente perguntar se a solução oferece storage compartilhado.
+
+---
+
+## 11. Exemplo com OpenShift Data Foundation — Ceph RBD versus CephFS
+
+A documentação oficial de virtualização utiliza o OpenShift Data Foundation como exemplo e recomenda volumes Ceph RBD em preferência a CephFS para armazenamento de discos de VMs.
+
+### 11.1. Ceph RBD
+
+O Ceph RBD fornece armazenamento orientado a dispositivos de bloco.
+
+Em uma configuração compatível, permite utilizar a combinação desejada para os discos das VMs.
+
+```yaml
+accessModes:
+  - ReadWriteMany
+
+volumeMode: Block
+```
+
+### 11.2. CephFS
+
+O CephFS disponibiliza um sistema de arquivos compartilhado.
+
+Uma configuração típica pode utilizar:
+
+```yaml
+accessModes:
+  - ReadWriteMany
+
+volumeMode: Filesystem
+```
+
+### 11.3. Comparação para virtualização
+
+| Característica | Ceph RBD | CephFS |
+|---|---|---|
+| Natureza do armazenamento | Bloco | Sistema de arquivos |
+| Modo preferencial para o exemplo | Block | Filesystem |
+| RWX para virtualização | Conforme suporte do CSI em Block | Conforme suporte do CSI em Filesystem |
+| Arquivo intermediário de disco em modo Filesystem | Evitado no modo Block | Presente |
+| Recomendação para discos de VMs | Preferencial | Alternativa |
+
+Um ponto importante é que possuir uma solução de armazenamento distribuído não significa que todos os formatos de consumo terão o mesmo desempenho.
+
+A escolha do modo de volume continua sendo relevante mesmo quando as StorageClasses utilizam uma infraestrutura física comum.
+
+---
+
+## 12. Storage compartilhado e Live Migration
+
+A Live Migration permite transferir a execução de uma VM entre servidores físicos durante operações planejadas de manutenção.
+
+Esse será um recurso fundamental para atualizar e administrar nosso Management Cluster sem provocar indisponibilidade desnecessária dos workers dos Hosted Clusters.
+
+### 12.1. Estado inicial
+
+Considere um worker virtual executando no servidor físico `worker-0`.
+
+```mermaid
+flowchart TB
+    subgraph A["worker-0 — rack-a"]
+        VM["Worker VM<br/>hc-prod-01"]
+        POD["virt-launcher origem"]
+
+        VM --> POD
+    end
+
+    subgraph B["worker-2 — rack-b"]
+        FREE["Capacidade disponível"]
+    end
+
+    PVC["PVC RWX + Block<br/>Root Disk"]
+    STORAGE["Storage compartilhado"]
+
+    POD --> PVC
+    PVC --> STORAGE
+```
+
+### 12.2. Durante a Live Migration
+
+O destino precisa acessar o mesmo armazenamento utilizado pela VM de origem.
+
+```mermaid
+flowchart TB
+    subgraph A["worker-0 — Origem"]
+        SOURCE["virt-launcher origem"]
+    end
+
+    subgraph B["worker-2 — Destino"]
+        TARGET["virt-launcher destino"]
+    end
+
+    SOURCE -->|"Transferência de memória<br/>e estado de execução"| TARGET
+
+    SOURCE --> ROOT["PVC RWX<br/>Root Disk"]
+    TARGET --> ROOT
+
+    SOURCE --> DATA["PVC RWX<br/>Disco adicional"]
+    TARGET --> DATA
+
+    ROOT --> STORAGE["Storage compartilhado"]
+    DATA --> STORAGE
+
+    style SOURCE fill:#fef3c7,stroke:#d97706,color:#000
+    style TARGET fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+Na arquitetura com armazenamento compartilhado, a origem e o destino podem acessar os mesmos discos durante a transição.
+
+Isso permite que o processo de migração se concentre na transferência do estado de execução da máquina virtual.
+
+### 12.3. Após a Live Migration
+
+```mermaid
+flowchart TB
+    subgraph A["worker-0 — Origem"]
+        FREE["Servidor liberado<br/>para manutenção"]
+    end
+
+    subgraph B["worker-2 — Destino"]
+        VM["Worker VM<br/>hc-prod-01"]
+        POD["virt-launcher destino"]
+
+        VM --> POD
+    end
+
+    POD --> ROOT["PVC RWX<br/>Root Disk"]
+    POD --> DATA["PVC RWX<br/>Disco adicional"]
+
+    ROOT --> STORAGE["Storage compartilhado"]
+    DATA --> STORAGE
+```
+
+Os discos persistentes continuam disponíveis no backend compartilhado.
+
+### 12.4. Por que RWO impede essa operação?
+
+Com RWO, o volume não atende ao requisito de acesso simultâneo pelos nodes de origem e destino.
+
+```mermaid
+flowchart TB
+    SOURCE["worker-0<br/>virt-launcher origem"]
+    TARGET["worker-2<br/>virt-launcher destino"]
+
+    PVC["PVC RWO"]
+
+    SOURCE -->|"Volume em utilização"| PVC
+    TARGET -.->|"Acesso simultâneo indisponível"| PVC
+
+    FAIL["Live Migration inviável"]
+
+    TARGET --> FAIL
+
+    style FAIL fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+A documentação oficial estabelece que VMs com volumes RWO não podem realizar Live Migration.
+
+### 12.5. Todos os discos precisam ser compartilhados
+
+Considere uma VM com três discos.
+
+| Disco | AccessMode | VolumeMode |
+|---|---|---|
+| Root disk | RWX | Block |
+| Disco de dados 01 | RWX | Block |
+| Disco de dados 02 | RWO | Block |
+
+Essa VM não atende aos requisitos de armazenamento para Live Migration.
+
+O disco adicional RWO é suficiente para impedir a operação.
+
+Esse detalhe terá consequências importantes na arquitetura HCP, porque uma aplicação executada dentro de um Hosted Cluster pode ocasionar a associação de novos volumes ao worker virtual.
+
+### 12.6. RWX é suficiente para garantir Live Migration?
+
+Não.
+
+A documentação do OpenShift Virtualization 4.22 também estabelece outros requisitos.
+
+| Requisito | Motivo |
+|---|---|
+| Storage compartilhado RWX | Acesso aos discos pela origem e pelo destino |
+| CPU compatível | Execução da mesma VM no servidor de destino |
+| Memória disponível | Capacidade para acomodar a VM migrada |
+| Banda de rede suficiente | Transferência do estado de execução |
+| Ausência de dispositivos incompatíveis | Evitar impedimentos de mobilidade, como determinados dispositivos passthrough |
+| Scheduling compatível | Existência de um destino elegível |
+
+Portanto, a homologação do storage representa uma parte da validação de Live Migration.
+
+Estudaremos a operação completa na Aula 09.
+
+---
+
+## 13. Arquitetura específica de storage para Hosted Control Planes
+
+Agora vamos aplicar os conceitos anteriores à arquitetura que será efetivamente utilizada no projeto.
+
+O HyperShift permite configurar separadamente o armazenamento de três finalidades.
+
+| Finalidade | Parâmetro do `hcp` |
+|---|---|
+| Discos de sistema operacional dos workers | `--root-volume-storage-class` |
+| Persistência do etcd | `--etcd-storage-class` |
+| Mapeamento das StorageClasses para aplicações | `--infra-storage-class-mapping` |
+
+Esses parâmetros permitem controlar explicitamente quais classes serão utilizadas durante a criação de um Hosted Cluster.
+
+### 13.1. Root volume dos workers
+
+Cada worker virtual precisa de um disco que hospede seu sistema operacional.
+
+Para selecionar a StorageClass correspondente:
+
+```bash
+--root-volume-storage-class=storage-virt
+```
+
+Em nosso projeto, a classe escolhida deverá atender preferencialmente à seguinte combinação:
+
+```yaml
+accessModes:
+  - ReadWriteMany
+
+volumeMode: Block
+```
+
+Arquitetura simplificada:
+
+```mermaid
+flowchart TB
+    NP["NodePool<br/>3 replicas"]
+
+    VM1["Worker VM 01"]
+    VM2["Worker VM 02"]
+    VM3["Worker VM 03"]
+
+    PVC1["Root PVC 01"]
+    PVC2["Root PVC 02"]
+    PVC3["Root PVC 03"]
+
+    SC["StorageClass<br/>storage-virt"]
+
+    NP --> VM1
+    NP --> VM2
+    NP --> VM3
+
+    VM1 --> PVC1
+    VM2 --> PVC2
+    VM3 --> PVC3
+
+    PVC1 --> SC
+    PVC2 --> SC
+    PVC3 --> SC
+
+    SC --> BACKEND["Storage RWX + Block"]
+```
+
+Nesse cenário, cada VM possui seu próprio disco de sistema operacional.
+
+O acesso RWX existe para permitir a mobilidade de cada VM entre os nodes físicos.
+
+### 13.2. Storage do etcd
+
+O etcd dos Hosted Clusters possui uma finalidade diferente dos discos dos workers.
+
+Seus volumes atendem aos componentes do control plane hospedados no Management Cluster.
+
+O parâmetro correspondente é:
+
+```bash
+--etcd-storage-class=storage-etcd
+```
+
+```mermaid
+flowchart TB
+    subgraph HCP["Hosted Control Plane"]
+        E1["etcd-0"]
+        E2["etcd-1"]
+        E3["etcd-2"]
+
+        P1["PVC etcd-0"]
+        P2["PVC etcd-1"]
+        P3["PVC etcd-2"]
+
+        E1 --> P1
+        E2 --> P2
+        E3 --> P3
+    end
+
+    SC["StorageClass storage-etcd"]
+
+    P1 --> SC
+    P2 --> SC
+    P3 --> SC
+
+    SC --> STORAGE["Backend de armazenamento"]
+```
+
+O requisito de RWX utilizado para a Live Migration dos workers virtuais não deve ser automaticamente aplicado aos PVCs do etcd.
+
+São consumidores diferentes, com requisitos distintos.
+
+Para o etcd, precisamos priorizar principalmente:
+
+- Baixa latência.
+- Estabilidade de escrita.
+- Disponibilidade.
+- Persistência.
+- Distribuição adequada dos componentes e do armazenamento.
+- Capacidade de recuperação.
+
+A documentação consultada para esta aula confirma a possibilidade de selecionar uma StorageClass específica para o etcd, mas não estabelece, nesse procedimento, um valor único de latência ou dimensionamento aplicável a todos os projetos.
+
+### 13.3. Separação recomendada
+
+Uma proposta inicial de organização seria:
+
+| StorageClass | Consumidor | Característica desejada |
+|---|---|---|
+| `storage-virt` | Root disks das VMs | RWX Block |
+| `storage-etcd` | etcd dos Hosted Clusters | Baixa latência e alta disponibilidade |
+| `storage-hcp-apps` | Volumes mapeados pelo KubeVirt CSI | Preferencialmente RWX Block |
+| `storage-general` | Workloads convencionais do Management Cluster | Conforme necessidade |
+
+Essa separação é uma recomendação de projeto. Não existe uma obrigatoriedade de possuir quatro backends ou quatro StorageClasses diferentes.
+
+Também é importante observar que StorageClasses distintas utilizando o mesmo backend físico podem compartilhar o mesmo domínio de falha e disputar os mesmos recursos de desempenho.
+
+---
+
+## 14. KubeVirt CSI — Storage para as aplicações dos Hosted Clusters
+
+Este é provavelmente o conceito mais importante desta aula para nossa arquitetura HCP.
+
+Até aqui estudamos como o Management Cluster disponibiliza armazenamento para as máquinas virtuais.
+
+Agora precisamos compreender como uma aplicação executada dentro de um Hosted Cluster obtém um volume persistente.
+
+### 14.1. O problema arquitetural
+
+Considere um Hosted Cluster chamado `hc-prod-01`.
+
+Dentro dele, uma aplicação PostgreSQL solicita um PVC de 100 GiB.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: banco-dados
+
+spec:
+  storageClassName: storage-prod
+
+  accessModes:
+    - ReadWriteOnce
+
+  volumeMode: Filesystem
+
+  resources:
+    requests:
+      storage: 100Gi
+```
+
+A aplicação conhece a API do Hosted Cluster.
+
+O backend de armazenamento está integrado ao Management Cluster.
+
+Precisamos de um mecanismo que permita relacionar essas duas camadas.
+
+Essa é uma das funções do **KubeVirt CSI**.
+
+### 14.2. Arquitetura do KubeVirt CSI
+
+```mermaid
+flowchart TB
+    subgraph GUEST["Hosted Cluster — hc-prod-01"]
+
+        APP["Pod PostgreSQL"]
+
+        GPVC["PVC postgres-data<br/>100 GiB<br/>RWO Filesystem"]
+
+        GSC["StorageClass storage-prod"]
+
+        GCSI["KubeVirt CSI"]
+
+        APP --> GPVC
+        GPVC --> GSC
+        GSC --> GCSI
+
+    end
+
+    subgraph MGMT["Management Cluster"]
+
+        MAP["Mapeamento de StorageClasses"]
+
+        ISC["StorageClass storage-hcp-apps"]
+
+        IPVC["Volume de infraestrutura<br/>RWX Block"]
+
+        ICSI["CSI da infraestrutura"]
+
+        VM["Worker virtual"]
+
+        MAP --> ISC
+        ISC --> IPVC
+        IPVC --> ICSI
+
+        IPVC -->|"Disco disponibilizado"| VM
+
+    end
+
+    GCSI --> MAP
+
+    ICSI --> BACKEND["Storage compartilhado"]
+
+    VM -.->|"Executa"| APP
+
+    style GPVC fill:#dbeafe,stroke:#2563eb,color:#000
+    style IPVC fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+O diagrama representa o fluxo lógico de provisionamento, abstraindo os recursos intermediários da implementação CSI.
+
+### 14.3. Mapeamento de StorageClasses
+
+A documentação oficial permite mapear uma StorageClass da infraestrutura para uma StorageClass disponibilizada dentro do Hosted Cluster.
+
+Por exemplo:
+
+```bash
+--infra-storage-class-mapping=storage-hcp-apps/storage-prod
+```
+
+A interpretação é:
+
+| Elemento | Valor |
+|---|---|
+| StorageClass do Management Cluster | `storage-hcp-apps` |
+| StorageClass exposta ao Hosted Cluster | `storage-prod` |
+
+Também é possível utilizar esse argumento múltiplas vezes durante a criação do Hosted Cluster.
+
+Exemplo conceitual de parâmetros que utilizaremos futuramente:
+
+```bash
+--root-volume-storage-class=storage-virt \
+--etcd-storage-class=storage-etcd \
+--infra-storage-class-mapping=storage-hcp-apps/storage-prod \
+--infra-storage-class-mapping=storage-premium/storage-premium
+```
+
+Esse trecho representa somente os parâmetros relacionados ao armazenamento. O comando completo de criação do Hosted Cluster será estudado na Fase 4.
+
+---
+
+## 15. Por que uma aplicação RWO precisa de RWX na infraestrutura?
+
+Essa é uma dúvida natural e merece uma explicação detalhada.
+
+Considere a seguinte configuração.
+
+### Dentro do Hosted Cluster
+
+```yaml
+accessModes:
+  - ReadWriteOnce
+
+volumeMode: Filesystem
+```
+
+### Na infraestrutura do Management Cluster
+
+```yaml
+accessModes:
+  - ReadWriteMany
+
+volumeMode: Block
+```
+
+À primeira vista, pode parecer contraditório.
+
+Entretanto, estamos tratando de dois níveis diferentes de armazenamento.
+
+### 15.1. Perspectiva do Hosted Cluster
+
+A aplicação precisa que o volume seja utilizado por um worker virtual de cada vez.
+
+O Hosted Cluster oferece a semântica RWO solicitada pela aplicação.
+
+### 15.2. Perspectiva do Management Cluster
+
+O worker virtual pode precisar migrar entre dois servidores físicos.
+
+Durante a Live Migration, ambos os servidores precisam acessar o armazenamento relacionado à VM.
+
+Portanto, na camada de infraestrutura, o volume precisa atender aos requisitos de compartilhamento necessários para a mobilidade da máquina virtual.
+
+```mermaid
+flowchart TB
+    subgraph HC["Hosted Cluster"]
+        APP["PostgreSQL"]
+        PVC["PVC da aplicação<br/>RWO + Filesystem"]
+
+        APP --> PVC
+    end
+
+    subgraph MGMT["Management Cluster"]
+
+        subgraph N1["worker-0 físico"]
+            VM1["Worker virtual<br/>Origem"]
+        end
+
+        subgraph N2["worker-2 físico"]
+            VM2["Worker virtual<br/>Destino da migração"]
+        end
+
+        SHARED["Volume da infraestrutura<br/>RWX + Block"]
+
+        VM1 --> SHARED
+        VM2 --> SHARED
+
+        VM1 -->|"Live Migration"| VM2
+
+    end
+
+    PVC -.->|"KubeVirt CSI"| SHARED
+
+    SHARED --> STORAGE["Backend compartilhado"]
+```
+
+> **Conclusão operacional:** uma aplicação pode solicitar RWO dentro do Hosted Cluster e, ao mesmo tempo, depender de RWX na infraestrutura do Management Cluster para preservar a capacidade de Live Migration do worker virtual.
+
+Essa é uma das principais diferenças em relação à administração de storage em um cluster OpenShift convencional.
+
+---
+
+## 16. Capacidades e limitações do KubeVirt CSI no OpenShift 4.22
+
+A documentação oficial do OpenShift 4.22 estabelece que o KubeVirt CSI suporta o mapeamento de StorageClasses de infraestrutura capazes de oferecer acesso RWX.
+
+Também apresenta as capacidades resultantes dentro do Hosted Cluster.
+
+### 16.1. Matriz de compatibilidade
+
+| Infraestrutura | Capacidade no Hosted Cluster | Live Migration |
+|---|---|---|
+| RWX Block | RWO Block | Suportada pelo critério de storage |
+| RWX Block | RWO Filesystem | Suportada pelo critério de storage |
+| RWX Block | RWX Block | Suportada pelo critério de storage |
+| RWX Filesystem | RWO Block ou Filesystem | Suportada, com consideração de desempenho |
+| RWX Filesystem | RWX Block | Suportada, com consideração de desempenho |
+| RWO Block | Cenários RWO descritos na matriz oficial | Não suportada |
+| RWO Filesystem | Cenários RWO descritos na matriz oficial | Não suportada |
+
+Embora a tabela oficial descreva o comportamento de infraestrutura RWO, a mesma documentação restringe o mapeamento suportado pelo KubeVirt CSI a classes com capacidade RWX. Portanto, não devemos projetar novos mapeamentos HCP utilizando uma classe exclusivamente RWO.
+
+### 16.2. Limitação importante — RWX Filesystem dentro do Hosted Cluster
+
+A solução básica com KubeVirt CSI disponibiliza as seguintes capacidades documentadas:
+
+- RWO Block.
+- RWO Filesystem.
+- RWX Block.
+- Snapshots, conforme configuração.
+- Clonagem CSI.
+
+Observe que RWX Block e RWX Filesystem são necessidades distintas.
+
+A capacidade de fornecer RWX Block não significa que a aplicação terá um sistema de arquivos compartilhado do tipo RWX Filesystem.
+
+Considere as seguintes aplicações.
+
+| Aplicação | Necessidade | KubeVirt CSI básico |
+|---|---|---|
+| PostgreSQL com volume RWO | RWO Filesystem | Atende ao modelo documentado |
+| Aplicação que consome dispositivo de bloco | RWO Block | Atende |
+| Aplicação especializada em bloco compartilhado | RWX Block | Atende ao modelo documentado |
+| Aplicação com filesystem compartilhado entre réplicas | RWX Filesystem | Exige avaliação de solução adicional |
+
+A documentação apresenta o OpenShift Data Foundation como uma opção para cenários que necessitam de capacidades ampliadas, incluindo RWX File.
+
+### 16.3. Alternativas arquiteturais documentadas
+
+| Arquitetura | Características |
+|---|---|
+| KubeVirt CSI | Integra o storage da infraestrutura ao Hosted Cluster e atende aos requisitos básicos documentados |
+| ODF em modo externo | Utiliza um Red Hat Ceph Storage independente e possui menor footprint no cluster consumidor |
+| ODF em modo interno | Possui maior footprint e oferece um ambiente autocontido com capacidades ampliadas |
+
+Essa decisão deve considerar os requisitos reais das aplicações que serão hospedadas.
+
+Não precisamos aprofundar a instalação do ODF neste momento, mas precisamos identificar antecipadamente se algum Hosted Cluster exigirá capacidades que ultrapassam as disponibilizadas pelo KubeVirt CSI básico.
+
+---
+
+## 17. Validando a capacidade de Live Migration dos workers HCP
+
+O OpenShift 4.22 disponibiliza uma condição específica no recurso `NodePool` que permite identificar se os workers KubeVirt atendem aos requisitos de Live Migration.
+
+A condição é:
+
+```text
+KubeVirtNodesLiveMigratable
+```
+
+Essa será uma das verificações mais importantes após o provisionamento dos Hosted Clusters.
+
+### 17.1. Consultando o NodePool
+
+Após a criação de um Hosted Cluster, poderemos consultar:
+
+```bash
+oc get nodepool -A
+```
+
+Exemplo ilustrativo:
+
+```text
+NAMESPACE   NAME                CLUSTER       DESIRED NODES
+clusters    hc-prod-01-workers  hc-prod-01    3
+```
+
+Para visualizar a condição de migração:
+
+```bash
+oc get nodepool hc-prod-01-workers \
+  -n clusters \
+  -o json | jq '
+    .status.conditions[]
+    | select(
+        .type == "KubeVirtNodesLiveMigratable"
+      )
+  '
+```
+
+### 17.2. Resultado saudável
+
+Exemplo baseado na condição apresentada pela documentação oficial:
+
+```yaml
+type: KubeVirtNodesLiveMigratable
+status: "True"
+reason: AsExpected
+message: All is well
+```
+
+Isso indica que os workers avaliados atendem aos requisitos de migrabilidade verificados pelo NodePool.
+
+### 17.3. Resultado com problema de armazenamento
+
+```yaml
+type: KubeVirtNodesLiveMigratable
+status: "False"
+reason: DisksNotLiveMigratable
+message: |
+  3 of 3 machines are not live migratable
+```
+
+A documentação apresenta como causa um PVC que não possui armazenamento compartilhado.
+
+Nesse cenário, devemos identificar as VMIs e os respectivos discos.
+
+```bash
+oc get vmi -A -o wide
+```
+
+```bash
+oc get pvc -A \
+  -o custom-columns='NS:.metadata.namespace,PVC:.metadata.name,CLASS:.spec.storageClassName,ACCESS:.spec.accessModes,MODE:.spec.volumeMode'
+```
+
+Posteriormente, devemos relacionar os volumes encontrados com a configuração de cada máquina virtual.
+
+### 17.4. Impacto durante um upgrade do Management Cluster
+
+Considere o seguinte cenário.
+
+```mermaid
+flowchart TD
+    UPDATE["Upgrade do Management Cluster"]
+    DRAIN["Manutenção de um node físico"]
+
+    CHECK{"Workers virtuais<br/>são migráveis?"}
+
+    MIG["Live Migration para outros nodes"]
+    PROBLEM["Necessidade de tratar VMs<br/>não migráveis"]
+
+    OK["Manutenção com menor impacto"]
+    IMPACT["Risco de interrupção<br/>dos workers virtuais"]
+
+    UPDATE --> DRAIN
+    DRAIN --> CHECK
+
+    CHECK -->|Sim| MIG
+    CHECK -->|Não| PROBLEM
+
+    MIG --> OK
+    PROBLEM --> IMPACT
+
+    style OK fill:#dcfce7,stroke:#16a34a,color:#000
+    style IMPACT fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+A documentação destaca que a ausência de Live Migration afeta a capacidade de atualizar a infraestrutura que hospeda as VMs KubeVirt.
+
+Por isso, a condição `KubeVirtNodesLiveMigratable` deverá fazer parte do checklist operacional antes de manutenções.
+
+> **Importante:** Live Migration protege principalmente as operações planejadas. Uma falha abrupta de um servidor físico pode resultar em reinicialização das VMs anteriormente hospedadas nele. Storage RWX não elimina essa possibilidade.
+
+---
+
+## 18. Laboratório prático — Homologando uma StorageClass para virtualização
+
+Antes de provisionar nosso primeiro Hosted Cluster, devemos realizar uma validação inicial da infraestrutura de armazenamento.
+
+Como ainda não definimos o backend definitivo do laboratório, utilizaremos o nome fictício `storage-virt`.
+
+Substitua esse nome pela StorageClass existente em seu ambiente. Os resultados apresentados são ilustrativos.
+
+### 18.1. Etapa 1 — Inventariar as StorageClasses
+
+```bash
+oc get sc
+```
+
+Para obter uma visão resumida:
+
+```bash
+oc get sc \
+  -o custom-columns='NAME:.metadata.name,PROVISIONER:.provisioner,BINDING:.volumeBindingMode,RECLAIM:.reclaimPolicy,EXPANSION:.allowVolumeExpansion'
+```
+
+Identifique:
+
+- Provisionador.
+- Classe padrão.
+- Política de liberação.
+- Modo de binding.
+- Suporte à expansão.
+
+### 18.2. Etapa 2 — Consultar o StorageProfile
+
+```bash
+oc get storageprofile storage-virt -o yaml
+```
+
+Filtre as propriedades relevantes.
+
+```bash
+oc get storageprofile storage-virt \
+  -o json | jq '{
+    provisioner: .status.provisioner,
+    configured: .spec.claimPropertySets,
+    detected: .status.claimPropertySets
+  }'
+```
+
+Procure uma combinação contendo:
+
+```yaml
+accessModes:
+  - ReadWriteMany
+
+volumeMode: Block
+```
+
+Se ela não estiver presente, investigue o suporte oficial do provisionador antes de personalizar o StorageProfile.
+
+### 18.3. Etapa 3 — Criar um PVC de teste
+
+Utilizaremos o namespace `virt-lab` da aula anterior.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: teste-rwx-block
+  namespace: virt-lab
+spec:
+  storageClassName: storage-virt
+
+  accessModes:
+    - ReadWriteMany
+
+  volumeMode: Block
+
+  resources:
+    requests:
+      storage: 10Gi
+```
+
+Salve o exemplo como `teste-rwx-block.yaml` no seu ambiente de laboratório.
+
+Aplique:
+
+```bash
+oc apply -f teste-rwx-block.yaml
+```
+
+Acompanhe:
+
+```bash
+oc get pvc teste-rwx-block \
+  -n virt-lab -w
+```
+
+Para uma StorageClass com provisionamento imediato, o resultado esperado é semelhante ao seguinte.
+
+```text
+NAME              STATUS   CAPACITY   ACCESS MODES   STORAGECLASS
+teste-rwx-block   Bound    10Gi       RWX            storage-virt
+```
+
+### 18.4. Atenção ao WaitForFirstConsumer
+
+Se a StorageClass utilizar:
+
+```yaml
+volumeBindingMode: WaitForFirstConsumer
+```
+
+Um PVC pode permanecer em `Pending` enquanto aguarda um consumidor que permita determinar a localização adequada para o volume.
+
+Portanto, consulte a configuração antes de considerar o estado `Pending` uma falha.
+
+```bash
+oc get sc storage-virt \
+  -o jsonpath='{.volumeBindingMode}{"\n"}'
+```
+
+Depois examine os eventos:
+
+```bash
+oc describe pvc teste-rwx-block -n virt-lab
+```
+
+### 18.5. Etapa 4 — Validar o PV provisionado
+
+```bash
+PV_NAME=$(oc get pvc teste-rwx-block \
+  -n virt-lab \
+  -o jsonpath='{.spec.volumeName}')
+```
+
+```bash
+oc get pv "$PV_NAME" -o json | jq '{
+  storageClass: .spec.storageClassName,
+  accessModes: .spec.accessModes,
+  volumeMode: .spec.volumeMode,
+  capacity: .spec.capacity,
+  driver: .spec.csi.driver,
+  reclaimPolicy: .spec.persistentVolumeReclaimPolicy
+}'
+```
+
+Exemplo esperado:
+
+```json
+{
+  "storageClass": "storage-virt",
+  "accessModes": [
+    "ReadWriteMany"
+  ],
+  "volumeMode": "Block",
+  "capacity": {
+    "storage": "10Gi"
+  },
+  "driver": "exemplo.csi.storage.com",
+  "reclaimPolicy": "Delete"
+}
+```
+
+### 18.6. Etapa 5 — Interpretar o resultado
+
+| Validação | O que comprova |
+|---|---|
+| StorageClass existente | Classe cadastrada no cluster |
+| StorageProfile preenchido | CDI possui informações sobre o provisionador |
+| PVC RWX Block criado | Solicitação aceita pela API |
+| PVC Bound | Volume associado a um PV |
+| PV RWX Block | Modos solicitados refletidos no volume provisionado |
+| VM inicializada pelo disco | Integração funcional com a virtualização |
+| Live Migration concluída | Validação prática da mobilidade da VM |
+
+> **Atenção:** um PVC em estado `Bound` não representa a homologação completa de Live Migration. Ainda precisamos executar uma VM utilizando o armazenamento e realizar uma migração real entre servidores físicos.
+
+### 18.7. Limpeza do teste
+
+Depois de verificar que o PVC pertence exclusivamente ao laboratório e não possui dados necessários:
+
+```bash
+oc delete pvc teste-rwx-block -n virt-lab
+```
+
+Confira a política de recuperação do PV antes de executar a exclusão em qualquer cenário que contenha dados relevantes.
+
+---
+
+## 19. Planejamento inicial de capacidade para múltiplos Hosted Clusters
+
+Precisamos incluir os discos das máquinas virtuais no dimensionamento de storage da infraestrutura.
+
+Considere o seguinte exemplo de planejamento.
+
+| Hosted Cluster | Workers | Disco por worker | Capacidade lógica |
+|---|---:|---:|---:|
+| hc-prod-01 | 6 | 120 GiB | 720 GiB |
+| hc-prod-02 | 6 | 120 GiB | 720 GiB |
+| hc-hml-01 | 3 | 120 GiB | 360 GiB |
+| hc-dev-01 | 3 | 120 GiB | 360 GiB |
+| **Total** | **18** | | **2.160 GiB** |
+
+Somente para os discos dos workers, temos aproximadamente **2,11 TiB de capacidade lógica solicitada**.
+
+O valor de 120 GiB é uma premissa didática de dimensionamento, não um requisito mínimo oficial apresentado nesta aula.
+
+Agora considere os demais consumidores.
+
+| Consumidor | Capacidade lógica estimada |
+|---|---:|
+| Discos dos workers | 2.160 GiB |
+| PVCs dos componentes etcd | 120 GiB |
+| Aplicações dos Hosted Clusters | 4.096 GiB |
+| Imagens, boot sources e volumes auxiliares | 300 GiB |
+| **Total** | **6.676 GiB** |
+
+Isso representa aproximadamente **6,52 TiB de capacidade lógica**.
+
+Ainda precisaríamos considerar:
+
+- Crescimento dos NodePools.
+- Adição de novos Hosted Clusters.
+- Snapshots.
+- Clonagem de discos.
+- Imagens em cache.
+- Overhead do backend.
+- Replicação ou mecanismo de proteção dos dados.
+- Capacidade reservada para manutenção e recuperação.
+- Política de thin provisioning.
+
+A capacidade bruta necessária dependerá da arquitetura do storage selecionado.
+
+### 19.1. Capacidade não é o único requisito
+
+Imagine uma infraestrutura capaz de fornecer 100 TiB, mas que apresenta latência elevada quando diversas VMs iniciam simultaneamente.
+
+Apesar da capacidade disponível, poderão ocorrer problemas durante:
+
+- Criação simultânea de Hosted Clusters.
+- Expansão de NodePools.
+- Reinicialização de servidores físicos.
+- Recuperação de múltiplas VMs.
+- Atualizações.
+- Operações intensivas de importação e clonagem.
+
+Por isso, o dimensionamento deve considerar separadamente:
+
+| Métrica | O que precisamos avaliar |
+|---|---|
+| Capacidade | Quantidade de dados armazenáveis |
+| IOPS | Quantidade de operações de entrada e saída |
+| Throughput | Volume de dados transferido |
+| Latência | Tempo de resposta das operações |
+| Concorrência | Quantidade de operações simultâneas |
+| Disponibilidade | Capacidade de continuar operando durante falhas |
+
+---
+
+## 20. Troubleshooting inicial de armazenamento
+
+### 20.1. Cenário 1 — DataVolume existe, mas o PVC não é criado
+
+Esse cenário pode ocorrer quando o CDI não consegue determinar parâmetros necessários para provisionar o volume.
+
+Investigue:
+
+```bash
+oc get dv -n virt-lab
+```
+
+```bash
+oc describe dv <nome-do-datavolume> -n virt-lab
+```
+
+```bash
+oc get storageprofile storage-virt -o yaml
+```
+
+Verifique:
+
+- Existência do StorageProfile.
+- Seção `status`.
+- `claimPropertySets`.
+- Parâmetros definidos no DataVolume.
+- Compatibilidade do provisionador.
+
+Aprofundaremos esse cenário na próxima aula.
+
+### 20.2. Cenário 2 — PVC permanece Pending
+
+```bash
+oc describe pvc <nome-do-pvc> -n virt-lab
+```
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+```bash
+oc get sc storage-virt -o yaml
+```
+
+Hipóteses iniciais:
+
+- `WaitForFirstConsumer`.
+- StorageClass inexistente.
+- Provisionador indisponível.
+- Capacidade insuficiente.
+- Combinação de acesso e volume incompatível.
+- Restrições de topologia.
+
+### 20.3. Cenário 3 — VM executa normalmente, mas não pode migrar
+
+Consulte os volumes da VM.
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '.spec.template.spec.volumes'
+```
+
+Consulte os PVCs.
+
+```bash
+oc get pvc -n virt-lab \
+  -o custom-columns='PVC:.metadata.name,ACCESS:.spec.accessModes,MODE:.spec.volumeMode'
+```
+
+Exemplo:
+
+```text
+PVC                   ACCESS           MODE
+vm-rhel-9-rootdisk    [ReadWriteMany]  Block
+vm-rhel-9-data        [ReadWriteOnce]  Block
+```
+
+Nesse cenário, o segundo disco impede o atendimento ao requisito de armazenamento compartilhado.
+
+### 20.4. Cenário 4 — NodePool não migrável após implantação de aplicações
+
+Considere um Hosted Cluster que inicialmente possuía todos os workers migráveis.
+
+Depois da implantação de aplicações com armazenamento persistente, uma condição do NodePool passa a indicar:
+
+```text
+KubeVirtNodesLiveMigratable=False
+```
+
+A investigação deve considerar:
+
+1. Discos de sistema operacional dos workers.
+2. Volumes adicionais associados às VMs.
+3. StorageClasses mapeadas pelo KubeVirt CSI.
+4. AccessModes dos volumes de infraestrutura.
+5. Mensagem detalhada da condição do NodePool.
+
+Não devemos concluir imediatamente que o root disk está incorreto. O impedimento pode estar associado a um volume adicional.
+
+### 20.5. Fluxo resumido de diagnóstico
+
+```mermaid
+flowchart TD
+    START["Problema de armazenamento na VM"]
+
+    PVC{"PVC existe?"}
+    BOUND{"PVC está Bound?"}
+    POD{"virt-launcher iniciou?"}
+    VM{"VM está Running?"}
+    MIG{"VM é migrável?"}
+
+    A["Investigar DataVolume<br/>CDI e StorageProfile"]
+    B["Investigar StorageClass<br/>CSI, capacidade e binding"]
+    C["Investigar attach, mount<br/>e eventos do Pod"]
+    D["Investigar disco e boot<br/>do sistema operacional"]
+    E["Verificar todos os PVCs<br/>RWX e demais requisitos"]
+    OK["Validação inicial concluída"]
+
+    START --> PVC
+    PVC -->|Não| A
+    PVC -->|Sim| BOUND
+
+    BOUND -->|Não| B
+    BOUND -->|Sim| POD
+
+    POD -->|Não| C
+    POD -->|Sim| VM
+
+    VM -->|Não| D
+    VM -->|Sim| MIG
+
+    MIG -->|Não| E
+    MIG -->|Sim| OK
+```
+
+---
+
+## 21. Checklist de homologação do storage para HCP
+
+Antes de considerar a infraestrutura de armazenamento preparada para receber Hosted Clusters, recomendo utilizar o seguinte checklist.
+
+### 21.1. Infraestrutura de armazenamento
+
+- [ ] Driver CSI suportado pelo OpenShift Container Platform 4.22.
+- [ ] Solução validada para os workloads de virtualização pretendidos.
+- [ ] Provisionamento dinâmico funcional.
+- [ ] Suporte a RWX confirmado.
+- [ ] Suporte a Block confirmado.
+- [ ] Suporte simultâneo a RWX e Block confirmado.
+- [ ] Capacidade e desempenho dimensionados.
+- [ ] Domínios de falha avaliados.
+- [ ] Política de recuperação dos volumes conhecida.
+
+### 21.2. OpenShift Virtualization
+
+- [ ] StorageClass padrão configurada.
+- [ ] Virt-default definida quando necessária.
+- [ ] StorageProfiles verificados.
+- [ ] Provisionadores desconhecidos pelo CDI identificados.
+- [ ] PVC RWX Block provisionado com sucesso.
+- [ ] VolumeSnapshotClass associada quando o provisionador suporta snapshots.
+- [ ] Criação de discos persistentes validada.
+- [ ] Inicialização de VM com disco persistente validada.
+
+### 21.3. Hosted Control Planes
+
+- [ ] StorageClass dos root volumes definida.
+- [ ] StorageClass do etcd definida.
+- [ ] StorageClasses para mapeamento pelo KubeVirt CSI identificadas.
+- [ ] Requisitos de RWX Filesystem das aplicações identificados.
+- [ ] Mapeamentos de StorageClasses homologados.
+- [ ] PVCs das aplicações testados dentro do Hosted Cluster.
+- [ ] Condição `KubeVirtNodesLiveMigratable=True` validada.
+- [ ] Live Migration testada com volumes adicionais associados.
+
+Os últimos itens serão executados nas próximas fases, quando tivermos Hosted Clusters provisionados.
+
+---
+
+## 22. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+- [ ] Quais são os três principais consumidores de storage em uma arquitetura HCP?
+- [ ] Qual é a diferença entre uma StorageClass e um StorageProfile?
+- [ ] Qual é a finalidade da StorageClass `virt-default`?
+- [ ] O que acontece quando o CDI não reconhece um provisionador?
+- [ ] Qual é a diferença entre `Block` e `Filesystem`?
+- [ ] Por que Block é recomendado para discos de máquinas virtuais?
+- [ ] Qual é a diferença entre RWO e RWX?
+- [ ] Por que uma VM com um único disco RWO pode deixar de ser migrável?
+- [ ] Por que RWX Block é a combinação preferencial para os workers HCP?
+- [ ] Como o KubeVirt CSI disponibiliza armazenamento para os Hosted Clusters?
+- [ ] Por que uma aplicação RWO pode depender de armazenamento RWX na infraestrutura?
+- [ ] Qual é a diferença entre RWX Block e RWX Filesystem para as aplicações?
+- [ ] Como verificar se um NodePool possui workers migráveis?
+- [ ] Por que um PVC Bound não representa uma homologação completa da virtualização?
+
+Se esses conceitos estiverem consolidados, teremos uma base suficiente para estudar como os discos das VMs são efetivamente provisionados, populados e administrados.
+
+---
+
+## 23. Próxima aula
+
+Na **Aula 05 — CDI, DataVolumes e provisionamento dos discos das VMs**, estudaremos o processo que transforma uma solicitação de armazenamento em um disco inicializável.
+
+O foco será compreender:
+
+- Arquitetura do Containerized Data Importer.
+- Diferença entre DataVolume e PVC.
+- Importação de imagens.
+- Clonagem de volumes.
+- Integração com StorageProfiles.
+- Boot sources.
+- Provisionamento de discos RHCOS.
+- Relação com a criação dos workers pelo HyperShift.
+- Troubleshooting de importação e provisionamento.
+
+**Pergunta sugerida para continuidade:**
+
+> Vamos continuar a Fase 3, Aula 05. Explique o funcionamento do CDI e dos DataVolumes no OpenShift Virtualization 4.22, incluindo o provisionamento de discos de VMs, importação, clonagem, boot sources, integração com StorageProfiles e a relação com a criação dos workers RHCOS dos Hosted Clusters. Utilize exclusivamente o MCP da Red Hat.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Virtualization 4.22
+
+1. [Storage requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_storage_requirements)  
+   Requisitos de armazenamento, StorageClass padrão, snapshots e configurações necessárias para virtualização.
+
+2. [Volume and access modes for VM disks](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_about_storage_volumes_for_vm_disks)  
+   Recomendação de RWX Block, diferenças de desempenho entre Block e Filesystem, Ceph RBD, CephFS e limitações de migração.
+
+3. [Configure the default and virt-default storage classes](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_configuring_default_and_virt_default_storage_class)  
+   Configuração de StorageClasses padrão, annotations, precedência e impacto sobre boot sources.
+
+4. [Customize the storage profile](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_customizing_storage_profile)  
+   Personalização de StorageProfiles, `claimPropertySets`, provisionadores desconhecidos e integração com DataVolumes.
+
+5. [Live migration requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_live_migration_requirements)  
+   Requisitos de armazenamento compartilhado, CPU, memória e rede para Live Migration.
+
+### Red Hat OpenShift Container Platform 4.22
+
+6. [Persistent volumes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/storage-storage_persistent_storage_pv)  
+   PersistentVolumes, modos de acesso, políticas de recuperação e ciclo de vida dos volumes.
+
+7. [Storage for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2)  
+   Arquitetura de armazenamento HCP, volumes de workers, etcd, capacidades do KubeVirt CSI e alternativas com OpenShift Data Foundation.
+
+8. [Mapping KubeVirt CSI storage classes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_virt_map_storage)  
+   Mapeamento de StorageClasses entre Management Cluster e Hosted Cluster, modos de acesso e compatibilidade com Live Migration.
+
+9. [Live migration for compute nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_live_migration)  
+   Requisitos de RWX para discos dos workers e StorageClasses mapeadas, condição `KubeVirtNodesLiveMigratable` e impacto das manutenções da infraestrutura.
+
+---
+
+
