@@ -8,62 +8,46 @@
 
 ## Objetivo
 
-Compreender, instalar, configurar, administrar e realizar
-troubleshooting do OpenShift Virtualization, preparando o
-Management Cluster para executar máquinas virtuais destinadas
-aos workers de múltiplos Hosted Clusters.
+Adquirir o conhecimento conceitual e operacional necessário
+para instalar, configurar, administrar e realizar troubleshooting
+do OpenShift Virtualization como plataforma de execução dos
+workers virtualizados de múltiplos Hosted Clusters.
 
-## Versão de referência
+O conteúdo prioriza os componentes, recursos e procedimentos
+diretamente relacionados à arquitetura de Hosted Control Planes
+sobre OpenShift Virtualization.
+
+## Versões de referência
 
 - OpenShift Container Platform 4.22
 - Red Hat OpenShift Virtualization 4.22
 
 ## Índice
 
-### Bloco 1 — Arquitetura e instalação
+### Arquitetura e instalação
 
 - [Aula 01 — Arquitetura do OpenShift Virtualization, KubeVirt e HCO](#aula-01)
-- [Aula 02 — Arquitetura interna do virt-api, virt-controller, virt-handler e virt-launcher](#aula-02)
-- [Aula 03 — Instalação e configuração do OpenShift Virtualization Operator](#aula-03)
-- [Aula 04 — Configuração do HyperConverged, node placement, labels, taints e tolerations](#aula-04)
+- [Aula 02 — Instalação e configuração do OpenShift Virtualization](#aula-02)
 
-### Bloco 2 — Máquinas virtuais e gerenciamento de recursos
+### Máquinas virtuais e armazenamento
 
-- [Aula 05 — VirtualMachine, VirtualMachineInstance e ciclo de vida das VMs](#aula-05)
-- [Aula 06 — Criação e administração de VMs via console, YAML, oc e virtctl](#aula-06)
-- [Aula 07 — Templates, InstanceTypes, Preferences, Boot Sources e cloud-init](#aula-07)
-- [Aula 08 — Scheduling, CPU, memória, requests, limits e overcommit](#aula-08)
-- [Aula 09 — CPU dedicada, NUMA, Huge Pages, afinidade e compatibilidade de CPU](#aula-09)
+- [Aula 03 — Ciclo de vida e administração de máquinas virtuais](#aula-03)
+- [Aula 04 — Arquitetura de armazenamento para OpenShift Virtualization e HCP](#aula-04)
+- [Aula 05 — CDI, DataVolumes e provisionamento dos discos das VMs](#aula-05)
 
-### Bloco 3 — Armazenamento
+### Networking
 
-- [Aula 10 — Arquitetura de armazenamento para máquinas virtuais](#aula-10)
-- [Aula 11 — Containerized Data Importer, DataVolume, PVC e importação de imagens](#aula-11)
-- [Aula 12 — StorageClass, StorageProfile, modos de acesso e modos de volume](#aula-12)
-- [Aula 13 — Administração de discos, expansão, clonagem, snapshots e restore](#aula-13)
+- [Aula 06 — Arquitetura de rede das VMs, OVN-Kubernetes e Multus](#aula-06)
+- [Aula 07 — NMState, bridges, VLANs e preparação das redes físicas](#aula-07)
 
-### Bloco 4 — Networking
+### Administração e disponibilidade
 
-- [Aula 14 — Arquitetura de rede das VMs e integração com OVN-Kubernetes](#aula-14)
-- [Aula 15 — Multus, CNI, NetworkAttachmentDefinition e redes secundárias](#aula-15)
-- [Aula 16 — Kubernetes NMState Operator, NNCP, NNCE e NNS](#aula-16)
-- [Aula 17 — Linux Bridge, VLANs, bonds e conectividade externa das VMs](#aula-17)
-- [Aula 18 — Networking avançado, OVN-Kubernetes secundário e SR-IOV](#aula-18)
+- [Aula 08 — Scheduling, CPU, memória e distribuição das máquinas virtuais](#aula-08)
+- [Aula 09 — Live Migration, eviction e manutenção dos servidores físicos](#aula-09)
 
-### Bloco 5 — Disponibilidade e manutenção
+### Troubleshooting e homologação
 
-- [Aula 19 — Arquitetura e funcionamento da Live Migration](#aula-19)
-- [Aula 20 — Configuração de rede dedicada e políticas de migração](#aula-20)
-- [Aula 21 — EvictionStrategy, RunStrategy e recuperação de falhas](#aula-21)
-- [Aula 22 — Manutenção de servidores físicos que executam máquinas virtuais](#aula-22)
-- [Aula 23 — Failure Domains, distribuição das VMs e capacidade de contingência](#aula-23)
-
-### Bloco 6 — Operação, troubleshooting e integração com HCP
-
-- [Aula 24 — Monitoramento, métricas, alertas e análise de desempenho](#aula-24)
-- [Aula 25 — Troubleshooting de máquinas virtuais e componentes KubeVirt](#aula-25)
-- [Aula 26 — Troubleshooting de storage, networking e Live Migration](#aula-26)
-- [Aula 27 — Homologação da plataforma e preparação para Hosted Control Planes](#aula-27)
+- [Aula 10 — Troubleshooting e homologação do OpenShift Virtualization para HCP](#aula-10)
 
 ---
 
