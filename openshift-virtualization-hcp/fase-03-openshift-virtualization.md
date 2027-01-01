@@ -2702,3 +2702,2518 @@ Na próxima aula, aprofundaremos a arquitetura interna do `virt-api`, `virt-cont
 
 ---
 
+<a name="aula-02"></a>
+
+## Aula 02 — Instalação e configuração inicial do OpenShift Virtualization
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**
+
+**Versões de referência:**
+
+- Red Hat OpenShift Container Platform 4.22.
+- Red Hat OpenShift Virtualization 4.22.
+
+---
+
+### 1. Objetivos da aula
+
+Na aula anterior, estudamos a arquitetura do OpenShift Virtualization, o funcionamento do HyperConverged Operator (HCO), o KubeVirt e os demais componentes responsáveis pela administração das máquinas virtuais.
+
+Nesta aula, realizaremos o planejamento e o procedimento de instalação da plataforma sobre o Management Cluster Bare Metal preparado durante a Fase 2.
+
+Nosso objetivo será obter uma infraestrutura de virtualização operacional e organizada para receber futuramente os workers dos Hosted Clusters.
+
+Ao final, você deverá conseguir:
+
+- Validar os pré-requisitos da instalação.
+- Instalar o OpenShift Virtualization pelo console web.
+- Instalar o OpenShift Virtualization utilizando CLI e YAML.
+- Compreender a diferença entre instalar o Operator e criar o recurso `HyperConverged`.
+- Configurar a distribuição dos componentes de gerenciamento e execução.
+- Direcionar os workloads de virtualização aos servidores físicos apropriados.
+- Acompanhar a reconciliação do HCO.
+- Validar os componentes instalados.
+- Diagnosticar os principais problemas de instalação.
+
+> **Escopo do laboratório:** utilizaremos um Management Cluster conectado aos registries externos, com OpenShift Container Platform 4.22 instalado via IPI Bare Metal. Os comandos e resultados são exemplos de implantação e validação que deverão ser adaptados ao inventário real.
+
+---
+
+### 2. Arquitetura que desejamos implementar
+
+Continuaremos utilizando a infraestrutura planejada na Fase 2.
+
+| Grupo | Quantidade | Responsabilidade |
+|---|---:|---|
+| Masters | 3 | Control plane do Management Cluster |
+| Infra nodes | 3 | Serviços de infraestrutura e gerenciamento |
+| Workers | 6 | Execução das máquinas virtuais |
+| **Total** | **12** | Infraestrutura física |
+
+#### 2.1. Distribuição física
+
+| Node | Função planejada | Failure Domain |
+|---|---|---|
+| master-0 | Control plane | rack-a |
+| master-1 | Control plane | rack-b |
+| master-2 | Control plane | rack-c |
+| infra-0 | Infraestrutura | rack-a |
+| infra-1 | Infraestrutura | rack-b |
+| infra-2 | Infraestrutura | rack-c |
+| worker-0 | Virtualização | rack-a |
+| worker-1 | Virtualização | rack-b |
+| worker-2 | Virtualização | rack-c |
+| worker-3 | Virtualização | rack-a |
+| worker-4 | Virtualização | rack-b |
+| worker-5 | Virtualização | rack-c |
+
+#### 2.2. Distribuição lógica desejada
+
+```mermaid
+flowchart TB
+
+    subgraph MGMT["Management Cluster — OpenShift 4.22"]
+
+        subgraph MASTER["Control Plane"]
+            M0[master-0]
+            M1[master-1]
+            M2[master-2]
+        end
+
+        subgraph INFRA["Infraestrutura e gerenciamento"]
+
+            I0[infra-0]
+            I1[infra-1]
+            I2[infra-2]
+
+            HCO[HCO e Operators]
+
+            API[virt-api]
+
+            CTRL[virt-controller]
+
+            CDI[Componentes CDI]
+
+        end
+
+        subgraph COMPUTE["Workers de virtualização"]
+
+            W0[worker-0]
+            W1[worker-1]
+            W2[worker-2]
+            W3[worker-3]
+            W4[worker-4]
+            W5[worker-5]
+
+            VH[virt-handler]
+
+            VL[virt-launcher]
+
+            VM[Máquinas virtuais]
+
+            VH --> VL --> VM
+
+        end
+
+        MASTER --> INFRA
+
+        INFRA --> COMPUTE
+
+    end
+
+    style MASTER fill:#dbeafe
+    style INFRA fill:#fff3cd
+    style COMPUTE fill:#d8f3dc
+```
+
+Essa distribuição é uma decisão arquitetural do nosso laboratório.
+
+A intenção é separar os componentes administrativos da virtualização dos servidores responsáveis pela execução das VMs.
+
+Isso facilitará futuramente:
+
+- Planejamento de capacidade.
+- Manutenção dos workers.
+- Distribuição dos workloads.
+- Diagnóstico de falhas.
+- Identificação do consumo dos componentes de gerenciamento.
+- Integração com o HyperShift.
+
+A utilização dos mesmos infra nodes para componentes do OpenShift Virtualization e futuros Hosted Control Planes deverá ser acompanhada de dimensionamento adequado.
+
+---
+
+### 3. Etapas da instalação
+
+A instalação do OpenShift Virtualization possui duas etapas fundamentais.
+
+#### Etapa 1 — Instalação dos Operators
+
+O OLM disponibiliza os componentes responsáveis pelo gerenciamento da plataforma.
+
+Recursos envolvidos:
+
+```text
+Namespace
+OperatorGroup
+Subscription
+InstallPlan
+ClusterServiceVersion
+```
+
+#### Etapa 2 — Implantação da plataforma
+
+O administrador cria o recurso `HyperConverged`.
+
+A partir desse momento, o HCO inicia a reconciliação dos componentes especializados.
+
+```mermaid
+flowchart TD
+
+    A[Management Cluster operacional]
+
+    B[Namespace openshift-cnv]
+
+    C[OperatorGroup]
+
+    D[Subscription]
+
+    E[OLM e InstallPlan]
+
+    F[ClusterServiceVersion]
+
+    G[Operators instalados]
+
+    H[HyperConverged CR]
+
+    I[Reconciliação do HCO]
+
+    J[KubeVirt]
+
+    K[CDI]
+
+    L[SSP]
+
+    M[NetworkAddonsConfig]
+
+    N[Plataforma de virtualização operacional]
+
+    A --> B --> C --> D --> E --> F --> G
+
+    G --> H --> I
+
+    I --> J
+    I --> K
+    I --> L
+    I --> M
+
+    J --> N
+    K --> N
+    L --> N
+    M --> N
+```
+
+Essa distinção será importante durante o troubleshooting.
+
+É possível que o Operator esteja instalado corretamente, mas a plataforma de virtualização ainda não tenha sido efetivamente implantada.
+
+---
+
+### 4. Validação dos pré-requisitos
+
+Na [Aula 11 da Fase 2](fase-02-bare-metal.md#aula-11), realizamos o planejamento detalhado das validações pós-instalação.
+
+Neste momento, faremos uma verificação objetiva dos componentes necessários à instalação da virtualização.
+
+#### 4.1. Confirmar o acesso ao Management Cluster
+
+```bash
+oc whoami
+```
+
+```bash
+oc whoami --show-server
+```
+
+Resultado esperado:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+A documentação exige permissões administrativas de `cluster-admin` para o procedimento.
+
+Essa verificação será especialmente importante quando começarmos a administrar múltiplos clusters com diferentes kubeconfigs.
+
+#### 4.2. Verificar a versão do OpenShift
+
+```bash
+oc get clusterversion
+```
+
+Resultado ilustrativo:
+
+```text
+NAME      VERSION   AVAILABLE   PROGRESSING
+version   4.22.z    True        False
+```
+
+O OpenShift Virtualization deve utilizar a versão correspondente do OpenShift Container Platform.
+
+Para nosso ambiente:
+
+| Componente | Versão |
+|---|---|
+| OpenShift Container Platform | 4.22 |
+| OpenShift Virtualization | 4.22 |
+
+O nível de atualização específico de cada produto deve ser confirmado nos respectivos canais de distribuição.
+
+#### 4.3. Verificar a saúde da plataforma
+
+```bash
+oc get clusteroperators
+```
+
+```bash
+oc get nodes -o wide
+```
+
+```bash
+oc get machineconfigpools
+```
+
+Os critérios operacionais esperados são:
+
+| Recurso | Condição |
+|---|---|
+| Cluster Operators | Disponíveis e estabilizados |
+| Nodes | `Ready` |
+| MachineConfigPools | Atualizados e sem degradação |
+| Etcd | Operacional |
+| Machine API | Operacional |
+| Bare Metal Operator | Operacional |
+
+#### 4.4. Verificar a topologia de alta disponibilidade
+
+```bash
+oc get infrastructure cluster \
+  -o json | jq '{
+    platform: .status.platformStatus.type,
+    controlPlaneTopology: .status.controlPlaneTopology,
+    infrastructureTopology: .status.infrastructureTopology
+  }'
+```
+
+Resultado esperado:
+
+```json
+{
+  "platform": "BareMetal",
+  "controlPlaneTopology": "HighlyAvailable",
+  "infrastructureTopology": "HighlyAvailable"
+}
+```
+
+A documentação estabelece que os recursos de alta disponibilidade do OpenShift Virtualization exigem um cluster instalado com três control plane nodes e a topologia de control plane `HighlyAvailable`.
+
+#### 4.5. Revisar os requisitos específicos de virtualização
+
+| Requisito | Situação esperada |
+|---|---|
+| CPU suportada pelo RHEL 9 | Validada |
+| Intel VT-x ou AMD-V | Habilitado |
+| NX | Habilitado |
+| Compatibilidade entre CPUs | Avaliada |
+| Memória disponível | Dimensionada |
+| OVN-Kubernetes | Operacional |
+| StorageClass padrão | Disponível |
+| Storage RWX | Planejado e validado para Live Migration |
+| Multus | Operacional |
+| Failure Domains | Configurados |
+| Capacidade de contingência | Dimensionada |
+
+Esses requisitos foram aprofundados na fase anterior.
+
+---
+
+### 5. Planejamento do placement antes da instalação
+
+Antes de iniciar o procedimento, precisamos compreender uma particularidade importante do OpenShift Virtualization.
+
+**Existem dois mecanismos distintos de configuração de node placement envolvidos na instalação.**
+
+| Recurso | Responsabilidade |
+|---|---|
+| `Subscription` | Determinar onde o OLM poderá executar os Operators instalados |
+| `HyperConverged` | Determinar o placement dos componentes e workloads gerenciados pela plataforma |
+
+Essa distinção é especialmente relevante em ambientes que possuem infra nodes dedicados.
+
+#### 5.1. Placement realizado pela Subscription
+
+A documentação identifica os seguintes componentes entre aqueles afetados pelas regras de placement da `Subscription`:
+
+- `aaq-operator`.
+- `cdi-operator`.
+- `cluster-network-addons-operator`.
+- `hco-operator`.
+- `hco-webhook`.
+- `hostpath-provisioner-operator`.
+- `hyperconverged-cluster-cli-download`.
+- `kubevirt-migration-operator`.
+- `ssp-operator`.
+- `virt-operator`.
+
+Esses componentes são instalados antes mesmo da criação do recurso `HyperConverged`.
+
+#### 5.2. Placement realizado pelo HyperConverged
+
+O HCO disponibiliza configurações para duas categorias:
+
+- `infra`.
+- `workload`.
+
+A documentação apresenta componentes como:
+
+- `virt-api`.
+- `virt-controller`.
+- `virt-exportproxy`.
+- `virt-template-validator`.
+- `cdi-apiserver`.
+- `cdi-deployment`.
+- `cdi-uploadproxy`.
+- Componentes do Kubemacpool.
+- Componentes auxiliares de virtualização.
+
+Além disso, a configuração de workloads permite definir os nodes destinados à execução das cargas de virtualização.
+
+#### 5.3. Visão arquitetural
+
+```mermaid
+flowchart TB
+
+    SUB[Subscription]
+
+    HC[HyperConverged]
+
+    SUB --> OPERATORS[Placement dos Operators]
+
+    HC --> INFRA[Placement de infraestrutura]
+
+    HC --> WORKLOAD[Placement dos workloads]
+
+    OPERATORS --> I0[Infra nodes]
+
+    INFRA --> I0
+
+    WORKLOAD --> W0[Workers de virtualização]
+
+    I0 --> HCO[HCO e Operators]
+
+    I0 --> CTRL[virt-api e virt-controller]
+
+    W0 --> VH[virt-handler]
+
+    W0 --> VL[virt-launcher e VMs]
+```
+
+Se configurarmos somente o placement do `HyperConverged`, não estaremos necessariamente controlando a localização de todos os Pods instalados inicialmente pelo OLM.
+
+---
+
+### 6. Preparando os labels dos servidores
+
+Para nosso laboratório, utilizaremos os labels existentes dos infra nodes e um label adicional para identificar os workers de virtualização.
+
+#### 6.1. Verificar os labels existentes
+
+```bash
+oc get nodes \
+  -L node-role.kubernetes.io/infra \
+  -L topology.kubernetes.io/zone \
+  -L workload-profile
+```
+
+Também podemos consultar individualmente:
+
+```bash
+oc get node worker-0 --show-labels
+```
+
+Os nomes dos servidores estão abreviados nos exemplos. Utilize os nomes reais retornados pelo cluster.
+
+#### 6.2. Identificar os workers destinados à virtualização
+
+Adotaremos o seguinte label administrativo:
+
+```yaml
+workload-profile: virtualization
+```
+
+Aplicação:
+
+```bash
+oc label node \
+  worker-0 \
+  worker-1 \
+  worker-2 \
+  worker-3 \
+  worker-4 \
+  worker-5 \
+  workload-profile=virtualization
+```
+
+Esse label é uma convenção escolhida para o laboratório.
+
+Ele não representa um label obrigatório do OpenShift Virtualization.
+
+#### 6.3. Validar os workers selecionados
+
+```bash
+oc get nodes \
+  -l workload-profile=virtualization
+```
+
+Resultado esperado:
+
+```text
+NAME       STATUS   ROLES
+worker-0   Ready    worker
+worker-1   Ready    worker
+worker-2   Ready    worker
+worker-3   Ready    worker
+worker-4   Ready    worker
+worker-5   Ready    worker
+```
+
+#### 6.4. Verificar os infra nodes
+
+```bash
+oc get nodes \
+  -l node-role.kubernetes.io/infra
+```
+
+Resultado esperado:
+
+```text
+NAME      STATUS   ROLES
+infra-0   Ready    infra,worker
+infra-1   Ready    infra,worker
+infra-2   Ready    infra,worker
+```
+
+Para utilizar o seletor:
+
+```yaml
+node-role.kubernetes.io/infra: ""
+```
+
+confirme que o valor do label nesses nodes é efetivamente uma string vazia.
+
+#### 6.5. Verificar os taints existentes
+
+```bash
+oc get nodes -o json | jq -r '
+  .items[]
+  | [
+      .metadata.name,
+      (
+        (.spec.taints // [])
+        | map(
+            .key + "=" + (.value // "") + ":" + .effect
+          )
+        | join(",")
+      )
+    ]
+  | @tsv
+'
+```
+
+Exemplo ilustrativo:
+
+```text
+master-0   node-role.kubernetes.io/master=:NoSchedule
+master-1   node-role.kubernetes.io/master=:NoSchedule
+master-2   node-role.kubernetes.io/master=:NoSchedule
+infra-0    node-role.kubernetes.io/infra=reserved:NoSchedule
+infra-1    node-role.kubernetes.io/infra=reserved:NoSchedule
+infra-2    node-role.kubernetes.io/infra=reserved:NoSchedule
+worker-0
+worker-1
+worker-2
+```
+
+Se existirem taints nos infra nodes, as configurações de placement precisarão considerar as respectivas tolerations.
+
+> **Atenção:** não aplique novos taints indiscriminadamente durante a instalação. Um taint poderá impedir o agendamento de outros componentes existentes ou das futuras VMs dos Hosted Clusters, dependendo das tolerations disponíveis.
+
+---
+
+### 7. Método 1 — Instalação pelo console web
+
+O console permite realizar a instalação inicial sem elaborar manualmente todos os manifestos do OLM.
+
+É um método interessante para conhecer o produto e validar o processo de instalação em laboratório.
+
+#### 7.1. Acessar o catálogo de software
+
+No console web do Management Cluster, utilize a perspectiva administrativa.
+
+Acesse:
+
+```text
+Administrator
+└── Ecosystem
+    └── Software Catalog
+```
+
+No campo de pesquisa, informe:
+
+```text
+Virtualization
+```
+
+Selecione:
+
+```text
+OpenShift Virtualization
+```
+
+Confirme que o fornecedor apresentado é a Red Hat.
+
+#### 7.2. Iniciar a instalação
+
+Clique em:
+
+```text
+Install
+```
+
+Na tela de configuração, revise os seguintes parâmetros.
+
+| Parâmetro | Configuração recomendada |
+|---|---|
+| Operator | OpenShift Virtualization |
+| Source | Red Hat |
+| Update Channel | `stable` |
+| Installed Namespace | `openshift-cnv` |
+| Approval Strategy | `Automatic` |
+
+#### 7.3. Update Channel
+
+Selecione:
+
+```text
+stable
+```
+
+A documentação da Red Hat informa que a utilização desse canal permite instalar a versão de OpenShift Virtualization compatível com a versão do OpenShift Container Platform.
+
+Não precisamos selecionar arbitrariamente um canal baseado em uma versão anterior.
+
+#### 7.4. Namespace obrigatório
+
+Mantenha a opção de namespace recomendado pelo Operator:
+
+```text
+openshift-cnv
+```
+
+O namespace será criado automaticamente se ainda não existir.
+
+> **Requisito oficial:** a documentação do OpenShift Virtualization 4.22 informa que a tentativa de instalação em um namespace diferente de `openshift-cnv` ocasiona falha na instalação.
+
+Isso deverá ser considerado também em futuras implementações utilizando GitOps.
+
+#### 7.5. Approval Strategy
+
+A Red Hat recomenda fortemente:
+
+```text
+Automatic
+```
+
+A utilização de aprovação manual exige cuidado adicional, pois o OpenShift Virtualization precisa permanecer em uma versão correspondente à do OpenShift Container Platform.
+
+A documentação alerta que deixar de aplicar determinadas atualizações pode colocar o ambiente em uma combinação sem suporte.
+
+Esse comportamento deverá ser considerado futuramente durante o planejamento de upgrades do Management Cluster.
+
+#### 7.6. Confirmar a instalação
+
+Clique em:
+
+```text
+Install
+```
+
+Aguarde a conclusão da instalação do Operator.
+
+Nesse momento, o OLM estará processando os recursos necessários à implantação dos componentes de gerenciamento.
+
+#### 7.7. Criar o HyperConverged
+
+Após a instalação bem-sucedida, selecione:
+
+```text
+Create HyperConverged
+```
+
+O console disponibiliza opções de configuração para:
+
+```text
+Infra node placement
+Workloads node placement
+```
+
+Podemos manter os valores padrão em um ambiente sem requisitos específicos de distribuição ou configurar os seletores correspondentes aos grupos definidos anteriormente.
+
+Para nosso laboratório:
+
+| Categoria | Seleção desejada |
+|---|---|
+| Infra | Nodes identificados como `infra` |
+| Workloads | Nodes com `workload-profile=virtualization` |
+
+Após revisar a configuração, clique em:
+
+```text
+Create
+```
+
+O HCO iniciará a implantação dos componentes.
+
+#### 7.8. Acompanhar os Pods
+
+Acesse:
+
+```text
+Workloads
+└── Pods
+    └── Project: openshift-cnv
+```
+
+Acompanhe a criação dos componentes e investigue Pods que permaneçam em condições como:
+
+- `Pending`.
+- `CrashLoopBackOff`.
+- `ImagePullBackOff`.
+- `Error`.
+
+#### 7.9. Limitação do método pelo console
+
+Uma particularidade importante da documentação 4.22 é que **as regras de node placement da Subscription não podem ser configuradas pelo fluxo de instalação do console web**.
+
+As opções de placement disponibilizadas durante a criação do `HyperConverged` não substituem essa configuração.
+
+Portanto, para uma implantação que exija controle sobre a localização dos próprios Operators desde o início, recomendo o método via CLI e YAML apresentado a seguir.
+
+---
+
+### 8. Método 2 — Instalação via CLI e YAML
+
+Para nosso Management Cluster de produção, esse será o método de referência.
+
+Ele permite:
+
+- Revisar configurações previamente.
+- Controlar o placement dos Operators.
+- Registrar os manifestos no Git.
+- Reproduzir o ambiente.
+- Automatizar futuras instalações.
+- Integrar a implantação ao Argo CD.
+
+Os dois métodos apresentados são alternativas de instalação. Se o Operator já foi instalado pelo console, não crie uma segunda Subscription para o mesmo produto.
+
+#### 8.1. Organização sugerida
+
+```text
+openshift-virtualization/
+│
+├── 01-operator-install.yaml
+└── 02-hyperconverged.yaml
+```
+
+A separação facilita controlar a dependência entre a instalação dos Operators e a criação do HyperConverged.
+
+#### 8.2. Consultar o catálogo disponível
+
+Antes de criar a Subscription, identifique o pacote disponibilizado pelo catálogo oficial.
+
+```bash
+oc get packagemanifest \
+  --selector=catalog=redhat-operators \
+  --field-selector metadata.name=kubevirt-hyperconverged \
+  -n openshift-marketplace \
+  -o yaml
+```
+
+Para visualizar apenas os canais e CSVs apresentados:
+
+```bash
+oc get packagemanifest \
+  --selector=catalog=redhat-operators \
+  --field-selector metadata.name=kubevirt-hyperconverged \
+  -n openshift-marketplace \
+  -o json | jq '
+    .items[]
+    | {
+        package: .metadata.name,
+        catalog: .status.catalogSource,
+        channels: [
+          .status.channels[]
+          | {
+              name: .name,
+              currentCSV: .currentCSV
+            }
+        ]
+      }
+  '
+```
+
+Exemplo ilustrativo:
+
+```json
+{
+  "package": "kubevirt-hyperconverged",
+  "catalog": "redhat-operators",
+  "channels": [
+    {
+      "name": "stable",
+      "currentCSV": "kubevirt-hyperconverged-operator.v4.22.z"
+    }
+  ]
+}
+```
+
+O filtro por catálogo é importante porque o OLM pode possuir múltiplas fontes de Operators.
+
+A versão real deverá ser obtida do catálogo disponível no ambiente.
+
+---
+
+### 9. Criando Namespace, OperatorGroup e Subscription
+
+O manifesto abaixo utiliza a estrutura documentada para o OpenShift Virtualization 4.22 e incorpora o placement de infraestrutura planejado para nosso laboratório.
+
+```yaml
+apiVersion: v1
+kind: Namespace
+
+metadata:
+  name: openshift-cnv
+
+  labels:
+    openshift.io/cluster-monitoring: "true"
+
+---
+
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+
+metadata:
+  name: kubevirt-hyperconverged-group
+  namespace: openshift-cnv
+
+spec:
+  targetNamespaces:
+    - openshift-cnv
+
+---
+
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+
+metadata:
+  name: hco-operatorhub
+  namespace: openshift-cnv
+
+spec:
+  source: redhat-operators
+
+  sourceNamespace: openshift-marketplace
+
+  name: kubevirt-hyperconverged
+
+  channel: stable
+
+  installPlanApproval: Automatic
+
+  config:
+    nodeSelector:
+      node-role.kubernetes.io/infra: ""
+```
+
+O exemplo pressupõe que os infra nodes estejam disponíveis para agendamento e que não possuam taints adicionais incompatíveis.
+
+#### 9.1. Namespace
+
+```yaml
+metadata:
+  name: openshift-cnv
+```
+
+Representa o namespace obrigatório de gerenciamento do OpenShift Virtualization.
+
+#### 9.2. Integração com monitoramento
+
+```yaml
+labels:
+  openshift.io/cluster-monitoring: "true"
+```
+
+Esse label integra a configuração do namespace ao mecanismo de monitoramento da plataforma e está presente no manifesto oficial de instalação.
+
+#### 9.3. OperatorGroup
+
+```yaml
+spec:
+  targetNamespaces:
+    - openshift-cnv
+```
+
+Define o escopo utilizado pelo OLM para a instalação do Operator.
+
+A documentação utiliza o namespace `openshift-cnv` como destino.
+
+Isso não significa que todas as VMs precisarão ser criadas nesse namespace.
+
+A instalação dos componentes administrativos e os namespaces utilizados pelos workloads de virtualização são responsabilidades diferentes.
+
+#### 9.4. Subscription
+
+```yaml
+name: kubevirt-hyperconverged
+```
+
+Identifica o pacote que deverá ser instalado.
+
+```yaml
+source: redhat-operators
+```
+
+Identifica o catálogo do fornecedor.
+
+```yaml
+sourceNamespace: openshift-marketplace
+```
+
+Identifica o namespace do catálogo.
+
+```yaml
+channel: stable
+```
+
+Seleciona o canal recomendado para a plataforma.
+
+```yaml
+installPlanApproval: Automatic
+```
+
+Estabelece aprovação automática dos InstallPlans.
+
+#### 9.5. O parâmetro startingCSV
+
+O exemplo oficial da documentação 4.22 apresenta um CSV específico:
+
+```yaml
+startingCSV: kubevirt-hyperconverged-operator.v4.22.19
+```
+
+Esse valor representa a versão utilizada no exemplo documental consultado.
+
+No manifesto do laboratório, optamos por não fixar `startingCSV`, permitindo que a seleção seja realizada pelo OLM conforme o canal e o catálogo disponível.
+
+Não devemos presumir que o patch apresentado no exemplo oficial estará disponível em todos os ambientes.
+
+Caso a organização exija iniciar a instalação com um CSV específico, esse requisito deverá ser integrado à política de aprovação e atualização do Operator.
+
+#### 9.6. Placement da Subscription
+
+```yaml
+config:
+  nodeSelector:
+    node-role.kubernetes.io/infra: ""
+```
+
+Esse bloco orienta o OLM a executar os Operators do produto em nodes com o label correspondente.
+
+De acordo com a documentação 4.22, o objeto `Subscription` suporta regras de placement utilizando `nodeSelector` e `tolerations`.
+
+O objeto não suporta a regra de placement `affinity` nesse contexto.
+
+---
+
+### 10. Configurando tolerations para os Operators
+
+Se os infra nodes estiverem protegidos por um taint como:
+
+```text
+node-role.kubernetes.io/infra=reserved:NoSchedule
+```
+
+Precisaremos adicionar uma toleration correspondente.
+
+Exemplo do bloco da Subscription:
+
+```yaml
+spec:
+  source: redhat-operators
+
+  sourceNamespace: openshift-marketplace
+
+  name: kubevirt-hyperconverged
+
+  channel: stable
+
+  installPlanApproval: Automatic
+
+  config:
+    nodeSelector:
+      node-role.kubernetes.io/infra: ""
+
+    tolerations:
+      - key: node-role.kubernetes.io/infra
+        operator: Equal
+        value: reserved
+        effect: NoSchedule
+```
+
+#### 10.1. Diferença entre seletor e toleration
+
+| Configuração | Função |
+|---|---|
+| `nodeSelector` | Restringir os nodes elegíveis |
+| `tolerations` | Permitir agendamento diante de taints correspondentes |
+| `affinity` | Configurar critérios adicionais de preferência ou obrigatoriedade nos recursos que a suportam |
+
+Uma toleration permite que o Pod seja considerado para um Node protegido pelo taint.
+
+O seletor determina o conjunto de servidores que deverá ser utilizado.
+
+#### 10.2. Exemplo de falha de placement
+
+```mermaid
+flowchart TB
+
+    SUB[Subscription]
+
+    SELECTOR[Selecionar infra nodes]
+
+    SCHED[Scheduler]
+
+    I0[infra-0<br/>NoSchedule]
+    I1[infra-1<br/>NoSchedule]
+    I2[infra-2<br/>NoSchedule]
+
+    PENDING[Pod Pending]
+
+    SUB --> SELECTOR --> SCHED
+
+    SCHED -. Sem toleration .-> I0
+    SCHED -. Sem toleration .-> I1
+    SCHED -. Sem toleration .-> I2
+
+    SCHED --> PENDING
+
+    style PENDING fill:#ffb3b3,color:#000
+```
+
+Se todos os nodes selecionados possuírem taints incompatíveis, os Operators poderão permanecer em `Pending`.
+
+Esse é um dos primeiros pontos a investigar quando a instalação não avança.
+
+---
+
+### 11. Aplicando o manifesto de instalação
+
+Após revisar os labels e as tolerations, aplique o arquivo.
+
+```bash
+oc apply -f 01-operator-install.yaml
+```
+
+Resultado esperado para uma instalação nova:
+
+```text
+namespace/openshift-cnv created
+operatorgroup.operators.coreos.com/kubevirt-hyperconverged-group created
+subscription.operators.coreos.com/hco-operatorhub created
+```
+
+Se o namespace já existir, o resultado poderá indicar que ele foi configurado ou permaneceu inalterado.
+
+#### 11.1. Verificar a Subscription
+
+```bash
+oc get subscription \
+  -n openshift-cnv
+```
+
+Resultado ilustrativo:
+
+```text
+NAME              PACKAGE                   SOURCE             CHANNEL
+hco-operatorhub   kubevirt-hyperconverged   redhat-operators   stable
+```
+
+#### 11.2. Verificar o InstallPlan
+
+```bash
+oc get installplan \
+  -n openshift-cnv
+```
+
+Exemplo:
+
+```text
+NAME            APPROVAL    APPROVED
+install-abc12   Automatic   true
+```
+
+#### 11.3. Acompanhar o CSV
+
+```bash
+watch oc get csv -n openshift-cnv
+```
+
+A documentação apresenta como condição de sucesso:
+
+```text
+PHASE: Succeeded
+```
+
+Exemplo baseado no patch apresentado na documentação:
+
+```text
+NAME                                         DISPLAY                   VERSION   PHASE
+kubevirt-hyperconverged-operator.v4.22.19    OpenShift Virtualization  4.22.19   Succeeded
+```
+
+O valor do patch poderá ser diferente no ambiente real.
+
+#### 11.4. Consultar os Pods implantados inicialmente
+
+```bash
+oc get pods \
+  -n openshift-cnv \
+  -o wide
+```
+
+Nesse momento, esperamos encontrar os componentes administrativos implantados pelo OLM.
+
+Entre eles:
+
+```text
+hco-operator
+hco-webhook
+virt-operator
+cdi-operator
+ssp-operator
+cluster-network-addons-operator
+```
+
+Os nomes completos dos Pods terão sufixos gerados pelos respectivos controllers.
+
+#### 11.5. Verificar se a API HyperConverged está disponível
+
+```bash
+oc api-resources \
+  --api-group=hco.kubevirt.io
+```
+
+Consulte o schema instalado:
+
+```bash
+oc explain hyperconverged.spec \
+  --api-version=hco.kubevirt.io/v1
+```
+
+O objetivo é confirmar que o recurso pode ser reconhecido e que a API correspondente está disponível antes da próxima etapa.
+
+---
+
+### 12. Configuração inicial do HyperConverged Operator
+
+Após a instalação bem-sucedida dos Operators, precisamos criar o recurso que representará a configuração integrada do OpenShift Virtualization.
+
+#### 12.1. Configuração mínima oficial
+
+O manifesto básico apresentado na documentação é:
+
+```yaml
+apiVersion: hco.kubevirt.io/v1
+kind: HyperConverged
+
+metadata:
+  name: kubevirt-hyperconverged
+  namespace: openshift-cnv
+
+spec: {}
+```
+
+Essa configuração permite iniciar o deployment utilizando os padrões da plataforma.
+
+Para nosso ambiente, desejamos controlar também a distribuição dos componentes.
+
+#### 12.2. Configuração de node placement no OpenShift Virtualization 4.22
+
+A documentação específica de placement apresenta a seguinte estrutura para a API `hco.kubevirt.io/v1`:
+
+```yaml
+spec:
+  deployment:
+    nodePlacements:
+      infra:
+        nodeSelector:
+          ...
+      workload:
+        nodeSelector:
+          ...
+```
+
+Observe os nomes dos campos:
+
+```text
+deployment
+nodePlacements
+infra
+workload
+```
+
+Esses são os caminhos utilizados no exemplo da documentação 4.22 consultada.
+
+> **Atenção à versão da API:** existem exemplos de outras versões do OpenShift Virtualization que utilizam estruturas diferentes no recurso HyperConverged. Antes de reutilizar configurações antigas, confirme o schema disponibilizado pela versão instalada.
+
+Podemos realizar essa verificação com:
+
+```bash
+oc explain hyperconverged.spec.deployment \
+  --api-version=hco.kubevirt.io/v1
+```
+
+```bash
+oc explain hyperconverged.spec.deployment.nodePlacements \
+  --api-version=hco.kubevirt.io/v1
+```
+
+---
+
+### 13. Criando o HyperConverged com placement personalizado
+
+Crie o arquivo:
+
+```text
+02-hyperconverged.yaml
+```
+
+Conteúdo adaptado ao nosso Management Cluster:
+
+```yaml
+apiVersion: hco.kubevirt.io/v1
+kind: HyperConverged
+
+metadata:
+  name: kubevirt-hyperconverged
+  namespace: openshift-cnv
+
+spec:
+
+  deployment:
+
+    nodePlacements:
+
+      infra:
+
+        nodeSelector:
+          node-role.kubernetes.io/infra: ""
+
+      workload:
+
+        nodeSelector:
+          workload-profile: virtualization
+```
+
+Essa configuração separa duas responsabilidades.
+
+#### 13.1. Infra
+
+```yaml
+infra:
+
+  nodeSelector:
+    node-role.kubernetes.io/infra: ""
+```
+
+Direciona os recursos de infraestrutura abrangidos pelo placement do HCO aos servidores identificados com o label de infra.
+
+Em nosso exemplo:
+
+```text
+infra-0
+infra-1
+infra-2
+```
+
+#### 13.2. Workload
+
+```yaml
+workload:
+
+  nodeSelector:
+    workload-profile: virtualization
+```
+
+Define como elegíveis para os workloads abrangidos pela configuração os nodes destinados à virtualização.
+
+Em nosso exemplo:
+
+```text
+worker-0
+worker-1
+worker-2
+worker-3
+worker-4
+worker-5
+```
+
+#### 13.3. Resultado lógico esperado
+
+```mermaid
+flowchart TB
+
+    HC[HyperConverged]
+
+    HC --> INFRA[infra.nodeSelector]
+
+    HC --> WORKLOAD[workload.nodeSelector]
+
+    subgraph I["Servidores de infraestrutura"]
+
+        I0[infra-0]
+        I1[infra-1]
+        I2[infra-2]
+
+    end
+
+    subgraph W["Servidores de virtualização"]
+
+        W0[worker-0]
+        W1[worker-1]
+        W2[worker-2]
+        W3[worker-3]
+        W4[worker-4]
+        W5[worker-5]
+
+    end
+
+    INFRA --> I
+
+    WORKLOAD --> W
+
+    I --> C[Componentes de gerenciamento]
+
+    W --> V[Workloads de virtualização]
+```
+
+O seletor restringe o conjunto de nodes elegíveis.
+
+A distribuição equilibrada entre os servidores e os racks exige a consideração das demais regras de scheduling e disponibilidade de recursos.
+
+---
+
+### 14. HyperConverged com tolerations
+
+Caso os infra nodes possuam o taint:
+
+```text
+node-role.kubernetes.io/infra=reserved:NoSchedule
+```
+
+O manifesto poderá incorporar a toleration correspondente.
+
+```yaml
+apiVersion: hco.kubevirt.io/v1
+kind: HyperConverged
+
+metadata:
+  name: kubevirt-hyperconverged
+  namespace: openshift-cnv
+
+spec:
+
+  deployment:
+
+    nodePlacements:
+
+      infra:
+
+        nodeSelector:
+          node-role.kubernetes.io/infra: ""
+
+        tolerations:
+          - key: node-role.kubernetes.io/infra
+            operator: Equal
+            value: reserved
+            effect: NoSchedule
+
+      workload:
+
+        nodeSelector:
+          workload-profile: virtualization
+```
+
+Essa configuração complementa o placement da `Subscription`.
+
+#### 14.1. Por que precisamos configurar os dois recursos?
+
+Imagine que apenas a Subscription possua a toleration.
+
+```mermaid
+flowchart TB
+
+    SUB[Subscription com toleration]
+
+    OP[Operators agendados]
+
+    HCO[HyperConverged sem toleration]
+
+    COMP[Componentes de infraestrutura]
+
+    INFRA[Infra nodes com taint]
+
+    SUB --> OP
+
+    OP -->|Permitido| INFRA
+
+    HCO --> COMP
+
+    COMP -. Agendamento bloqueado .-> INFRA
+
+    style COMP fill:#ffb3b3,color:#000
+```
+
+Nesse cenário, os Operators podem ser instalados corretamente, enquanto determinados componentes criados durante a reconciliação do HCO podem enfrentar problemas de scheduling.
+
+A configuração precisa ser consistente nas duas etapas.
+
+---
+
+### 15. Aplicando o HyperConverged e acompanhando a reconciliação
+
+Antes de aplicar o manifesto, podemos solicitar uma validação pelo servidor da API.
+
+```bash
+oc apply \
+  --dry-run=server \
+  -f 02-hyperconverged.yaml
+```
+
+Esse é um teste operacional complementar para verificar a aceitação do manifesto pela API disponível.
+
+Ele não garante que existam recursos computacionais, tolerations e condições suficientes para a reconciliação completa.
+
+Após a validação:
+
+```bash
+oc apply -f 02-hyperconverged.yaml
+```
+
+Resultado esperado:
+
+```text
+hyperconverged.hco.kubevirt.io/kubevirt-hyperconverged created
+```
+
+#### 15.1. O que acontece internamente?
+
+```mermaid
+sequenceDiagram
+
+    participant ADM as Administrador
+
+    participant API as Kubernetes API
+
+    participant WH as HCO Webhook
+
+    participant HCO as HyperConverged Operator
+
+    participant OPS as Operators especializados
+
+    participant SCHED as Scheduler
+
+    participant NODE as Nodes físicos
+
+    ADM->>API: Criar HyperConverged
+
+    API->>WH: Validar configuração
+
+    WH-->>API: Configuração aceita
+
+    API-->>HCO: Novo recurso disponível
+
+    HCO->>API: Criar recursos especializados
+
+    API-->>OPS: Recursos disponíveis para reconciliação
+
+    OPS->>API: Criar Deployments e DaemonSets
+
+    API-->>SCHED: Pods aguardando agendamento
+
+    SCHED->>NODE: Selecionar nodes elegíveis
+
+    NODE-->>API: Informar estado dos componentes
+
+    HCO->>API: Atualizar condições da plataforma
+```
+
+Essa representação resume os principais participantes do processo de instalação.
+
+#### 15.2. Recursos especializados
+
+O HCO passa a criar e manter recursos como:
+
+| Recurso | Nome documentado |
+|---|---|
+| KubeVirt | `kubevirt-kubevirt-hyperconverged` |
+| CDI | `cdi-kubevirt-hyperconverged` |
+| SSP | `ssp-kubevirt-hyperconverged` |
+| NetworkAddonsConfig | `cluster` |
+
+Esses recursos serão observados pelos Operators especializados, que criarão os componentes correspondentes.
+
+---
+
+### 16. Validando a reconciliação do HyperConverged
+
+Essa é uma das verificações mais importantes da instalação.
+
+#### 16.1. Consultar o recurso
+
+```bash
+oc get hyperconverged \
+  -n openshift-cnv
+```
+
+Posteriormente:
+
+```bash
+oc describe hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv
+```
+
+#### 16.2. Verificar a versão
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '.status.versions'
+```
+
+O objetivo é confirmar que a versão reconciliada corresponde à linha 4.22 instalada.
+
+#### 16.3. Verificar as condições
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq -r '
+    .status.conditions[]
+    | [.type, .status, (.reason // "")]
+    | @tsv
+  '
+```
+
+O conjunto de condições apresentado na documentação para uma implantação bem-sucedida inclui:
+
+```text
+ReconcileComplete   True
+Available           True
+Progressing         False
+Degraded            False
+Upgradeable         True
+```
+
+#### 16.4. Interpretando as condições
+
+| Condição | Estado esperado | Interpretação |
+|---|---|---|
+| `ReconcileComplete` | `True` | Reconciliação concluída |
+| `Available` | `True` | Plataforma disponível |
+| `Progressing` | `False` | Nenhuma reconciliação de implantação em andamento |
+| `Degraded` | `False` | Nenhuma degradação indicada |
+| `Upgradeable` | `True` | Condições permitem atualização conforme o estado informado |
+
+A presença temporária de `Progressing=True` durante a implantação é compatível com uma instalação ainda em andamento.
+
+Quando o progresso deixa de avançar, investigue as demais condições e suas mensagens.
+
+#### 16.5. Consultar mensagens detalhadas
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '
+    .status.conditions[]
+    | {
+        type,
+        status,
+        reason,
+        message,
+        lastTransitionTime
+      }
+  '
+```
+
+Essa consulta costuma ser mais útil durante uma investigação do que apenas observar a existência do recurso.
+
+#### 16.6. Particularidade das versões da API
+
+Os exemplos de instalação e placement consultados utilizam:
+
+```yaml
+apiVersion: hco.kubevirt.io/v1
+```
+
+Entretanto, a página oficial de verificação da Subscription também apresenta consultas ao recurso através da versão `v1beta1`.
+
+Nesta aula, utilizamos o nome do recurso sem fixar a versão nas consultas de status e mantivemos a API `v1` nos manifestos, conforme os exemplos específicos de implantação e placement da documentação 4.22.
+
+---
+
+### 17. Validando os componentes instalados
+
+Um HCO saudável é uma evidência importante, mas precisamos verificar também os componentes reconciliados.
+
+#### 17.1. Consultar os Deployments
+
+```bash
+oc get deployments \
+  -n openshift-cnv
+```
+
+Procure identificar componentes como:
+
+| Deployment ou componente | Responsabilidade |
+|---|---|
+| HCO | Gerenciamento integrado |
+| `hco-webhook` | Validação da configuração |
+| `virt-operator` | Gerenciamento do KubeVirt |
+| `virt-api` | API de virtualização |
+| `virt-controller` | Reconciliação das instâncias |
+| `cdi-operator` | Gerenciamento do CDI |
+| `cdi-apiserver` | Operações da API do CDI |
+| `cdi-uploadproxy` | Upload de imagens |
+| `ssp-operator` | Recursos auxiliares |
+| `cluster-network-addons-operator` | Componentes adicionais de rede |
+
+A relação exata de componentes poderá variar conforme a configuração e os recursos habilitados.
+
+#### 17.2. Consultar os DaemonSets
+
+```bash
+oc get daemonsets \
+  -n openshift-cnv
+```
+
+Entre os componentes relevantes estará:
+
+```text
+virt-handler
+```
+
+Para nosso laboratório, esse é um dos principais indicadores de preparação dos workers físicos.
+
+#### 17.3. Consultar o virt-handler
+
+```bash
+oc get daemonset virt-handler \
+  -n openshift-cnv
+```
+
+Exemplo ilustrativo para seis workers elegíveis:
+
+```text
+NAME           DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE
+virt-handler   6         6         6       6            6
+```
+
+O valor real deve corresponder aos nodes elegíveis definidos pela configuração efetivamente reconciliada.
+
+#### 17.4. Interpretando o resultado
+
+| Campo | Significado |
+|---|---|
+| `DESIRED` | Quantidade de nodes onde o DaemonSet deve executar |
+| `CURRENT` | Quantidade atual de Pods correspondentes |
+| `READY` | Pods prontos |
+| `UP-TO-DATE` | Pods utilizando a configuração atual |
+| `AVAILABLE` | Pods considerados disponíveis |
+
+Se tivermos seis servidores planejados, mas o DaemonSet apresentar apenas quatro instâncias desejadas, precisamos investigar o conjunto de nodes elegíveis e os seletores aplicados.
+
+Se apresentar seis instâncias desejadas e somente quatro prontas, a investigação será direcionada ao funcionamento dos Pods nos servidores afetados.
+
+---
+
+### 18. Validando a distribuição física dos componentes
+
+A consulta a seguir será particularmente útil para nosso ambiente:
+
+```bash
+oc get pods \
+  -n openshift-cnv \
+  -o wide
+```
+
+Para organizar o resultado:
+
+```bash
+oc get pods \
+  -n openshift-cnv \
+  -o custom-columns='POD:.metadata.name,NODE:.spec.nodeName,PHASE:.status.phase'
+```
+
+Exemplo simplificado de distribuição desejada:
+
+```text
+POD                           NODE       PHASE
+hco-operator-xxxxx            infra-0    Running
+virt-operator-xxxxx           infra-1    Running
+virt-api-xxxxx                infra-0    Running
+virt-api-yyyyy                infra-2    Running
+virt-controller-xxxxx         infra-1    Running
+virt-controller-yyyyy         infra-2    Running
+cdi-apiserver-xxxxx           infra-1    Running
+cdi-uploadproxy-xxxxx         infra-2    Running
+virt-handler-aaaaa            worker-0   Running
+virt-handler-bbbbb            worker-1   Running
+virt-handler-ccccc            worker-2   Running
+virt-handler-ddddd            worker-3   Running
+virt-handler-eeeee            worker-4   Running
+virt-handler-fffff            worker-5   Running
+```
+
+O exemplo apresenta uma possível distribuição. Os nomes e as quantidades de réplicas não constituem valores fixos exigidos pela documentação.
+
+#### 18.1. Consultar somente os virt-handlers
+
+```bash
+oc get pods \
+  -n openshift-cnv \
+  -o json | jq -r '
+    .items[]
+    | select(.metadata.name | startswith("virt-handler-"))
+    | [
+        .metadata.name,
+        .spec.nodeName,
+        .status.phase
+      ]
+    | @tsv
+  '
+```
+
+#### 18.2. Comparar com o inventário de virtualização
+
+```bash
+oc get nodes \
+  -l workload-profile=virtualization \
+  -L topology.kubernetes.io/zone
+```
+
+Verifique se os servidores físicos desejados possuem os componentes locais necessários.
+
+#### 18.3. O que não devemos esperar nesse momento?
+
+Antes de criar uma máquina virtual, a ausência dos respectivos Pods `virt-launcher` é esperada.
+
+```mermaid
+flowchart LR
+
+    A[Plataforma instalada]
+
+    B[virt-handler operacional]
+
+    C[Nenhuma VM iniciada]
+
+    D[Nenhum virt-launcher de VM]
+
+    A --> B --> C --> D
+```
+
+O `virt-handler` é um componente associado ao Node.
+
+O `virt-launcher` é criado no contexto de execução das instâncias de máquinas virtuais.
+
+---
+
+### 19. Validando os recursos especializados do HCO
+
+#### 19.1. KubeVirt
+
+```bash
+oc get kubevirt \
+  -n openshift-cnv
+```
+
+```bash
+oc get kubevirt kubevirt-kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o yaml
+```
+
+Esse recurso representa a configuração observada pelo `virt-operator`.
+
+#### 19.2. CDI
+
+```bash
+oc get cdi
+```
+
+Para consultar a configuração:
+
+```bash
+oc get cdi cdi-kubevirt-hyperconverged \
+  -o yaml
+```
+
+O CDI será especialmente importante nas aulas de armazenamento e provisionamento dos discos das VMs.
+
+#### 19.3. SSP
+
+```bash
+oc get ssp \
+  -n openshift-cnv
+```
+
+O SSP administra os recursos auxiliares estudados na aula anterior.
+
+#### 19.4. NetworkAddonsConfig
+
+```bash
+oc get networkaddonsconfig
+```
+
+```bash
+oc get networkaddonsconfig cluster \
+  -o yaml
+```
+
+Esse recurso está relacionado às funcionalidades adicionais de rede da plataforma.
+
+#### 19.5. CRDs disponibilizadas
+
+```bash
+oc api-resources \
+  --api-group=kubevirt.io
+```
+
+```bash
+oc api-resources \
+  --api-group=cdi.kubevirt.io
+```
+
+```bash
+oc api-resources \
+  --api-group=hco.kubevirt.io
+```
+
+Devemos conseguir identificar os recursos necessários para as próximas aulas, incluindo:
+
+```text
+virtualmachines
+virtualmachineinstances
+datavolumes
+hyperconvergeds
+```
+
+---
+
+### 20. Validação inicial da camada de armazenamento
+
+Ainda não criaremos uma VM completa nesta aula.
+
+Entretanto, precisamos confirmar que a infraestrutura de armazenamento não possui uma pendência que impedirá imediatamente o provisionamento dos discos.
+
+#### 20.1. Consultar StorageClasses
+
+```bash
+oc get storageclass
+```
+
+#### 20.2. Identificar a classe padrão do OpenShift
+
+```bash
+oc get sc -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.annotations[
+        "storageclass.kubernetes.io/is-default-class"
+      ] == "true"
+    )
+  | .metadata.name
+'
+```
+
+#### 20.3. Identificar a classe padrão de virtualização
+
+```bash
+oc get sc -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.annotations[
+        "storageclass.kubevirt.io/is-default-virt-class"
+      ] == "true"
+    )
+  | .metadata.name
+'
+```
+
+A documentação do OpenShift Virtualization 4.22 estabelece a necessidade de uma StorageClass padrão aplicável à plataforma.
+
+Quando ambas existem, a classe `virt-default` possui precedência para criação dos discos das VMs que utilizam a seleção padrão.
+
+#### 20.4. Verificar os DataVolumes existentes
+
+```bash
+oc get dv -A
+```
+
+Verifique se existem operações de importação já iniciadas ou pendentes.
+
+Dependendo das configurações do ambiente e da disponibilização de Boot Sources, poderão existir recursos adicionais mesmo antes da criação manual da primeira VM.
+
+Uma ausência de configuração padrão de armazenamento pode impedir o avanço das importações relacionadas às fontes de inicialização.
+
+Esse assunto será aprofundado nas Aulas 04 e 05.
+
+---
+
+### 21. Troubleshooting dos problemas mais comuns de instalação
+
+#### 21.1. Cenário 1 — Subscription criada, mas CSV não aparece
+
+**Sintomas:**
+
+```text
+Subscription: existe
+InstallPlan: ausente
+CSV: ausente
+```
+
+Investigue:
+
+```bash
+oc describe subscription hco-operatorhub \
+  -n openshift-cnv
+```
+
+```bash
+oc get operatorgroup \
+  -n openshift-cnv
+```
+
+```bash
+oc get catalogsource \
+  -n openshift-marketplace
+```
+
+```bash
+oc get events \
+  -n openshift-cnv \
+  --sort-by='.lastTimestamp'
+```
+
+Pontos prioritários:
+
+- Disponibilidade do catálogo `redhat-operators`.
+- Nome do pacote.
+- Canal selecionado.
+- Namespace.
+- OperatorGroup.
+- Resolução das dependências do OLM.
+
+Nesse momento, ainda estamos investigando a camada de instalação dos Operators.
+
+---
+
+#### 21.2. Cenário 2 — CSV permanece em Installing
+
+**Sintomas:**
+
+```text
+CSV: Installing
+Operator Pods: Pending
+```
+
+Consulte:
+
+```bash
+oc get pods \
+  -n openshift-cnv \
+  -o wide
+```
+
+Identifique o Pod pendente:
+
+```bash
+oc describe pod <POD_DO_OPERATOR> \
+  -n openshift-cnv
+```
+
+Se o evento apresentar problemas de scheduling, revise:
+
+```bash
+oc get subscription hco-operatorhub \
+  -n openshift-cnv \
+  -o json | jq '.spec.config'
+```
+
+```bash
+oc get nodes \
+  -l node-role.kubernetes.io/infra
+```
+
+Possíveis causas:
+
+- Nenhum Node corresponde ao seletor.
+- Taints incompatíveis.
+- Recursos insuficientes.
+- Problemas de obtenção de imagens.
+- Restrição de agendamento.
+
+---
+
+#### 21.3. Cenário 3 — CSV Succeeded, mas o OpenShift Virtualization não está disponível
+
+**Sintomas:**
+
+```text
+CSV: Succeeded
+HyperConverged: ausente
+virt-api: ausente
+virt-controller: ausente
+```
+
+Consulte:
+
+```bash
+oc get hyperconverged \
+  -n openshift-cnv
+```
+
+Se ainda não existir um recurso HyperConverged, a segunda etapa de implantação permanece pendente.
+
+Aplique o manifesto planejado após confirmar a situação:
+
+```bash
+oc apply -f 02-hyperconverged.yaml
+```
+
+Esse é um exemplo de problema que pode ser imediatamente identificado quando compreendemos a separação entre OLM e HCO.
+
+---
+
+#### 21.4. Cenário 4 — HyperConverged permanece em Progressing
+
+Consulte as condições detalhadas:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '
+    .status.conditions[]
+    | {
+        type,
+        status,
+        reason,
+        message
+      }
+  '
+```
+
+Consulte os componentes:
+
+```bash
+oc get deployments,daemonsets,pods \
+  -n openshift-cnv
+```
+
+Investigue qual parte da reconciliação ainda não foi concluída.
+
+```mermaid
+flowchart TD
+
+    HCO[HyperConverged Progressing]
+
+    HCO --> K[KubeVirt]
+    HCO --> C[CDI]
+    HCO --> S[SSP]
+    HCO --> N[Network Addons]
+
+    K --> VK[Verificar virt-operator e componentes]
+
+    C --> VC[Verificar componentes CDI]
+
+    S --> VS[Verificar SSP]
+
+    N --> VN[Verificar componentes de rede]
+```
+
+O objetivo é identificar o recurso especializado que está impedindo a conclusão da implantação.
+
+---
+
+#### 21.5. Cenário 5 — virt-handler ausente em determinados workers
+
+Exemplo:
+
+```text
+Workers planejados: 6
+
+virt-handler:
+DESIRED: 4
+CURRENT: 4
+READY:   4
+```
+
+Comece verificando:
+
+```bash
+oc get nodes \
+  -l workload-profile=virtualization
+```
+
+Consulte a configuração do HCO:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '.spec.deployment.nodePlacements'
+```
+
+Consulte os seletores e tolerations efetivamente reconciliados no DaemonSet:
+
+```bash
+oc get daemonset virt-handler \
+  -n openshift-cnv \
+  -o json | jq '{
+    nodeSelector: .spec.template.spec.nodeSelector,
+    affinity: .spec.template.spec.affinity,
+    tolerations: .spec.template.spec.tolerations
+  }'
+```
+
+Compare a configuração aplicada com os labels e taints dos servidores físicos.
+
+Se o DaemonSet apresentar:
+
+```text
+DESIRED: 6
+CURRENT: 6
+READY:   4
+```
+
+A investigação deverá concentrar-se nos dois Pods que não atingiram a condição de prontidão.
+
+---
+
+#### 21.6. Cenário 6 — Componentes executando no grupo de servidores errado
+
+Considere que os Operators estejam sendo executados nos workers de virtualização, embora o HCO possua o seguinte seletor:
+
+```yaml
+infra:
+  nodeSelector:
+    node-role.kubernetes.io/infra: ""
+```
+
+Nesse caso, precisamos verificar se o recurso responsável pelo placement dos Pods instalados pelo OLM também foi configurado.
+
+```bash
+oc get subscription hco-operatorhub \
+  -n openshift-cnv \
+  -o yaml
+```
+
+A causa pode estar na ausência de:
+
+```yaml
+spec:
+  config:
+    nodeSelector:
+      node-role.kubernetes.io/infra: ""
+```
+
+Essa separação entre placement de `Subscription` e de `HyperConverged` é uma das principais particularidades da administração dessa plataforma.
+
+---
+
+### 22. Consultando os logs dos Operators
+
+Quando as condições e eventos não forem suficientes, avance para os logs do componente responsável.
+
+#### 22.1. Identificar os Pods
+
+```bash
+oc get pods \
+  -n openshift-cnv
+```
+
+#### 22.2. Consultar os logs do HCO
+
+Após identificar o nome do Pod:
+
+```bash
+oc logs <POD_HCO> \
+  -n openshift-cnv \
+  --all-containers=true \
+  --since=30m
+```
+
+#### 22.3. Consultar o virt-operator
+
+```bash
+oc logs deployment/virt-operator \
+  -n openshift-cnv \
+  --all-containers=true \
+  --since=30m
+```
+
+#### 22.4. Consultar o CDI Operator
+
+```bash
+oc logs deployment/cdi-operator \
+  -n openshift-cnv \
+  --all-containers=true \
+  --since=30m
+```
+
+#### 22.5. Consultar um virt-handler específico
+
+```bash
+oc logs <POD_VIRT_HANDLER> \
+  -n openshift-cnv \
+  --all-containers=true \
+  --since=30m
+```
+
+Esses comandos representam consultas administrativas construídas sobre os componentes documentados.
+
+Confirme os nomes reais dos recursos presentes no cluster antes da execução.
+
+#### 22.6. Ordem recomendada de investigação
+
+| Problema | Primeira fonte de evidência |
+|---|---|
+| Operator não instalado | Subscription, InstallPlan e CSV |
+| Erro na criação do HyperConverged | Mensagem da API e webhook |
+| Plataforma não estabiliza | Condições do HyperConverged |
+| KubeVirt não operacional | KubeVirt CR e virt-operator |
+| Componente de um Node indisponível | DaemonSet, Pod e virt-handler |
+| Problema de armazenamento | CDI, DataVolume e PVC |
+| Componente de rede indisponível | NetworkAddonsConfig e Operator correspondente |
+
+---
+
+### 23. Instalação preparada para GitOps
+
+Como utilizaremos futuramente mecanismos de automação e gerenciamento de múltiplos clusters, vale considerar desde agora como organizar a implantação declarativa.
+
+Uma possível estrutura seria:
+
+```text
+management-cluster/
+│
+├── infrastructure/
+│   ├── networking/
+│   └── storage/
+│
+├── openshift-virtualization/
+│   │
+│   ├── operator/
+│   │   ├── namespace.yaml
+│   │   ├── operatorgroup.yaml
+│   │   └── subscription.yaml
+│   │
+│   └── configuration/
+│       └── hyperconverged.yaml
+│
+└── hosted-control-planes/
+    ├── operators/
+    ├── configuration/
+    └── clusters/
+```
+
+Essa organização é uma proposta para o nosso projeto.
+
+#### 23.1. Dependências de implantação
+
+```mermaid
+flowchart TD
+
+    A[Infraestrutura disponível]
+
+    B[Labels e taints planejados]
+
+    C[Namespace e OperatorGroup]
+
+    D[Subscription]
+
+    E[CSV Succeeded e CRDs disponíveis]
+
+    F[HyperConverged]
+
+    G[Reconciliação da plataforma]
+
+    H[Validação dos componentes]
+
+    I[Homologação com VMs]
+
+    J[Preparação para HyperShift]
+
+    A --> B --> C --> D --> E
+    E --> F --> G --> H --> I --> J
+```
+
+No Argo CD, nossa implementação futura deverá respeitar essa sequência de dependências.
+
+A aplicação indiscriminada de todos os manifestos no mesmo momento poderá ocasionar tentativas de criação do `HyperConverged` antes da disponibilização de sua API.
+
+#### 23.2. Quais recursos administrar diretamente?
+
+| Recurso | Estratégia recomendada para o projeto |
+|---|---|
+| Namespace | GitOps |
+| OperatorGroup | GitOps |
+| Subscription | GitOps |
+| HyperConverged | GitOps |
+| Políticas de rede | GitOps |
+| StorageClasses | GitOps conforme solução utilizada |
+| KubeVirt CR gerado pelo HCO | Reconciliado pelo HCO |
+| CDI CR gerado pelo HCO | Reconciliado pelo HCO |
+| Deployments internos de virtualização | Reconciliados pelos Operators |
+| DaemonSets internos | Reconciliados pelos Operators |
+| Pods virt-launcher | Gerenciados pelo KubeVirt |
+
+A definição central da configuração deve respeitar a hierarquia de reconciliação da plataforma.
+
+Isso evitará que o GitOps e os Operators especializados tentem administrar simultaneamente os mesmos campos de recursos gerados.
+
+---
+
+### 24. Checklist de aceite da instalação
+
+Ao finalizar o procedimento, utilize a seguinte lista de validação.
+
+#### 24.1. Instalação dos Operators
+
+- [ ] OpenShift Container Platform 4.22 confirmado.
+- [ ] Namespace `openshift-cnv` existente.
+- [ ] Namespace configurado para monitoramento.
+- [ ] OperatorGroup configurado.
+- [ ] Subscription existente.
+- [ ] Catálogo `redhat-operators` confirmado.
+- [ ] Canal `stable` configurado.
+- [ ] Estratégia de aprovação revisada.
+- [ ] InstallPlan processado.
+- [ ] CSV em `Succeeded`.
+
+#### 24.2. Configuração do HyperConverged
+
+- [ ] Recurso `kubevirt-hyperconverged` criado.
+- [ ] API correspondente à versão instalada validada.
+- [ ] `ReconcileComplete=True`.
+- [ ] `Available=True`.
+- [ ] `Progressing=False`.
+- [ ] `Degraded=False`.
+- [ ] Condição `Upgradeable` verificada.
+- [ ] Versão reconciliada confirmada.
+
+#### 24.3. Placement
+
+- [ ] Infra nodes identificados.
+- [ ] Workers de virtualização identificados.
+- [ ] Labels corretos.
+- [ ] Taints conhecidos.
+- [ ] Tolerations necessárias configuradas.
+- [ ] Placement da Subscription revisado.
+- [ ] Placement de infraestrutura do HCO revisado.
+- [ ] Placement de workloads do HCO revisado.
+- [ ] Distribuição real dos Pods conferida.
+
+#### 24.4. Componentes da plataforma
+
+- [ ] HCO operacional.
+- [ ] `virt-operator` operacional.
+- [ ] `virt-api` operacional.
+- [ ] `virt-controller` operacional.
+- [ ] `virt-handler` operacional nos nodes elegíveis.
+- [ ] CDI operacional.
+- [ ] SSP operacional.
+- [ ] Componentes adicionais de rede verificados.
+- [ ] APIs de VirtualMachine e VirtualMachineInstance disponíveis.
+- [ ] API de DataVolume disponível.
+- [ ] Ausência de erros persistentes de reconciliação.
+
+#### 24.5. Preparação para as primeiras VMs
+
+- [ ] StorageClass padrão disponível.
+- [ ] Capacidade de CPU e memória revisada.
+- [ ] Rede principal operacional.
+- [ ] Workers físicos disponíveis.
+- [ ] Monitoramento operacional.
+- [ ] Infraestrutura preparada para testes de provisionamento.
+
+---
+
+### 25. O que efetivamente concluímos nesta etapa?
+
+Ao concluir a instalação descrita nesta aula, teremos a seguinte arquitetura:
+
+```mermaid
+flowchart TB
+
+    subgraph MANAGEMENT["Management Cluster — OCP 4.22"]
+
+        subgraph INFRA["Infra nodes"]
+
+            HCO[HyperConverged Operator]
+
+            OP[Operators especializados]
+
+            API[virt-api]
+
+            CTRL[virt-controller]
+
+            CDI[CDI]
+
+            HCO --> OP
+
+            OP --> API
+            OP --> CTRL
+            OP --> CDI
+
+        end
+
+        subgraph WORKERS["Workers de virtualização"]
+
+            W0[worker-0<br/>virt-handler]
+            W1[worker-1<br/>virt-handler]
+            W2[worker-2<br/>virt-handler]
+            W3[worker-3<br/>virt-handler]
+            W4[worker-4<br/>virt-handler]
+            W5[worker-5<br/>virt-handler]
+
+        end
+
+        INFRA --> WORKERS
+
+        STORAGE[Storage CSI]
+
+        NET[OVN-Kubernetes e Multus]
+
+        WORKERS --> STORAGE
+        WORKERS --> NET
+
+    end
+
+    FUTURE[Próxima etapa<br/>Criação e execução das VMs]
+
+    WORKERS -. Preparados para validação .-> FUTURE
+
+    style INFRA fill:#fff3cd
+    style WORKERS fill:#d8f3dc
+    style FUTURE fill:#dbeafe
+```
+
+A infraestrutura estará preparada para iniciar os testes funcionais de virtualização, desde que os critérios apresentados tenham sido atendidos.
+
+Ainda precisaremos comprovar:
+
+| Funcionalidade | Situação após esta aula |
+|---|---|
+| Instalação do Operator | Validável |
+| Reconciliação do HCO | Validável |
+| Disponibilidade dos componentes | Validável |
+| Placement dos componentes administrativos | Validável |
+| Criação de uma VM | Próxima aula |
+| Execução efetiva de uma VM com KVM | Próxima aula |
+| Importação de discos | Aulas 04 e 05 |
+| Conectividade das VMs | Aulas 06 e 07 |
+| Scheduling e capacidade | Aula 08 |
+| Live Migration | Aula 09 |
+| Homologação para HCP | Aula 10 |
+
+A instalação bem-sucedida representa a disponibilização da plataforma. Sua homologação operacional dependerá dos testes que realizaremos ao longo das próximas aulas.
+
+---
+
+### 26. Conhecimentos necessários antes de avançar
+
+Ao finalizar esta aula, você deverá conseguir responder às seguintes perguntas:
+
+- Por que a instalação do OpenShift Virtualization possui duas etapas?
+- Qual é a diferença entre o CSV do Operator e o recurso HyperConverged?
+- Por que o namespace `openshift-cnv` é obrigatório?
+- Qual é a finalidade do canal `stable`?
+- Por que a Red Hat recomenda aprovação automática?
+- Qual é a diferença entre o placement da Subscription e o placement do HCO?
+- Como direcionar os componentes administrativos aos infra nodes?
+- Como selecionar os workers que executarão as VMs?
+- Como verificar se uma toleration está faltando?
+- Como identificar uma reconciliação incompleta?
+- Quais condições indicam que o HyperConverged está operacional?
+- Como confirmar que o `virt-handler` está disponível nos servidores esperados?
+- Por que os Pods `virt-launcher` ainda podem estar ausentes?
+
+Na próxima aula, acompanharemos o ciclo de vida completo de uma máquina virtual, desde a criação do recurso `VirtualMachine` até sua execução pelo `virt-launcher`, incluindo a participação dos controllers KubeVirt e os procedimentos administrativos com `oc` e `virtctl`.
+
+[↑ Voltar ao índice da Fase 3](#indice)
+
+---
+
+### Referências oficiais consultadas
+
+**Red Hat OpenShift Virtualization 4.22**
+
+#### Instalação
+
+- [Install the OpenShift Virtualization Operator in the web console](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/install-conditional_virt_installing_virt_operator)
+- [Installation of the OpenShift Virtualization Operator by using the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/install-virt_install_operator_cli)
+- [Subscribe to the OpenShift Virtualization catalog with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/install-conditional_virt_subscribing_cli)
+- [Deploy the OpenShift Virtualization Operator with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/install-conditional_virt_deploying_operator_cli)
+
+#### Node placement
+
+- [Subscription object node placement rule examples](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_subscription_object_node_placement_rules)
+- [HyperConverged object node placement rule example](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_hyperconverged_object_node_placement_rules)
+- [Apply node placement rules](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_applying_node_placement_rules)
+
+#### Arquitetura e componentes
+
+- [OpenShift Virtualization architecture](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_platform_architecture)
+- [HyperConverged Operator — HCO](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_hco_operator)
+- [OpenShift Virtualization Operator — virt-operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_virt_operator)
+- [Containerized Data Importer Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_cdi_operator)
+- [Cluster Network Addons Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-shared_virt_about_cluster_network_addons_operator)
+- [Scheduling, Scale, and Performance Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_ssp_operator)
+
+#### Armazenamento e requisitos
+
+- [Storage requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_storage_requirements)
+- [Configure the default and virt-default storage classes](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_configuring_default_and_virt_default_storage_class)
+- [Cluster CPU requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cpu_requirements)
+- [Live migration requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_live_migration_requirements)
+
+**Red Hat OpenShift Container Platform 4.22**
+
+- [Install from the software catalog by using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/extend-olm_installing_from_software_catalog_using_cli_admin)
+- [High availability requirements for OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-virt_planning_bare_metal_cluster_for_ocp_virt_ha_prepare_to_install_on_bare_metal)
+- [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)
+
+---
+
