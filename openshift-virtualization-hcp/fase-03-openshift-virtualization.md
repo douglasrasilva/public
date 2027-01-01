@@ -1,14 +1,3 @@
-# Fase 3 — OpenShift Virtualization
-
-Nesta fase, avançaremos da administração da infraestrutura física para a administração da camada de virtualização do Management Cluster.
-
-Como seu objetivo é sustentar uma infraestrutura de múltiplos Hosted Clusters, organizei as aulas com maior profundidade nos componentes que influenciam diretamente o provisionamento, desempenho, disponibilidade e manutenção dos workers virtualizados.
-
-## Índice da Fase 3
-
-O conteúdo abaixo pode ser utilizado no início do arquivo `fase-03-openshift-virtualization.md`.
-
-```markdown
 <a name="indice"></a>
 
 # Fase 3 — OpenShift Virtualization
@@ -81,9 +70,10 @@ aos workers de múltiplos Hosted Clusters.
 [Próxima fase — HyperShift e provisionamento de Hosted Clusters](fase-04-hypershift.md)
 
 ---
-```
 
-A divisão em 27 aulas é uma proposta didática para cobrir essa camada com a profundidade necessária. Os seis blocos também permitirão dividir o material em arquivos menores futuramente, caso o volume de conteúdo justifique essa organização.
+Nesta fase, avançaremos da administração da infraestrutura física para a administração da camada de virtualização do Management Cluster.
+
+Como seu objetivo é sustentar uma infraestrutura de múltiplos Hosted Clusters, organizei as aulas com maior profundidade nos componentes que influenciam diretamente o provisionamento, desempenho, disponibilidade e manutenção dos workers virtualizados.
 
 ---
 
