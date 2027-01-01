@@ -2,7 +2,7 @@
 
 # Fase 2 — Bare Metal e instalação do Management Cluster
 
-[Voltar ao índice geral](README.md)
+[↑ Voltar ao índice geral](README.md)
 
 ## Objetivo
 
