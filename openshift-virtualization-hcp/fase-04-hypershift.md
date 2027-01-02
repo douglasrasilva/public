@@ -3538,3 +3538,2486 @@ Estudaremos:
 
 ---
 
+<a name="aula-02"></a>
+
+## Aula 02 — Instalação e configuração do Multicluster Engine e HyperShift Operator
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 4 — HyperShift e provisionamento de Hosted Clusters**  
+**Versões de referência — OpenShift Container Platform 4.22 e Multicluster Engine 2.17**
+
+---
+
+## 1. Objetivo da aula
+
+Na aula anterior, validamos a matriz de compatibilidade dos componentes necessários para implementar Hosted Control Planes sobre OpenShift Virtualization.
+
+Estabelecemos a seguinte combinação para nosso ambiente.
+
+| Componente | Versão |
+|---|---|
+| OpenShift Container Platform | 4.22 |
+| OpenShift Virtualization | 4.22 |
+| Multicluster Engine | 2.17 |
+| HyperShift Operator | Distribuição incluída no MCE 2.17 |
+| Hosted Clusters | 4.22 |
+
+Nesta aula, iniciaremos a implantação da camada de gerenciamento responsável por provisionar os Hosted Clusters.
+
+Ao final, você deverá conseguir:
+
+- Compreender a arquitetura operacional do Multicluster Engine.
+- Instalar o MCE 2.17 independentemente do RHACM.
+- Realizar a instalação pelo console e pela CLI.
+- Configurar o recurso `MultiClusterEngine`.
+- Configurar o placement dos componentes nos nodes de infraestrutura.
+- Compreender o registro do `local-cluster`.
+- Validar a habilitação do HyperShift.
+- Identificar os componentes responsáveis pela reconciliação.
+- Verificar as versões de Hosted Clusters suportadas.
+- Diagnosticar problemas iniciais da instalação.
+
+> **Informação importante:** o HyperShift está habilitado por padrão no Multicluster Engine. Durante a instalação, vamos verificar sua configuração e confirmar se o Operator foi efetivamente implantado.
+
+---
+
+## 2. O papel do Multicluster Engine na arquitetura
+
+O Multicluster Engine for Kubernetes é um componente responsável pelo gerenciamento do ciclo de vida de clusters Kubernetes e OpenShift.
+
+Ele também faz parte da arquitetura do Red Hat Advanced Cluster Management (RHACM), mas pode ser instalado independentemente.
+
+Para nossa infraestrutura, sua principal finalidade será disponibilizar e administrar os componentes necessários à utilização de Hosted Control Planes.
+
+### 2.1. Arquitetura lógica
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster — OpenShift 4.22"]
+
+        subgraph OLM["Operator Lifecycle Manager"]
+            SUB["Subscription"]
+            CSV["ClusterServiceVersion"]
+        end
+
+        MCEOP["Multicluster Engine Operator"]
+        MCE["MultiClusterEngine CR"]
+
+        subgraph MULTI["Gerenciamento multicluster"]
+            LOCAL["ManagedCluster<br/>local-cluster"]
+            ADDON["ManagedClusterAddOn<br/>hypershift-addon"]
+        end
+
+        subgraph HS["HyperShift"]
+            HSO["HyperShift Operator"]
+            SUP["ConfigMap supported-versions"]
+        end
+
+        subgraph FUTURE["Recursos dos futuros Hosted Clusters"]
+            HC["HostedCluster"]
+            NP["NodePool"]
+            CPO["Control Plane Operator"]
+        end
+
+        SUB --> CSV
+        CSV --> MCEOP
+
+        MCE --> MCEOP
+
+        MCEOP --> LOCAL
+        MCEOP --> ADDON
+
+        LOCAL --- ADDON
+
+        ADDON --> HSO
+
+        HSO --> SUP
+        HSO --> HC
+        HSO --> NP
+        HSO --> CPO
+    end
+```
+
+O diagrama apresenta as relações funcionais de gerenciamento e simplifica os mecanismos internos de reconciliação.
+
+A instalação envolve três etapas principais:
+
+1. O OLM instala o Multicluster Engine Operator.
+2. O recurso `MultiClusterEngine` inicializa e configura a plataforma de gerenciamento.
+3. O mecanismo de add-ons disponibiliza o HyperShift Operator no Management Cluster.
+
+Essa separação será fundamental durante o troubleshooting.
+
+---
+
+## 3. MCE independente versus MCE integrado ao RHACM
+
+Como você já possui experiência com ACM, é importante compreender o que será diferente em nossa instalação.
+
+| Característica | MCE independente | RHACM |
+|---|---|---|
+| Gerenciamento do ciclo de vida de clusters | Sim | Sim |
+| Multicluster Engine | Instalado diretamente | Integrado ao RHACM |
+| HyperShift | Disponível | Disponível pelo MCE |
+| Recurso `MultiClusterEngine` | Sim | Sim |
+| Recurso `MultiClusterHub` | Não necessário | Parte da instalação do RHACM |
+| Funcionalidades adicionais do RHACM | Fora do escopo da instalação independente | Disponíveis conforme configuração |
+
+### 3.1. Instalação independente
+
+```mermaid
+flowchart TD
+    OCP["OpenShift Container Platform"]
+    OLM["OLM"]
+    MCE["Multicluster Engine"]
+    HS["HyperShift Operator"]
+
+    HC1["Hosted Cluster 01"]
+    HC2["Hosted Cluster 02"]
+
+    OCP --> OLM
+    OLM --> MCE
+    MCE --> HS
+
+    HS --> HC1
+    HS --> HC2
+```
+
+### 3.2. Instalação integrada ao RHACM
+
+```mermaid
+flowchart TD
+    OCP["OpenShift Container Platform"]
+    OLM["OLM"]
+    ACM["Red Hat Advanced Cluster Management"]
+    MCH["MultiClusterHub"]
+    MCE["Multicluster Engine"]
+    HS["HyperShift Operator"]
+
+    OCP --> OLM
+    OLM --> ACM
+    ACM --> MCH
+    MCH --> MCE
+    MCE --> HS
+```
+
+Para nosso treinamento, adotaremos o primeiro modelo.
+
+Não instalaremos o RHACM completo nem criaremos um recurso `MultiClusterHub`.
+
+### 3.3. Por que a documentação de MCE está dentro do RHACM?
+
+A documentação do ciclo de vida de clusters com Multicluster Engine 2.17 está organizada dentro do conjunto documental do Red Hat Advanced Cluster Management for Kubernetes 2.17.
+
+Consequentemente, algumas referências oficiais desta aula apontarão para a documentação do RHACM.
+
+Os procedimentos utilizados correspondem à instalação independente do MCE.
+
+---
+
+## 4. Recursos e namespaces envolvidos
+
+Antes de realizar a instalação, precisamos conhecer os recursos que encontraremos durante o processo.
+
+### 4.1. Principais recursos Kubernetes
+
+| Recurso | Finalidade |
+|---|---|
+| `Namespace` | Disponibilizar um projeto dedicado ao Operator |
+| `OperatorGroup` | Definir o escopo de instalação do Operator |
+| `Subscription` | Selecionar catálogo, pacote, canal e estratégia de atualização |
+| `InstallPlan` | Representar as operações de instalação realizadas pelo OLM |
+| `ClusterServiceVersion` | Representar a versão instalada do Operator |
+| `MultiClusterEngine` | Configurar os componentes administrados pelo MCE |
+| `ManagedCluster` | Representar um cluster registrado na plataforma |
+| `ManagedClusterAddOn` | Representar um componente adicional associado a um cluster gerenciado |
+| `HostedCluster` | Declarar um Hosted Cluster |
+| `NodePool` | Declarar um conjunto de workers de um Hosted Cluster |
+| `HostedControlPlane` | Representar a configuração do control plane hospedado |
+
+### 4.2. Namespaces principais
+
+| Namespace | Responsabilidade |
+|---|---|
+| `openshift-marketplace` | Catálogos utilizados pelo OLM |
+| `multicluster-engine` | Instalação e componentes do MCE |
+| `local-cluster` | Recursos associados ao gerenciamento do cluster local |
+| `hypershift` | HyperShift Operator e configurações relacionadas |
+| `openshift-cnv` | OpenShift Virtualization, instalado anteriormente |
+
+Outros namespaces poderão ser criados pelos componentes habilitados no MCE.
+
+O inventário efetivo deve ser realizado após a instalação.
+
+### 4.3. Recursos com escopo de cluster
+
+Observe que o recurso:
+
+```yaml
+apiVersion: multicluster.openshift.io/v1
+kind: MultiClusterEngine
+```
+
+é administrado com escopo de cluster.
+
+Por isso, sua definição não precisa de `metadata.namespace`.
+
+A Subscription e o OperatorGroup, por outro lado, são recursos associados ao namespace de instalação.
+
+Essa diferença é importante para organizar os manifests e o futuro gerenciamento por GitOps.
+
+---
+
+## 5. Pré-requisitos e verificações antes da instalação
+
+A documentação do MCE 2.17 estabelece alguns requisitos específicos para instalação em um ambiente conectado.
+
+### 5.1. Pré-requisitos gerais
+
+- OpenShift Container Platform em versão suportada.
+- Acesso administrativo ao cluster.
+- CLI `oc` configurada.
+- Permissão para criar namespaces.
+- Acesso ao Red Hat OpenShift Software Catalog.
+- Conectividade com `catalog.redhat.com`.
+- Acesso às dependências e imagens necessárias ao Operator.
+- Ausência de outra instalação do MCE no mesmo cluster.
+
+### 5.2. Restrição importante — Management Cluster registrado em outro ACM
+
+A documentação apresenta uma restrição que merece atenção especial em nosso cenário.
+
+**Não é possível instalar o MCE em um cluster que possua um recurso ManagedCluster configurado em um cluster externo.**
+
+Considere a seguinte arquitetura.
+
+```mermaid
+flowchart TB
+    HUB["RHACM corporativo<br/>Hub Cluster"]
+
+    MC["ManagedCluster<br/>mgmt-01"]
+
+    MGMT["Management Cluster mgmt-01"]
+
+    MCE["Nova instalação do MCE"]
+
+    HUB --> MC
+    MC --> MGMT
+
+    MCE -.->|"Conflito de instalação"| MGMT
+
+    style MCE fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+Se o Management Cluster que estamos preparando já estiver importado em um RHACM corporativo, essa condição precisa ser tratada antes da instalação independente do MCE.
+
+A documentação orienta remover o recurso ManagedCluster correspondente do cluster externo antes de prosseguir.
+
+Isso deverá ser planejado de acordo com os procedimentos de gerenciamento existentes, considerando políticas, automações e outras dependências desse registro.
+
+Para uma verificação inicial, no contexto do hub corporativo:
+
+```bash
+oc get managedclusters
+```
+
+```bash
+oc get managedcluster mgmt-01
+```
+
+O nome utilizado no ACM pode ser diferente do nome de instalação do cluster. Confirme a identidade do recurso antes de qualquer intervenção.
+
+> **Atenção:** não remova o registro de um cluster corporativo automaticamente durante uma instalação. A desvinculação pode afetar funcionalidades de gerenciamento existentes e precisa ser tratada como uma mudança específica da infraestrutura.
+
+---
+
+### 5.3. Confirmando o contexto do Management Cluster
+
+```bash
+oc whoami
+```
+
+```bash
+oc whoami --show-server
+```
+
+Resultado esperado no laboratório:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+Verifique a versão:
+
+```bash
+oc get clusterversion version
+```
+
+```bash
+oc get clusterversion version \
+  -o jsonpath='{.status.desired.version}{"\n"}'
+```
+
+Resultado esperado:
+
+```text
+4.22.z
+```
+
+### 5.4. Verificando se o MCE já está instalado
+
+```bash
+oc get csv -A | grep -Ei \
+  'multicluster-engine|advanced-cluster-management'
+```
+
+```bash
+oc get subscription -A | grep -Ei \
+  'multicluster-engine|advanced-cluster-management'
+```
+
+```bash
+oc api-resources | grep -Ei \
+  'multiclusterengine|multiclusterhub'
+```
+
+Caso a API esteja disponível:
+
+```bash
+oc get multiclusterengine
+```
+
+```bash
+oc get multiclusterhub
+```
+
+Se o último recurso não estiver registrado na API de uma instalação independente, isso pode ser esperado.
+
+A documentação informa que somente uma instalação do MCE é permitida em cada cluster OpenShift.
+
+### 5.5. Verificando o namespace de instalação
+
+```bash
+oc get namespace multicluster-engine
+```
+
+Se o namespace não existir, poderemos criá-lo durante a instalação.
+
+Se já existir:
+
+```bash
+oc get all -n multicluster-engine
+```
+
+```bash
+oc get operatorgroup,subscription,csv \
+  -n multicluster-engine
+```
+
+Investigue a origem desse namespace.
+
+A documentação orienta utilizar um namespace dedicado e selecionar outro nome quando `multicluster-engine` já estiver ocupado por uma instalação ou finalidade anterior.
+
+Neste laboratório, utilizaremos:
+
+```text
+multicluster-engine
+```
+
+---
+
+## 6. Validando o catálogo e o canal de instalação
+
+Na Aula 01, confirmamos que a versão compatível com nosso Management Cluster é o MCE 2.17.
+
+Agora precisamos verificar se essa versão está disponível no catálogo do próprio OpenShift.
+
+### 6.1. Consultando o CatalogSource
+
+```bash
+oc get catalogsource -n openshift-marketplace
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME                  DISPLAY                TYPE
+redhat-operators      Red Hat Operators      grpc
+certified-operators   Certified Operators    grpc
+community-operators   Community Operators    grpc
+```
+
+Para consultar os detalhes:
+
+```bash
+oc get catalogsource redhat-operators \
+  -n openshift-marketplace \
+  -o yaml
+```
+
+### 6.2. Consultando o PackageManifest do MCE
+
+O nome do pacote é:
+
+```text
+multicluster-engine
+```
+
+Execute:
+
+```bash
+oc get packagemanifests \
+  -n openshift-marketplace \
+  -l catalog=redhat-operators \
+  -o jsonpath='{.items[?(@.metadata.name=="multicluster-engine")].status.channels[*].name}{"\n"}'
+```
+
+O canal que procuramos para nossa implantação é:
+
+```text
+stable-2.17
+```
+
+### 6.3. Consultando as versões disponíveis em cada canal
+
+```bash
+oc get packagemanifest multicluster-engine \
+  -n openshift-marketplace \
+  -o json | jq -r '
+    .status.channels[]
+    | [
+        .name,
+        .currentCSV
+      ]
+    | @tsv
+  '
+```
+
+Exemplo ilustrativo:
+
+```text
+stable-2.17    multicluster-engine.v2.17.x
+```
+
+O valor exato da versão de manutenção dependerá das erratas disponibilizadas pelo catálogo.
+
+### 6.4. O que fazer se stable-2.17 não estiver disponível?
+
+Não selecione automaticamente um canal anterior.
+
+Verifique:
+
+- Saúde do CatalogSource `redhat-operators`.
+- Versão efetiva do OpenShift.
+- Disponibilidade do pacote `multicluster-engine`.
+- Atualização do catálogo.
+- Configuração do registry espelhado, em ambientes disconnected.
+- Matriz de compatibilidade do MCE.
+
+Como nosso objetivo é instalar o MCE 2.17 no OpenShift 4.22, a ausência do canal precisa ser investigada antes de continuar.
+
+---
+
+## 7. Planejamento de placement do MCE
+
+Na Fase 2, definimos uma arquitetura contendo três servidores de infraestrutura e seis servidores dedicados à virtualização.
+
+| Servidor | Função |
+|---|---|
+| infra-0 | Infraestrutura |
+| infra-1 | Infraestrutura |
+| infra-2 | Infraestrutura |
+| worker-0 até worker-5 | Virtualização |
+
+A documentação informa que, por padrão, os componentes do MCE são instalados nos workers do OpenShift sem configuração adicional.
+
+Também existe um procedimento documentado para utilizar nodes de infraestrutura.
+
+### 7.1. Arquitetura desejada
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        subgraph INFRA["Nodes de infraestrutura"]
+            I0["infra-0"]
+            I1["infra-1"]
+            I2["infra-2"]
+
+            MCE["MCE Operator e componentes"]
+            HS["HyperShift Operator"]
+
+            MCE --> I0
+            MCE --> I1
+
+            HS --> I2
+        end
+
+        subgraph WORKERS["Nodes de virtualização"]
+            W0["worker-0"]
+            W1["worker-1"]
+            W2["worker-2"]
+            W3["worker-3"]
+            W4["worker-4"]
+            W5["worker-5"]
+
+            VMS["Workers virtuais dos Hosted Clusters"]
+
+            VMS --> W0
+            VMS --> W1
+            VMS --> W2
+            VMS --> W3
+            VMS --> W4
+            VMS --> W5
+        end
+    end
+```
+
+A separação apresentada representa o objetivo de placement dos componentes de gerenciamento. A distribuição dos control planes hospedados será tratada separadamente durante o provisionamento.
+
+### 7.2. Verificando as labels de infraestrutura
+
+```bash
+oc get nodes \
+  -l node-role.kubernetes.io/infra \
+  -L topology.kubernetes.io/zone
+```
+
+Resultado esperado:
+
+```text
+NAME      STATUS   ROLES   ZONE
+infra-0   Ready    infra   rack-a
+infra-1   Ready    infra   rack-b
+infra-2   Ready    infra   rack-c
+```
+
+### 7.3. Verificando os taints
+
+```bash
+oc get nodes \
+  -l node-role.kubernetes.io/infra \
+  -o json | jq '
+    .items[]
+    | {
+        node: .metadata.name,
+        taints: .spec.taints
+      }
+  '
+```
+
+A configuração utilizada no procedimento oficial de infraestrutura é:
+
+```yaml
+metadata:
+  labels:
+    node-role.kubernetes.io/infra: ""
+
+spec:
+  taints:
+    - key: node-role.kubernetes.io/infra
+      effect: NoSchedule
+```
+
+Nosso exemplo utilizará essa convenção.
+
+Se os nodes do ambiente possuírem taints diferentes, a configuração deverá ser ajustada de acordo com os recursos efetivamente encontrados.
+
+---
+
+## 8. Instalação do MCE pelo console
+
+Existem dois caminhos para realizar a instalação:
+
+- Console do OpenShift.
+- CLI utilizando manifests declarativos.
+
+Eles são alternativas. Execute apenas um dos procedimentos de instalação.
+
+Para nosso laboratório com servidores de infraestrutura dedicados, recomendo a CLI, pois permite declarar o placement antecipadamente.
+
+Ainda assim, é importante conhecer o procedimento completo pelo console.
+
+### 8.1. Acessando o Software Catalog
+
+No console do Management Cluster, utilizando a perspectiva de administrador:
+
+```text
+Ecosystem
+  └── Software Catalog
+```
+
+Pesquise por:
+
+```text
+multicluster engine
+```
+
+Selecione o Operator:
+
+```text
+multicluster engine for Kubernetes
+```
+
+Confirme que o Operator é disponibilizado pela Red Hat.
+
+### 8.2. Configurando a instalação
+
+Selecione **Install**.
+
+Utilize os seguintes parâmetros:
+
+| Parâmetro | Valor |
+|---|---|
+| Operator | multicluster engine for Kubernetes |
+| Update channel | `stable-2.17` |
+| Installed Namespace | `multicluster-engine` |
+| Approval Strategy | Automatic ou Manual |
+| Fonte | Red Hat Operators |
+
+### 8.3. Automatic versus Manual
+
+| Estratégia | Comportamento |
+|---|---|
+| Automatic | Aprova automaticamente as atualizações disponibilizadas dentro do canal selecionado |
+| Manual | Exige aprovação dos InstallPlans correspondentes |
+
+A documentação apresenta `Automatic` como opção padrão e permite selecionar `Manual` quando há necessidade de controlar o momento de aplicação das atualizações.
+
+Uma atualização para outra versão minor exige a seleção do novo canal correspondente.
+
+Para manter o exemplo alinhado ao procedimento oficial, utilizaremos `Automatic`.
+
+Em produção, avalie a utilização de aprovação manual conforme o processo corporativo de gerenciamento de mudanças.
+
+### 8.4. Criando a instância MultiClusterEngine
+
+Depois da instalação do Operator:
+
+```text
+Installed Operators
+  └── multicluster engine for Kubernetes
+       └── MultiCluster Engine
+            └── Create MultiClusterEngine
+```
+
+O template padrão apresentado na documentação é:
+
+```yaml
+apiVersion: multicluster.openshift.io/v1
+kind: MultiClusterEngine
+metadata:
+  name: multiclusterengine
+spec: {}
+```
+
+Para padronizar os comandos do nosso treinamento, utilizaremos o nome `mce`, também empregado no procedimento oficial de instalação do OpenShift 4.22.
+
+Podemos utilizar a seguinte configuração:
+
+```yaml
+apiVersion: multicluster.openshift.io/v1
+kind: MultiClusterEngine
+metadata:
+  name: mce
+
+spec:
+  overrides:
+    components:
+      - name: hypershift
+        enabled: true
+```
+
+Clique em **Create**.
+
+A documentação informa que a inicialização dos componentes pode levar até aproximadamente dez minutos.
+
+Ao final, o recurso deve apresentar:
+
+```text
+Available
+```
+
+### 8.5. O que ainda precisa ser verificado?
+
+Mesmo com a instância disponível, precisamos confirmar:
+
+- Registro do `local-cluster`.
+- Instalação do `hypershift-addon`.
+- Deployment do HyperShift Operator.
+- Disponibilidade das APIs.
+- Placement dos componentes.
+- ConfigMap de versões suportadas.
+
+O restante da aula apresenta essas verificações.
+
+---
+
+## 9. Instalação do MCE pela CLI
+
+Este será o procedimento de referência para nosso laboratório.
+
+A instalação será dividida em dois manifests principais:
+
+| Manifesto | Conteúdo |
+|---|---|
+| `01-mce-operator.yaml` | Namespace, OperatorGroup e Subscription |
+| `02-mce-instance.yaml` | MultiClusterEngine |
+
+Essa divisão permite aguardar a instalação do Operator e o registro da CRD antes de criar a instância.
+
+---
+
+### 9.1. Manifesto 01 — Instalação do Operator
+
+O exemplo abaixo combina o procedimento oficial de instalação do MCE 2.17 com a configuração documentada para nodes de infraestrutura.
+
+```yaml
+apiVersion: v1
+kind: Namespace
+
+metadata:
+  name: multicluster-engine
+
+---
+
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+
+metadata:
+  name: multicluster-engine
+  namespace: multicluster-engine
+
+spec:
+  targetNamespaces:
+    - multicluster-engine
+
+---
+
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+
+metadata:
+  name: multicluster-engine
+  namespace: multicluster-engine
+
+spec:
+  channel: stable-2.17
+
+  name: multicluster-engine
+
+  source: redhat-operators
+
+  sourceNamespace: openshift-marketplace
+
+  installPlanApproval: Automatic
+
+  config:
+    nodeSelector:
+      node-role.kubernetes.io/infra: ""
+
+    tolerations:
+      - key: node-role.kubernetes.io/infra
+        operator: Exists
+        effect: NoSchedule
+```
+
+### 9.2. Entendendo o OperatorGroup
+
+```yaml
+spec:
+  targetNamespaces:
+    - multicluster-engine
+```
+
+O OperatorGroup estabelece o escopo de instalação utilizado pelo OLM para esse Operator.
+
+A documentação orienta que cada namespace possua somente um OperatorGroup.
+
+Mesmo com esse escopo de instalação, o MCE administra recursos de gerenciamento que podem possuir abrangência de cluster.
+
+### 9.3. Entendendo a Subscription
+
+```yaml
+channel: stable-2.17
+```
+
+Seleciona o canal correspondente à versão minor 2.17.
+
+```yaml
+name: multicluster-engine
+```
+
+Identifica o pacote do catálogo.
+
+```yaml
+source: redhat-operators
+sourceNamespace: openshift-marketplace
+```
+
+Identifica o CatalogSource responsável pela distribuição.
+
+```yaml
+installPlanApproval: Automatic
+```
+
+Permite a aprovação automática dos InstallPlans do canal selecionado.
+
+### 9.4. Entendendo o placement da Subscription
+
+```yaml
+config:
+  nodeSelector:
+    node-role.kubernetes.io/infra: ""
+```
+
+Essa configuração direciona o Deployment do Operator administrado pelo OLM para os nodes de infraestrutura.
+
+As tolerations permitem o agendamento nos nodes que possuem o taint correspondente.
+
+Isso controla o placement do Operator instalado pela Subscription. Os componentes criados posteriormente ainda precisam de suas próprias configurações de placement.
+
+---
+
+### 9.5. Aplicando o manifesto
+
+```bash
+oc apply -f 01-mce-operator.yaml
+```
+
+Resultado esperado:
+
+```text
+namespace/multicluster-engine created
+operatorgroup.operators.coreos.com/multicluster-engine created
+subscription.operators.coreos.com/multicluster-engine created
+```
+
+### 9.6. Acompanhando o InstallPlan
+
+```bash
+oc get installplan -n multicluster-engine
+```
+
+```bash
+oc get subscription -n multicluster-engine
+```
+
+```bash
+oc get csv -n multicluster-engine -w
+```
+
+O resultado esperado é semelhante a:
+
+```text
+NAME                              DISPLAY                       PHASE
+multicluster-engine.v2.17.x       multicluster engine           Succeeded
+```
+
+O sufixo `x` representa a versão de manutenção disponibilizada no catálogo.
+
+Para obter informações detalhadas da Subscription:
+
+```bash
+oc get subscription multicluster-engine \
+  -n multicluster-engine \
+  -o json | jq '{
+    channel: .spec.channel,
+    currentCSV: .status.currentCSV,
+    installedCSV: .status.installedCSV,
+    state: .status.state,
+    conditions: .status.conditions
+  }'
+```
+
+### 9.7. Aguardando o registro da CRD
+
+Antes de criar o recurso `MultiClusterEngine`, confirme que sua definição foi registrada na API.
+
+```bash
+oc wait \
+  crd/multiclusterengines.multicluster.openshift.io \
+  --for=create \
+  --timeout=10m
+```
+
+Depois:
+
+```bash
+oc wait \
+  crd/multiclusterengines.multicluster.openshift.io \
+  --for=condition=Established \
+  --timeout=5m
+```
+
+Confirme também o CSV:
+
+```bash
+oc get csv -n multicluster-engine
+```
+
+Somente prossiga quando o CSV estiver em `Succeeded` e a CRD estiver estabelecida.
+
+---
+
+## 10. Criando e configurando o MultiClusterEngine
+
+A instalação pelo OLM disponibiliza o Operator e suas APIs.
+
+Precisamos agora criar a instância que representa a configuração desejada da plataforma.
+
+### 10.1. Manifesto 02 — Instância do MCE
+
+```yaml
+apiVersion: multicluster.openshift.io/v1
+kind: MultiClusterEngine
+
+metadata:
+  name: mce
+
+spec:
+  nodeSelector:
+    node-role.kubernetes.io/infra: ""
+
+  overrides:
+    components:
+      - name: hypershift
+        enabled: true
+```
+
+### 10.2. Entendendo o nodeSelector do MCE
+
+```yaml
+spec:
+  nodeSelector:
+    node-role.kubernetes.io/infra: ""
+```
+
+Esse campo segue o procedimento oficial de configuração de infraestrutura do MCE 2.17.
+
+Compare com o seletor configurado anteriormente.
+
+| Configuração | Responsabilidade |
+|---|---|
+| `Subscription.spec.config.nodeSelector` | Placement do Operator instalado pelo OLM |
+| `MultiClusterEngine.spec.nodeSelector` | Placement dos componentes gerenciados pelo MCE que utilizam essa configuração |
+| `AddOnDeploymentConfig` | Configurações específicas dos add-ons compatíveis |
+| Deployment do HyperShift Operator | Deve ser verificado individualmente devido a uma limitação conhecida do MCE 2.17 |
+
+A documentação também orienta configurar os seletores e tolerations dos add-ons conforme os procedimentos específicos de `AddOnDeploymentConfig`.
+
+Portanto, os dois manifests apresentados constituem a configuração inicial de infraestrutura. A homologação precisa confirmar onde os add-ons realmente foram executados.
+
+### 10.3. Entendendo o componente hypershift
+
+```yaml
+overrides:
+  components:
+    - name: hypershift
+      enabled: true
+```
+
+Esse parâmetro declara explicitamente que a funcionalidade de Hosted Control Planes deve estar habilitada.
+
+Mesmo sendo uma funcionalidade habilitada por padrão, mantemos a configuração explícita neste laboratório pelos seguintes motivos:
+
+- Facilitar a leitura dos manifests.
+- Documentar a finalidade do Management Cluster.
+- Facilitar o gerenciamento declarativo futuro.
+
+### 10.4. Aplicando o recurso
+
+```bash
+oc apply -f 02-mce-instance.yaml
+```
+
+Resultado esperado:
+
+```text
+multiclusterengine.multicluster.openshift.io/mce created
+```
+
+### 10.5. Acompanhando a inicialização
+
+```bash
+oc get mce -w
+```
+
+Para consultar especificamente a fase:
+
+```bash
+oc get multiclusterengine mce \
+  -o jsonpath='{.status.phase}{"\n"}'
+```
+
+Estado final esperado:
+
+```text
+Available
+```
+
+O procedimento oficial do OpenShift 4.22 apresenta também uma espera automatizada.
+
+```bash
+oc wait multiclusterengine/mce \
+  --for=jsonpath='{.status.phase}'=Available \
+  --timeout=15m
+```
+
+### 10.6. Consultando os detalhes da reconciliação
+
+```bash
+oc describe multiclusterengine mce
+```
+
+```bash
+oc get multiclusterengine mce \
+  -o json | jq '.status'
+```
+
+```bash
+oc get pods -n multicluster-engine -o wide
+```
+
+```bash
+oc get events -n multicluster-engine \
+  --sort-by=.metadata.creationTimestamp
+```
+
+O tempo de inicialização depende da disponibilidade das imagens, da capacidade do cluster e das condições dos componentes envolvidos.
+
+---
+
+## 11. Fluxo de reconciliação após a criação do MCE
+
+Vamos acompanhar conceitualmente o que acontece depois da aplicação dos dois manifests.
+
+```mermaid
+sequenceDiagram
+    participant ADM as Administrador
+    participant API as OpenShift API
+    participant OLM as OLM
+    participant MCEO as MCE Operator
+    participant LOCAL as local-cluster
+    participant ADDON as hypershift-addon
+    participant HS as HyperShift Operator
+
+    ADM->>API: Cria Subscription
+    OLM->>API: Resolve e instala o Operator
+    OLM->>MCEO: Inicializa MCE Operator
+
+    ADM->>API: Cria MultiClusterEngine
+
+    MCEO->>API: Reconcilia componentes
+    MCEO->>LOCAL: Disponibiliza gerenciamento local
+
+    MCEO->>ADDON: Habilita funcionalidade HyperShift
+    ADDON->>HS: Instala HyperShift Operator
+
+    HS->>API: Disponibiliza APIs e informações de suporte
+
+    ADM->>API: Valida recursos e condições
+```
+
+O fluxo apresenta as principais dependências funcionais e não representa rigorosamente a ordem temporal de todas as reconciliações internas.
+
+### 11.1. Marcos que precisam ser verificados
+
+| Etapa | Evidência |
+|---|---|
+| Operator instalado | CSV em Succeeded |
+| API do MCE registrada | CRD estabelecida |
+| Engine inicializado | `MultiClusterEngine.status.phase=Available` |
+| Gerenciamento local disponível | ManagedCluster local-cluster |
+| Add-on de HyperShift instalado | hypershift-addon Available |
+| HyperShift operacional | Deployment disponível no namespace hypershift |
+| Informações de compatibilidade disponíveis | ConfigMap supported-versions |
+
+Essa sequência constitui nossa primeira metodologia de troubleshooting da instalação.
+
+---
+
+## 12. O que é o local-cluster?
+
+Quando utilizamos MCE, o próprio cluster onde o mecanismo de gerenciamento está instalado pode ser representado como um cluster gerenciado.
+
+Essa representação recebe, por padrão, o nome:
+
+```text
+local-cluster
+```
+
+### 12.1. Representação arquitetural
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster mgmt-01"]
+
+        MCE["Multicluster Engine"]
+
+        LOCAL["ManagedCluster<br/>local-cluster"]
+
+        ADDON["ManagedClusterAddOn<br/>hypershift-addon"]
+
+        HSO["HyperShift Operator"]
+
+        MCE --> LOCAL
+        LOCAL --> ADDON
+        ADDON --> HSO
+    end
+```
+
+O `local-cluster` representa o próprio Management Cluster dentro do modelo de gerenciamento multicluster.
+
+Isso permite que o MCE utilize mecanismos de add-ons para disponibilizar o HyperShift Operator no próprio hub.
+
+Durante as próximas aulas, também encontraremos recursos ManagedCluster associados aos Hosted Clusters gerenciados.
+
+### 12.2. Validando o registro
+
+```bash
+oc get managedclusters
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME            HUB ACCEPTED   MANAGED CLUSTER URL   JOINED   AVAILABLE
+local-cluster   true           ...                   True     True
+```
+
+Para consultar especificamente:
+
+```bash
+oc get managedcluster local-cluster
+```
+
+### 12.3. Consultando as condições
+
+```bash
+oc get managedcluster local-cluster \
+  -o json | jq -r '
+    .status.conditions[]?
+    | [
+        .type,
+        .status,
+        (.reason // "-")
+      ]
+    | @tsv
+  '
+```
+
+Em uma instalação saudável, esperamos encontrar indicações de que o cluster foi aceito, ingressou no gerenciamento e está disponível.
+
+Para investigar problemas:
+
+```bash
+oc describe managedcluster local-cluster
+```
+
+```bash
+oc get events -n local-cluster \
+  --sort-by=.metadata.creationTimestamp
+```
+
+> **Importante:** um MCE em estado `Available` ainda exige a verificação do registro do cluster local e dos add-ons necessários à funcionalidade de HCP.
+
+---
+
+## 13. Habilitação e validação do HyperShift
+
+O HyperShift é disponibilizado por meio dos mecanismos administrados pelo MCE.
+
+A documentação 4.22 informa que a funcionalidade está habilitada por padrão.
+
+Na versão 2.17, os componentes `hypershift` e `hypershift-local-hosting` também são documentados como habilitados por padrão.
+
+### 13.1. Verificando a configuração declarada
+
+```bash
+oc get multiclusterengine mce \
+  -o json | jq '
+    .spec.overrides.components
+  '
+```
+
+Para consultar somente os componentes relacionados ao HyperShift:
+
+```bash
+oc get multiclusterengine mce \
+  -o json | jq '
+    .spec.overrides.components[]?
+    | select(
+        .name == "hypershift"
+        or .name == "hypershift-local-hosting"
+      )
+  '
+```
+
+No exemplo de instalação desta aula, esperamos encontrar:
+
+```json
+{
+  "name": "hypershift",
+  "enabled": true
+}
+```
+
+Também podemos utilizar o JSONPath apresentado no procedimento oficial.
+
+```bash
+oc get multiclusterengine mce \
+  -o jsonpath='{.spec.overrides.components[?(@.name=="hypershift")].enabled}{"\n"}'
+```
+
+Resultado esperado para nosso manifesto:
+
+```text
+true
+```
+
+A ausência de uma configuração explícita no array de overrides não significa necessariamente que o componente padrão esteja desabilitado.
+
+A confirmação operacional deve ser realizada verificando o add-on e o Deployment correspondente.
+
+---
+
+### 13.2. Habilitando o HyperShift quando estiver desabilitado
+
+O procedimento oficial apresenta um merge patch semelhante ao seguinte.
+
+```bash
+oc patch mce mce \
+  --type=merge \
+  -p '{
+    "spec": {
+      "overrides": {
+        "components": [
+          {
+            "name": "hypershift",
+            "enabled": true
+          }
+        ]
+      }
+    }
+  }'
+```
+
+Nesse comando:
+
+- O primeiro `mce` identifica o tipo de recurso.
+- O segundo `mce` identifica o nome da nossa instância.
+
+> **Cuidado:** um JSON merge patch substitui o conteúdo de arrays. Se `spec.overrides.components` já contiver outras personalizações, aplicar diretamente esse exemplo poderá remover as entradas existentes.
+
+Para ambientes que já possuem personalizações, prefira examinar e editar o recurso preservando os demais componentes.
+
+```bash
+oc edit multiclusterengine mce
+```
+
+Localize ou acrescente a entrada correspondente:
+
+```yaml
+spec:
+  overrides:
+    components:
+      - name: hypershift
+        enabled: true
+```
+
+Mantenha as demais entradas já configuradas.
+
+---
+
+## 14. O hypershift-addon
+
+Este é um dos componentes mais importantes para entender a relação entre MCE e HyperShift.
+
+Quando a funcionalidade é habilitada, o MCE disponibiliza um ManagedClusterAddOn denominado:
+
+```text
+hypershift-addon
+```
+
+Esse add-on é associado ao `local-cluster`.
+
+Seu agente participa da instalação do HyperShift Operator no hub de gerenciamento.
+
+### 14.1. Verificando o add-on
+
+```bash
+oc get managedclusteraddons \
+  -n local-cluster
+```
+
+Para consultar exclusivamente o HyperShift:
+
+```bash
+oc get managedclusteraddons \
+  -n local-cluster \
+  hypershift-addon
+```
+
+Exemplo de resultado saudável:
+
+```text
+NAME               AVAILABLE   DEGRADED   PROGRESSING
+hypershift-addon   True        False      False
+```
+
+A apresentação das colunas pode variar conforme o estado e a versão instalada.
+
+### 14.2. Aguardando a disponibilidade
+
+```bash
+oc wait \
+  --for=condition=Available=True \
+  managedclusteraddons/hypershift-addon \
+  -n local-cluster \
+  --timeout=5m
+```
+
+### 14.3. Inspecionando as condições
+
+```bash
+oc get managedclusteraddon hypershift-addon \
+  -n local-cluster \
+  -o json | jq '.status.conditions'
+```
+
+Para obter eventos e mensagens adicionais:
+
+```bash
+oc describe managedclusteraddon hypershift-addon \
+  -n local-cluster
+```
+
+### 14.4. Interpretando os resultados
+
+| Situação | Investigação prioritária |
+|---|---|
+| ManagedClusterAddOn inexistente | Configuração do MCE e registro do local-cluster |
+| Available=False | Instalação do add-on ou seus componentes |
+| Degraded=True | Mensagens de erro e condições reportadas |
+| Progressing=True por período excessivo | Dependências de instalação, recursos e imagens |
+| Available=True, mas Operator indisponível | Deployment e Pods no namespace hypershift |
+
+A validação do add-on é uma etapa intermediária entre a configuração declarativa do MCE e o funcionamento efetivo do HyperShift.
+
+---
+
+## 15. Validando o HyperShift Operator
+
+Depois que o `hypershift-addon` estiver disponível, devemos confirmar a instalação do Operator.
+
+### 15.1. Verificando o namespace
+
+```bash
+oc get namespace hypershift
+```
+
+### 15.2. Verificando os Deployments
+
+```bash
+oc get deployments -n hypershift
+```
+
+A documentação do MCE 2.17 identifica o Deployment do HyperShift Operator com o nome:
+
+```text
+operator
+```
+
+Consulte:
+
+```bash
+oc get deployment operator -n hypershift
+```
+
+Acompanhe sua disponibilidade:
+
+```bash
+oc rollout status deployment/operator \
+  -n hypershift \
+  --timeout=5m
+```
+
+### 15.3. Verificando os Pods
+
+```bash
+oc get pods -n hypershift -o wide
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME                        READY   STATUS    NODE
+operator-xxxxxxxxxx-xxxxx   1/1     Running   infra-0
+```
+
+O número de réplicas e containers deve ser avaliado conforme a configuração efetivamente instalada.
+
+### 15.4. Verificando a imagem utilizada
+
+```bash
+oc get deployment operator \
+  -n hypershift \
+  -o json | jq -r '
+    .spec.template.spec.containers[]
+    | [
+        .name,
+        .image
+      ]
+    | @tsv
+  '
+```
+
+Essa consulta será útil para:
+
+- Inventário da versão instalada.
+- Correlação com a versão do MCE.
+- Diagnóstico de problemas de acesso às imagens.
+- Coleta de evidências.
+- Análise futura de upgrades.
+
+### 15.5. Consultando os logs
+
+```bash
+oc logs deployment/operator \
+  -n hypershift \
+  --all-containers=true \
+  --since=30m \
+  --timestamps
+```
+
+Procure por mensagens relacionadas a:
+
+- Inicialização dos controllers.
+- Registro de recursos.
+- Falhas de reconciliação.
+- Permissões.
+- Erros de acesso à API.
+- Recursos ou dependências indisponíveis.
+
+---
+
+## 16. Problema conhecido do MCE 2.17 — HyperShift em nodes incorretos
+
+Esse assunto merece atenção especial para nossa arquitetura dedicada de infraestrutura.
+
+A documentação de problemas conhecidos do Multicluster Engine 2.17 registra o seguinte comportamento:
+
+Quando o MCE ou RHACM é instalado com configurações de seleção de nodes de infraestrutura, o Deployment do HyperShift Operator pode não receber automaticamente os `nodeSelector` e `tolerations` especificados.
+
+Como consequência, os Pods do HyperShift Operator podem ser executados nos workers convencionais.
+
+### 16.1. Cenário esperado versus cenário encontrado
+
+```mermaid
+flowchart TB
+    subgraph INFRA["Nodes de infraestrutura"]
+        MCE["MCE Operator"]
+        EXPECTED["HyperShift Operator<br/>Local desejado"]
+    end
+
+    subgraph WORKERS["Workers de virtualização"]
+        VMS["VMs dos Hosted Clusters"]
+        ACTUAL["HyperShift Operator<br/>Possível localização incorreta"]
+    end
+
+    MCE -->|"Instalação pelo add-on"| ACTUAL
+
+    ACTUAL -.->|"Correção de placement"| EXPECTED
+
+    style ACTUAL fill:#fee2e2,stroke:#dc2626,color:#000
+    style EXPECTED fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+### 16.2. Verificando a localização dos Pods
+
+```bash
+oc get pods -n hypershift -o wide
+```
+
+Considere o seguinte resultado ilustrativo:
+
+```text
+NAME                        READY   STATUS    NODE
+operator-xxxxxxxxxx-xxxxx   1/1     Running   worker-3
+```
+
+Embora o Pod esteja saudável, ele não atende ao placement pretendido para nosso projeto.
+
+Inspecione o Deployment:
+
+```bash
+oc get deployment operator \
+  -n hypershift \
+  -o json | jq '{
+    nodeSelector: .spec.template.spec.nodeSelector,
+    tolerations: .spec.template.spec.tolerations
+  }'
+```
+
+### 16.3. Correção documentada pela Red Hat
+
+A documentação do MCE 2.17 orienta realizar um patch manual no Deployment do HyperShift Operator após a instalação do add-on.
+
+O exemplo oficial corresponde ao seguinte:
+
+```bash
+oc patch deployment operator \
+  -n hypershift \
+  --type=merge \
+  -p '{
+    "spec": {
+      "template": {
+        "spec": {
+          "nodeSelector": {
+            "node-role.kubernetes.io/infra": ""
+          },
+          "tolerations": [
+            {
+              "key": "node-role.kubernetes.io/infra",
+              "operator": "Exists",
+              "effect": "NoSchedule"
+            }
+          ]
+        }
+      }
+    }
+  }'
+```
+
+Essa correção está relacionada ao problema conhecido **ACM-24191**.
+
+Antes de executar o patch, examine as tolerations existentes. O merge patch apresentado substitui o array de tolerations e precisa ser adaptado se houver configurações adicionais que devam ser preservadas.
+
+### 16.4. Validando a correção
+
+```bash
+oc rollout status deployment/operator \
+  -n hypershift \
+  --timeout=5m
+```
+
+```bash
+oc get pods -n hypershift -o wide
+```
+
+Resultado esperado para nosso desenho:
+
+```text
+NAME                        READY   STATUS    NODE
+operator-xxxxxxxxxx-xxxxx   1/1     Running   infra-1
+```
+
+### 16.5. Implicações para operações futuras
+
+Como esse ajuste é realizado diretamente em um Deployment administrado pela plataforma, recomendo incluir a verificação de placement nos procedimentos posteriores de atualização e reconciliação.
+
+A documentação consultada fornece o workaround manual, mas não estabelece nesse procedimento uma garantia de persistência da alteração após todas as futuras atualizações.
+
+Portanto, devemos verificar o resultado novamente após alterações relevantes do MCE.
+
+> **Importante:** a localização do HyperShift Operator nos nodes de infraestrutura não determina automaticamente a localização dos futuros Hosted Control Planes ou dos workers virtuais. Esses recursos possuem mecanismos próprios de placement.
+
+---
+
+## 17. Validando as APIs do HyperShift
+
+Após a instalação do Operator, precisamos verificar se as APIs necessárias à criação dos Hosted Clusters estão disponíveis.
+
+### 17.1. Listando os recursos do API Group
+
+```bash
+oc api-resources \
+  --api-group=hypershift.openshift.io
+```
+
+Entre os recursos fundamentais para esta arquitetura, devemos procurar:
+
+```text
+hostedclusters
+hostedcontrolplanes
+nodepools
+```
+
+### 17.2. Validando as CRDs
+
+```bash
+oc get crd | grep hypershift
+```
+
+Para consultar os recursos específicos:
+
+```bash
+oc get crd hostedclusters.hypershift.openshift.io
+```
+
+```bash
+oc get crd hostedcontrolplanes.hypershift.openshift.io
+```
+
+```bash
+oc get crd nodepools.hypershift.openshift.io
+```
+
+### 17.3. Consultando as versões das APIs
+
+```bash
+oc get crd hostedclusters.hypershift.openshift.io \
+  -o json | jq '
+    .spec.versions[]
+    | {
+        name: .name,
+        served: .served,
+        storage: .storage
+      }
+  '
+```
+
+Repita para o NodePool:
+
+```bash
+oc get crd nodepools.hypershift.openshift.io \
+  -o json | jq '
+    .spec.versions[]
+    | {
+        name: .name,
+        served: .served,
+        storage: .storage
+      }
+  '
+```
+
+Essa verificação será especialmente útil na Aula 06, quando estudaremos os manifests declarativos.
+
+### 17.4. Explorando os recursos pelo oc explain
+
+```bash
+oc explain hostedcluster
+```
+
+```bash
+oc explain hostedcluster.spec
+```
+
+```bash
+oc explain nodepool.spec
+```
+
+```bash
+oc explain nodepool.spec.platform.kubevirt
+```
+
+```bash
+oc explain hostedcontrolplane.spec
+```
+
+O `oc explain` permite consultar os campos correspondentes às APIs disponíveis no cluster efetivamente instalado.
+
+Essa é uma ferramenta importante para evitar a aplicação de manifests que utilizem parâmetros incompatíveis com o schema registrado.
+
+### 17.5. Verificando a ausência de Hosted Clusters
+
+```bash
+oc get hostedclusters -A
+```
+
+```bash
+oc get nodepools -A
+```
+
+```bash
+oc get hostedcontrolplanes -A
+```
+
+Em uma instalação nova, antes de realizar qualquer provisionamento, o resultado esperado é:
+
+```text
+No resources found
+```
+
+Isso é perfeitamente normal.
+
+Neste momento, instalamos a plataforma responsável por gerenciar esses recursos. Ainda não solicitamos a criação de nenhum Hosted Cluster.
+
+---
+
+## 18. Validando as versões suportadas pelo HyperShift
+
+Conforme estudamos na Aula 01, o HyperShift Operator cria um ConfigMap que informa as versões de Hosted Clusters suportadas pelo componente instalado.
+
+### 18.1. Consultando o ConfigMap
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o yaml
+```
+
+A estrutura apresentada na documentação é semelhante à seguinte:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+
+metadata:
+  name: supported-versions
+  namespace: hypershift
+
+  labels:
+    hypershift.openshift.io/supported-versions: "true"
+
+data:
+  supported-versions: '{"versions":["4.22"]}'
+```
+
+Esse é um exemplo de estrutura. A lista efetiva deve ser consultada no ambiente.
+
+### 18.2. Listando somente as versões
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o json | jq -r '
+    .data["supported-versions"]
+    | fromjson
+    | .versions[]
+  '
+```
+
+Precisamos confirmar principalmente a presença de:
+
+```text
+4.22
+```
+
+A matriz oficial do MCE 2.17 também contempla Hosted Clusters 4.20 e 4.21.
+
+### 18.3. Validação automatizada da versão desejada
+
+Podemos transformar a consulta em uma verificação de preflight.
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o json | jq -e '
+    .data["supported-versions"]
+    | fromjson
+    | .versions
+    | index("4.22") != null
+  '
+```
+
+Resultado esperado:
+
+```text
+true
+```
+
+Se o resultado for `false`, precisamos verificar:
+
+- Versão instalada do MCE.
+- Canal selecionado.
+- Imagem do HyperShift Operator.
+- Estado da reconciliação.
+- Matriz de suporte.
+
+> **Não edite manualmente o ConfigMap para acrescentar uma versão ausente.** Ele representa informações produzidas pelo HyperShift Operator. Alterar seu conteúdo não adiciona suporte à release desejada.
+
+---
+
+## 19. Segurança e controle de acesso ao MCE
+
+A documentação de instalação do MCE 2.17 apresenta um alerta relevante sobre privilégios.
+
+O Operator utiliza uma ServiceAccount associada a determinados privilégios administrativos de cluster. A documentação alerta que credenciais com acesso ao namespace de instalação podem obter privilégios administrativos por meio dessa estrutura.
+
+Por isso, o namespace `multicluster-engine` deve ser considerado crítico para a segurança da plataforma.
+
+### 19.1. Recursos que devem ser auditados
+
+```bash
+oc get rolebindings -n multicluster-engine
+```
+
+```bash
+oc get serviceaccounts -n multicluster-engine
+```
+
+```bash
+oc get rolebindings -n hypershift
+```
+
+```bash
+oc get serviceaccounts -n hypershift
+```
+
+Para identificar ClusterRoleBindings que referenciam ServiceAccounts do namespace do MCE:
+
+```bash
+oc get clusterrolebindings -o json | jq -r '
+  .items[]
+  | . as $binding
+  | .subjects[]?
+  | select(
+      .kind == "ServiceAccount"
+      and .namespace == "multicluster-engine"
+    )
+  | [
+      $binding.metadata.name,
+      $binding.roleRef.name,
+      .name
+    ]
+  | @tsv
+'
+```
+
+### 19.2. Recomendações operacionais
+
+Para nossa arquitetura, recomendo:
+
+- Restringir a administração do namespace do MCE.
+- Controlar permissões de alteração das Subscriptions.
+- Restringir alterações no recurso MultiClusterEngine.
+- Controlar acesso aos Secrets e kubeconfigs.
+- Auditar permissões do namespace `hypershift`.
+- Separar as responsabilidades dos administradores de infraestrutura e dos administradores dos Hosted Clusters.
+
+Esse cuidado será ainda mais importante quando o Management Cluster começar a armazenar credenciais e recursos administrativos de diversos Hosted Clusters.
+
+---
+
+## 20. Troubleshooting da instalação
+
+A principal estratégia de diagnóstico será identificar em qual etapa a instalação deixou de avançar.
+
+### 20.1. Fluxograma de investigação
+
+```mermaid
+flowchart TD
+    START["HyperShift indisponível"]
+
+    SUB{"Subscription instalada?"}
+    CSV{"CSV Succeeded?"}
+    CRD{"CRD do MCE disponível?"}
+    MCE{"MCE Available?"}
+    LOCAL{"local-cluster disponível?"}
+    ADDON{"hypershift-addon disponível?"}
+    DEP{"Deployment operator saudável?"}
+    API{"APIs do HyperShift disponíveis?"}
+
+    A["Investigar catálogo e canal"]
+    B["Investigar InstallPlan e OLM"]
+    C["Investigar instalação do Operator"]
+    D["Investigar reconciliação do MCE"]
+    E["Investigar gerenciamento local"]
+    F["Investigar configuração do add-on"]
+    G["Investigar Pods, imagens e scheduling"]
+    H["Investigar CRDs e reconciliação"]
+
+    OK["Plataforma HyperShift operacional"]
+
+    START --> SUB
+
+    SUB -->|Não| A
+    SUB -->|Sim| CSV
+
+    CSV -->|Não| B
+    CSV -->|Sim| CRD
+
+    CRD -->|Não| C
+    CRD -->|Sim| MCE
+
+    MCE -->|Não| D
+    MCE -->|Sim| LOCAL
+
+    LOCAL -->|Não| E
+    LOCAL -->|Sim| ADDON
+
+    ADDON -->|Não| F
+    ADDON -->|Sim| DEP
+
+    DEP -->|Não| G
+    DEP -->|Sim| API
+
+    API -->|Não| H
+    API -->|Sim| OK
+```
+
+---
+
+### 20.2. Cenário 1 — Subscription não instala o Operator
+
+Sintomas:
+
+```text
+Subscription    Existente
+InstallPlan     Ausente ou pendente
+CSV             Ausente
+```
+
+Investigue:
+
+```bash
+oc describe subscription multicluster-engine \
+  -n multicluster-engine
+```
+
+```bash
+oc get installplan -n multicluster-engine
+```
+
+```bash
+oc get catalogsource -n openshift-marketplace
+```
+
+```bash
+oc get events -n multicluster-engine \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Verifique:
+
+- Existência do canal `stable-2.17`.
+- Disponibilidade do pacote.
+- Condições da Subscription.
+- Aprovação do InstallPlan.
+- Erros de resolução das dependências.
+- Saúde do catálogo.
+- Existência de outro OperatorGroup no namespace.
+
+---
+
+### 20.3. Cenário 2 — Erro ao criar o MultiClusterEngine
+
+Exemplo de erro:
+
+```text
+no matches for kind "MultiClusterEngine"
+in version "multicluster.openshift.io/v1"
+```
+
+Esse problema pode ocorrer quando o manifesto da instância é aplicado antes de o OLM concluir a instalação e estabelecer a API.
+
+Valide:
+
+```bash
+oc get csv -n multicluster-engine
+```
+
+```bash
+oc get crd multiclusterengines.multicluster.openshift.io
+```
+
+```bash
+oc api-resources \
+  --api-group=multicluster.openshift.io
+```
+
+Aguarde o estabelecimento da CRD:
+
+```bash
+oc wait \
+  crd/multiclusterengines.multicluster.openshift.io \
+  --for=condition=Established \
+  --timeout=5m
+```
+
+Depois reaplique o recurso.
+
+Esse é um dos motivos pelos quais separamos a instalação do Operator da criação do CR em arquivos distintos.
+
+---
+
+### 20.4. Cenário 3 — CSV Succeeded, mas MCE não fica Available
+
+```bash
+oc get mce
+```
+
+```bash
+oc describe mce mce
+```
+
+```bash
+oc get mce mce -o json | jq '.status'
+```
+
+Examine os componentes instalados:
+
+```bash
+oc get deployments -n multicluster-engine
+```
+
+```bash
+oc get pods -n multicluster-engine -o wide
+```
+
+```bash
+oc get events -n multicluster-engine \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Se algum Pod estiver em `Pending`:
+
+```bash
+oc describe pod <nome-do-pod> \
+  -n multicluster-engine
+```
+
+Investigue especialmente:
+
+- Labels dos nodes de infraestrutura.
+- Taints e tolerations.
+- CPU e memória disponíveis.
+- Falhas de ImagePull.
+- Configuração de proxy.
+- Recursos remanescentes de instalações anteriores.
+
+A documentação aborda procedimentos de limpeza para cenários de reinstalação. Eles envolvem APIs e webhooks de abrangência global e não devem ser executados como tentativa genérica de recuperação.
+
+---
+
+### 20.5. Cenário 4 — MCE disponível, mas local-cluster ausente
+
+```bash
+oc get managedclusters
+```
+
+```bash
+oc get namespace local-cluster
+```
+
+```bash
+oc get mce mce -o yaml
+```
+
+```bash
+oc get events -A \
+  --field-selector type=Warning \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Verifique:
+
+- Estado dos componentes de gerenciamento.
+- Configuração de importação local.
+- Histórico de registro do cluster em outro hub.
+- Condições e mensagens do MCE.
+- Recursos remanescentes.
+
+A ausência do `local-cluster` em nosso modelo pode impedir a conclusão do mecanismo de disponibilização do HyperShift.
+
+---
+
+### 20.6. Cenário 5 — local-cluster disponível, mas hypershift-addon ausente
+
+```bash
+oc get mce mce \
+  -o json | jq '.spec.overrides.components'
+```
+
+```bash
+oc get managedclusteraddons \
+  -n local-cluster
+```
+
+```bash
+oc get events -n local-cluster \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Verifique se a funcionalidade HyperShift foi desabilitada explicitamente.
+
+Confirme também se existem personalizações anteriores de `hypershift-local-hosting`.
+
+Se o componente estiver desabilitado, habilite-o preservando as demais configurações existentes.
+
+---
+
+### 20.7. Cenário 6 — HyperShift Operator em Pending
+
+```bash
+oc get pods -n hypershift -o wide
+```
+
+```bash
+oc describe pod <operator-pod> -n hypershift
+```
+
+Consulte as restrições efetivas:
+
+```bash
+oc get deployment operator \
+  -n hypershift \
+  -o json | jq '{
+    nodeSelector: .spec.template.spec.nodeSelector,
+    tolerations: .spec.template.spec.tolerations,
+    affinity: .spec.template.spec.affinity
+  }'
+```
+
+Verifique os nodes de destino:
+
+```bash
+oc get nodes -l node-role.kubernetes.io/infra
+```
+
+Se o problema apareceu após a aplicação do workaround de placement, confirme se os nodes possuem exatamente as labels e os taints esperados.
+
+---
+
+### 20.8. Cenário 7 — Conflito com componentes Cluster API
+
+O MCE 2.17 possui um problema conhecido relacionado aos seguintes componentes:
+
+```text
+hypershift
+hypershift-local-hosting
+cluster-api
+cluster-api-provider-aws
+```
+
+A documentação alerta que a habilitação e posterior desabilitação de componentes Cluster API pode deixar CRDs de versões superiores no cluster, provocando conflitos durante a reativação do HyperShift local hosting.
+
+Para verificar as personalizações existentes:
+
+```bash
+oc get mce mce -o json | jq '
+  .spec.overrides.components[]?
+  | select(
+      .name == "hypershift"
+      or .name == "hypershift-local-hosting"
+      or .name == "cluster-api"
+      or .name == "cluster-api-provider-aws"
+    )
+'
+```
+
+Esse cenário é particularmente relevante em ambientes reutilizados para diferentes modalidades de gerenciamento de clusters.
+
+Para nosso laboratório KubeVirt, não habilitaremos componentes adicionais de gerenciamento AWS sem uma necessidade específica.
+
+> **Atenção:** essa incompatibilidade documentada não deve ser interpretada como autorização para remover indiscriminadamente CRDs de Cluster API. Uma CRD pode possuir recursos dependentes e sua exclusão pode eliminar objetos existentes. Caso o cenário seja identificado, investigue a dependência e o procedimento de recuperação correspondente antes de qualquer remoção.
+
+---
+
+## 21. Checklist final de homologação do MCE e HyperShift
+
+### 21.1. Operator Lifecycle Manager
+
+- [ ] CatalogSource `redhat-operators` operacional.
+- [ ] Pacote `multicluster-engine` disponível.
+- [ ] Canal `stable-2.17` confirmado.
+- [ ] Namespace dedicado criado.
+- [ ] OperatorGroup configurado.
+- [ ] Subscription instalada.
+- [ ] InstallPlan concluído.
+- [ ] CSV em Succeeded.
+- [ ] CRD `MultiClusterEngine` estabelecida.
+
+### 21.2. Multicluster Engine
+
+- [ ] Ausência de outra instalação concorrente.
+- [ ] Ausência de registro incompatível em hub externo.
+- [ ] Recurso `MultiClusterEngine` criado.
+- [ ] Versão 2.17 confirmada.
+- [ ] `status.phase=Available`.
+- [ ] Componentes necessários operacionais.
+- [ ] Configurações de placement revisadas.
+- [ ] Acesso administrativo aos namespaces controlado.
+
+### 21.3. Local-cluster
+
+- [ ] Recurso `ManagedCluster` local-cluster existente.
+- [ ] Registro aceito.
+- [ ] Cluster local disponível.
+- [ ] Namespace local-cluster criado.
+- [ ] ManagedClusterAddOns verificados.
+
+### 21.4. HyperShift
+
+- [ ] Funcionalidade HyperShift habilitada.
+- [ ] Hypershift local hosting disponível.
+- [ ] `hypershift-addon` instalado.
+- [ ] Add-on disponível e sem degradação.
+- [ ] Namespace `hypershift` existente.
+- [ ] Deployment `operator` disponível.
+- [ ] Pods do HyperShift em execução.
+- [ ] Placement do HyperShift validado individualmente.
+- [ ] Problema conhecido ACM-24191 avaliado.
+- [ ] CRDs de HostedCluster disponíveis.
+- [ ] CRDs de HostedControlPlane disponíveis.
+- [ ] CRDs de NodePool disponíveis.
+- [ ] ConfigMap `supported-versions` criado.
+- [ ] Suporte à versão 4.22 confirmado.
+
+---
+
+## 22. Comandos essenciais para consulta rápida
+
+### Instalação do MCE
+
+```bash
+oc get subscription -n multicluster-engine
+
+oc get installplan -n multicluster-engine
+
+oc get csv -n multicluster-engine
+
+oc get pods -n multicluster-engine -o wide
+```
+
+### Estado do engine
+
+```bash
+oc get mce
+
+oc describe mce mce
+
+oc get mce mce -o json | jq '.status'
+```
+
+### Componentes habilitados
+
+```bash
+oc get mce mce \
+  -o json | jq '.spec.overrides.components'
+```
+
+### Gerenciamento local
+
+```bash
+oc get managedclusters
+
+oc describe managedcluster local-cluster
+
+oc get managedclusteraddons -n local-cluster
+```
+
+### HyperShift add-on
+
+```bash
+oc get managedclusteraddon hypershift-addon \
+  -n local-cluster
+```
+
+```bash
+oc describe managedclusteraddon hypershift-addon \
+  -n local-cluster
+```
+
+### HyperShift Operator
+
+```bash
+oc get deployment -n hypershift
+
+oc get pods -n hypershift -o wide
+
+oc logs deployment/operator \
+  -n hypershift \
+  --since=30m
+```
+
+### APIs
+
+```bash
+oc api-resources \
+  --api-group=hypershift.openshift.io
+```
+
+```bash
+oc get hostedclusters -A
+
+oc get hostedcontrolplanes -A
+
+oc get nodepools -A
+```
+
+### Versões suportadas
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o json | jq -r '
+    .data["supported-versions"]
+    | fromjson
+    | .versions[]
+  '
+```
+
+---
+
+## 23. Estado esperado da arquitetura ao concluir a aula
+
+Após executar e homologar os procedimentos apresentados, teremos a seguinte infraestrutura.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster — OpenShift 4.22"]
+
+        subgraph VIRT["Virtualização — Fase 3"]
+            HCO["HyperConverged"]
+            KV["KubeVirt"]
+            CDI["CDI"]
+            NET["OVN / Multus / NMState"]
+            STG["Storage CSI"]
+
+            HCO --> KV
+            HCO --> CDI
+        end
+
+        subgraph MCE["Multicluster Engine 2.17"]
+            MCEO["MCE Operator"]
+            CR["MultiClusterEngine"]
+            LOCAL["local-cluster"]
+            ADDON["hypershift-addon"]
+
+            CR --> MCEO
+            MCEO --> LOCAL
+            LOCAL --> ADDON
+        end
+
+        subgraph HS["HyperShift"]
+            HSO["HyperShift Operator"]
+            API["APIs hypershift.openshift.io"]
+            SUP["ConfigMap supported-versions"]
+
+            HSO --> API
+            HSO --> SUP
+        end
+
+        ADDON --> HSO
+
+        subgraph NEXT["Próximas etapas"]
+            METAL["MetalLB"]
+            DNS["DNS e wildcard routes"]
+            CLI["CLI hcp"]
+            FIRST["Primeiro Hosted Cluster"]
+        end
+
+        HSO -.-> FIRST
+        METAL -.-> FIRST
+        DNS -.-> FIRST
+        CLI -.-> FIRST
+        KV -.-> FIRST
+    end
+
+    style VIRT fill:#dcfce7,stroke:#16a34a,color:#000
+    style MCE fill:#dcfce7,stroke:#16a34a,color:#000
+    style HS fill:#dcfce7,stroke:#16a34a,color:#000
+    style NEXT fill:#fef3c7,stroke:#d97706,color:#000
+```
+
+Nesse momento, ainda não teremos:
+
+- Hosted Clusters criados.
+- Hosted Control Planes em execução.
+- NodePools provisionados.
+- Workers virtuais RHCOS criados pelo HyperShift.
+- Aplicações executando dentro de Hosted Clusters.
+
+Esses recursos serão criados somente após a preparação dos requisitos adicionais de publicação e provisionamento.
+
+Os comandos e resultados apresentados nesta aula são exemplos administrativos para o laboratório. Nenhuma instalação foi executada em um cluster real.
+
+---
+
+## 24. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+- [ ] Qual é a diferença entre instalar o MCE independentemente e utilizar o RHACM?
+- [ ] Por que não precisamos criar um MultiClusterHub?
+- [ ] Qual é o canal de instalação do MCE 2.17?
+- [ ] Qual é a diferença entre instalar o Operator e criar o recurso MultiClusterEngine?
+- [ ] Por que precisamos aguardar a CRD antes de criar a instância do MCE?
+- [ ] Qual é o impacto de um registro prévio do Management Cluster em um RHACM externo?
+- [ ] Qual é a finalidade do local-cluster?
+- [ ] Qual é a responsabilidade do hypershift-addon?
+- [ ] Como o HyperShift Operator é instalado no Management Cluster?
+- [ ] Como verificar se a funcionalidade HyperShift está habilitada?
+- [ ] Qual é a diferença entre configurar o placement da Subscription e do MultiClusterEngine?
+- [ ] Qual é o problema conhecido de placement do HyperShift no MCE 2.17?
+- [ ] Como identificar as versões suportadas pelo HyperShift instalado?
+- [ ] Como diagnosticar uma instalação na qual o MCE está disponível, mas o HyperShift não foi implantado?
+
+Não precisamos aprofundar neste momento todos os componentes internos de gerenciamento multicluster disponíveis no MCE.
+
+Para o nosso objetivo, é fundamental compreender a cadeia de dependências entre **OLM, MCE, local-cluster, hypershift-addon e HyperShift Operator**.
+
+Essa cadeia será nossa referência sempre que ocorrer um problema na camada de gerenciamento dos Hosted Clusters.
+
+---
+
+## 25. Próxima aula
+
+Na **Aula 03 — Preparação de DNS, wildcard routes, MetalLB e Load Balancing para HCP**, prepararemos os mecanismos de publicação necessários para provisionar nosso primeiro Hosted Cluster.
+
+Estudaremos:
+
+- Arquitetura de exposição dos endpoints de HCP.
+- Papel do MetalLB no Management Cluster bare metal.
+- Instalação e configuração do MetalLB Operator.
+- IPAddressPool.
+- L2Advertisement.
+- Considerações sobre BGP.
+- Planejamento dos endereços IP.
+- DNS do Management Cluster e dos Hosted Clusters.
+- Wildcard DNS e wildcard routes.
+- Configuração do IngressController.
+- Requisitos de firewall.
+- Testes de funcionamento antes do provisionamento.
+
+Manteremos o foco na configuração necessária para criar o primeiro Hosted Cluster. Os fluxos avançados de networking continuarão reservados para a Fase 5.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Multicluster Engine 2.17 — Documentação de gerenciamento de clusters
+
+1. [Prepare to install multicluster engine operator](https://docs.redhat.com/en/documentation/red_hat_advanced_cluster_management_for_kubernetes/2.17/install-prepare_install_mce_connected_2)  
+   Pré-requisitos de instalação independente, acesso ao catálogo, restrição de registro em clusters externos e limitação de uma instalação por cluster.
+
+2. [Install while connected online](https://docs.redhat.com/en/documentation/red_hat_advanced_cluster_management_for_kubernetes/2.17/deploy-install_connected_2)  
+   Procedimentos de instalação pelo Software Catalog e pela CLI, OperatorGroup, Subscription, aprovação de atualizações, criação do recurso MultiClusterEngine e considerações de segurança.
+
+3. [Configure infrastructure nodes for multicluster engine operator](https://docs.redhat.com/en/documentation/red_hat_advanced_cluster_management_for_kubernetes/2.17/deploy-config_infra_nodes_mce_2)  
+   Placement dos componentes em nodes de infraestrutura, labels, taints, tolerations e configuração da Subscription e da instância do MCE.
+
+4. [HyperShift operator does not receive infrastructure node configuration](https://docs.redhat.com/en/documentation/red_hat_advanced_cluster_management_for_kubernetes/2.17/whats_new-mce_hypershift_infra_node)  
+   Problema conhecido ACM-24191, ausência de propagação automática das configurações de infraestrutura e workaround por patch do Deployment do HyperShift Operator.
+
+5. [HyperShift operator and Cluster API components conflict](https://docs.redhat.com/en/documentation/red_hat_advanced_cluster_management_for_kubernetes/2.17/whats_new-mce_hypershift_capi_conflict)  
+   Componentes HyperShift habilitados por padrão e conflito documentado com componentes adicionais de Cluster API.
+
+### Red Hat OpenShift Container Platform 4.22 — Hosted Control Planes
+
+6. [Install the multicluster engine Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-nw_dpf_installing_mce_operator)  
+   Exemplo completo de instalação independente pela CLI, consulta aos canais disponíveis, Subscription `stable-2.17`, espera da CRD e habilitação explícita de HyperShift. O procedimento integra uma seção de implantação específica da plataforma e foi utilizado para complementar a documentação geral do MCE 2.17.
+
+7. [Verifying the status of the hosted control plane feature](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_dc_verify_2)  
+   Habilitação da funcionalidade Hosted Control Planes, instalação do hypershift-addon no local-cluster e validação das condições do add-on.
+
+8. [Introduction to hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_overview_4)  
+   Integração entre MCE e RHACM, utilização independente do Multicluster Engine e disponibilidade padrão de Hosted Control Planes.
+
+9. [Versioning for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2)  
+   Distribuição do HyperShift Operator pelo MCE, APIs de gerenciamento e ConfigMap supported-versions.
+
+10. [Support matrix for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_support_matrix_3)  
+    Compatibilidade entre o Management Cluster OpenShift 4.22, MCE 2.17 e as versões suportadas de Hosted Clusters.
+
+11. [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)  
+    Requisitos específicos da plataforma KubeVirt, registro do local-cluster e preparação do Management Cluster.
+
+---
+
