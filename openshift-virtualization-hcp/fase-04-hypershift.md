@@ -11800,3 +11800,3292 @@ Manteremos o foco no procedimento de criação. A análise detalhada dos manifes
 
 ---
 
+<a name="aula-05"></a>
+
+# Aula 05 — Provisionando o primeiro Hosted Cluster KubeVirt com a CLI hcp
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 4 — HyperShift e provisionamento de Hosted Clusters**  
+**Versões de referência — OpenShift Container Platform 4.22, OpenShift Virtualization 4.22 e MCE 2.17**
+
+---
+
+## 1. Objetivo da aula
+
+Nesta aula, chegamos ao principal objetivo operacional da Fase 4 até o momento.
+
+Vamos provisionar nosso primeiro Hosted Cluster OpenShift sobre a infraestrutura de OpenShift Virtualization instalada no Management Cluster Bare Metal.
+
+O cluster será denominado `hc-lab-01`.
+
+Utilizaremos a CLI `hcp` para solicitar a criação do Hosted Control Plane e de um NodePool composto por três máquinas virtuais RHCOS.
+
+Ao final desta aula, você deverá ser capaz de:
+
+- Validar os pré-requisitos finais do provisionamento.
+- Definir o namespace administrativo do Hosted Cluster.
+- Selecionar a Release Image.
+- Configurar CPU, memória e disco dos workers virtuais.
+- Selecionar as StorageClasses utilizadas pelas VMs e pelo etcd.
+- Restringir o provisionamento das VMs aos servidores físicos destinados à virtualização.
+- Compreender os parâmetros do comando `hcp create cluster kubevirt`.
+- Executar o provisionamento.
+- Identificar os recursos criados no Management Cluster.
+- Acompanhar a inicialização do Hosted Control Plane.
+- Obter o kubeconfig do novo cluster.
+- Realizar as primeiras validações funcionais.
+
+Manteremos o foco no procedimento de instalação. A análise detalhada dos manifests e dos mecanismos internos de reconciliação será realizada nas Aulas 06 e 07.
+
+---
+
+## 2. Arquitetura que vamos provisionar
+
+### 2.1. Infraestrutura existente
+
+Até o momento, preparamos o seguinte ambiente.
+
+| Componente | Configuração |
+|---|---|
+| Management Cluster | `mgmt-01` |
+| Plataforma | IPI Bare Metal |
+| OpenShift Container Platform | 4.22 |
+| OpenShift Virtualization | 4.22 |
+| MCE | 2.17 |
+| RHACM | Não instalado |
+| HyperShift Operator | Habilitado |
+| Masters físicos | 3 |
+| Infra nodes físicos | 3 |
+| Workers físicos de virtualização | 6 |
+| CNI | OVN-Kubernetes |
+| MetalLB | Configurado |
+| IPAddressPool | `192.168.10.200-229` |
+| Wildcard Routes | Habilitadas |
+| Storage para virtualização | `storage-virt` |
+| Storage para etcd | `storage-etcd` |
+| Estação administrativa | Provisioner RHEL 9.8 |
+
+### 2.2. Configuração desejada para o Hosted Cluster
+
+| Parâmetro | Valor |
+|---|---|
+| Nome | `hc-lab-01` |
+| Namespace administrativo | `tenant-hc-lab-01` |
+| Plataforma | KubeVirt |
+| Versão | OCP 4.22.z |
+| Arquitetura | amd64 |
+| Disponibilidade desejada do control plane | HighlyAvailable |
+| Quantidade de NodePools | 1 |
+| Workers virtuais | 3 |
+| vCPU por worker | 8 |
+| Memória por worker | 32 GiB |
+| Disco por worker | 120 GiB |
+| StorageClass das VMs | `storage-virt` |
+| StorageClass do etcd | `storage-etcd` |
+| Rede das VMs | Pod Network padrão |
+| Ingress | Comportamento padrão do HCP |
+| Seleção de servidores físicos | `workload-profile=virtualization` |
+| Registry | Conectado |
+
+Os nomes das StorageClasses e os labels representam as configurações planejadas para nosso laboratório.
+
+Precisaremos confirmar sua existência antes de executar o provisionamento.
+
+### 2.3. Arquitetura esperada após a instalação
+
+```mermaid
+flowchart TB
+    ADMIN[Administrador]
+
+    CLI[CLI hcp]
+
+    subgraph MGMT[Management Cluster OCP 4.22]
+        API[API Management Cluster]
+
+        subgraph OPERATORS[Operators]
+            MCE[MCE 2.17]
+            HO[HyperShift Operator]
+            HCO[HyperConverged Operator]
+        end
+
+        subgraph NS[Namespace tenant-hc-lab-01]
+            HC[HostedCluster hc-lab-01]
+            NP[NodePool]
+            SEC[Secrets]
+        end
+
+        subgraph HCP[Hosted Control Plane hc-lab-01]
+            CPO[Control Plane Operator]
+            KAPI[kube-apiserver]
+            ETCD[etcd]
+            KCM[kube-controller-manager]
+            KS[kube-scheduler]
+            OAUTH[OAuth]
+            IGN[Ignition]
+        end
+
+        subgraph VIRT[OpenShift Virtualization]
+            VM1[Worker VM 01<br/>8 vCPU - 32 GiB]
+            VM2[Worker VM 02<br/>8 vCPU - 32 GiB]
+            VM3[Worker VM 03<br/>8 vCPU - 32 GiB]
+        end
+
+        subgraph STORAGE[Storage]
+            S1[storage-etcd]
+            S2[storage-virt]
+        end
+
+        API --> NS
+
+        MCE --> HO
+
+        HC --> HO
+        NP --> HO
+
+        HO --> CPO
+
+        CPO --> KAPI
+        CPO --> ETCD
+        CPO --> KCM
+        CPO --> KS
+        CPO --> OAUTH
+        CPO --> IGN
+
+        NP -. Provisionamento .-> VIRT
+
+        HCO --> VIRT
+
+        ETCD --> S1
+
+        VM1 --> S2
+        VM2 --> S2
+        VM3 --> S2
+
+        VM1 --> KAPI
+        VM2 --> KAPI
+        VM3 --> KAPI
+    end
+
+    ADMIN --> CLI
+    CLI --> API
+```
+
+Observe que o Hosted Cluster será constituído por duas camadas principais.
+
+**Control Plane**
+
+Executado como workloads no Management Cluster.
+
+**Data Plane**
+
+Executado em três máquinas virtuais provisionadas pelo OpenShift Virtualization.
+
+Essas duas camadas formarão um cluster OpenShift logicamente independente.
+
+---
+
+## 3. O que será criado durante o provisionamento?
+
+Antes de executar qualquer comando, precisamos compreender o que estamos solicitando ao HyperShift.
+
+### 3.1. HostedCluster
+
+O recurso `HostedCluster` representa a configuração principal do cluster hospedado.
+
+Ele contém informações relacionadas a:
+
+- Versão do OpenShift.
+- Plataforma de infraestrutura.
+- Configuração de rede.
+- Configuração do control plane.
+- Storage do etcd.
+- Referências a credenciais.
+- Publicação dos serviços.
+- Disponibilidade dos componentes.
+
+Podemos considerá-lo o recurso central que representa o estado desejado do Hosted Cluster.
+
+### 3.2. NodePool
+
+O `NodePool` representa um conjunto escalável de workers associados ao Hosted Cluster.
+
+No nosso cenário, ele definirá:
+
+- Quantidade de máquinas virtuais.
+- Arquitetura dos workers.
+- CPU.
+- Memória.
+- Disco de sistema operacional.
+- StorageClass.
+- Plataforma KubeVirt.
+- Seleção dos servidores físicos elegíveis.
+
+### 3.3. HostedControlPlane
+
+O `HostedControlPlane` é o recurso utilizado na reconciliação do control plane hospedado.
+
+Ele representa as configurações necessárias para a disponibilização dos componentes do control plane.
+
+### 3.4. Recursos relacionados à virtualização
+
+Durante a reconciliação do NodePool, serão envolvidos recursos da camada de virtualização.
+
+Entre os recursos que acompanharemos estão:
+
+- VirtualMachine.
+- VirtualMachineInstance.
+- PersistentVolumeClaim.
+- DataVolume, quando utilizado pelo fluxo de provisionamento.
+- Pods `virt-launcher`.
+
+### 3.5. Relação entre os recursos
+
+```mermaid
+flowchart TD
+    CLI[hcp create cluster kubevirt]
+
+    HC[HostedCluster]
+    NP[NodePool]
+    S[Secrets]
+
+    HO[HyperShift Operator]
+
+    HCP[HostedControlPlane]
+
+    CPO[Control Plane Operator]
+
+    CP[Componentes do Control Plane]
+
+    PROV[Controllers de provisionamento<br/>da infraestrutura KubeVirt]
+
+    VM[VirtualMachine]
+
+    VMI[VirtualMachineInstance]
+
+    VL[virt-launcher]
+
+    NODE[Node registrado no Hosted Cluster]
+
+    CLI --> HC
+    CLI --> NP
+    CLI --> S
+
+    HC --> HO
+    NP --> HO
+
+    HO --> HCP
+    HCP --> CPO
+    CPO --> CP
+
+    NP --> PROV
+    PROV --> VM
+    VM --> VMI
+    VMI --> VL
+    VL -. Inicialização do RHCOS .-> NODE
+
+    NODE --> CP
+```
+
+Esse diagrama representa o fluxo lógico simplificado. Os controllers e recursos intermediários responsáveis pela criação dos workers serão analisados na Aula 07.
+
+> **Ponto importante**
+>
+> A execução do comando `hcp create cluster kubevirt` inicia um processo assíncrono de reconciliação.
+>
+> O término do comando não representa necessariamente o término da instalação do Hosted Cluster.
+
+---
+
+## 4. Passo 1 — Preparar a sessão administrativa
+
+Todos os comandos iniciais serão executados no nosso provisioner RHEL 9.8, utilizando o kubeconfig do Management Cluster.
+
+### 4.1. Carregar as variáveis da Aula 04
+
+```bash
+source "$HOME/hcp-lab/clusters/hc-lab-01/environment.sh"
+```
+
+Confirmar o kubeconfig:
+
+```bash
+echo "$KUBECONFIG"
+```
+
+Resultado esperado:
+
+```text
+/home/admin/hcp-lab/management/kubeconfig
+```
+
+### 4.2. Confirmar a identidade
+
+```bash
+oc whoami
+```
+
+```bash
+oc whoami --show-server
+```
+
+Resultado esperado:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+### 4.3. Conferir as ferramentas
+
+```bash
+oc version
+```
+
+```bash
+hcp version
+```
+
+```bash
+hcp create cluster kubevirt --help
+```
+
+### 4.4. Conferir as variáveis
+
+```bash
+printf '%-25s %s\n' \
+  "Management kubeconfig" "$MGMT_KUBECONFIG" \
+  "Hosted Cluster" "$HC_NAME" \
+  "Namespace" "$HC_NAMESPACE" \
+  "Arquitetura" "$HC_ARCH" \
+  "Workers" "$HC_REPLICAS" \
+  "CPU" "$HC_CORES" \
+  "Memória" "$HC_MEMORY" \
+  "Disco" "$HC_ROOT_DISK" \
+  "Storage etcd" "$HC_ETCD_STORAGE_CLASS" \
+  "Storage VMs" "$HC_VM_STORAGE_CLASS" \
+  "Release Image" "$RELEASE_IMAGE"
+```
+
+Resultado ilustrativo:
+
+```text
+Management kubeconfig     /home/admin/hcp-lab/management/kubeconfig
+Hosted Cluster            hc-lab-01
+Namespace                 tenant-hc-lab-01
+Arquitetura               amd64
+Workers                   3
+CPU                       8
+Memória                   32Gi
+Disco                     120Gi
+Storage etcd               storage-etcd
+Storage VMs               storage-virt
+Release Image             quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+Não prossiga enquanto houver variáveis vazias ou referências de exemplo ainda não substituídas.
+
+---
+
+## 5. Passo 2 — Validar a saúde do Management Cluster
+
+Antes de adicionar uma nova carga de trabalho à infraestrutura, precisamos confirmar que o ambiente existente está saudável.
+
+### 5.1. ClusterOperators
+
+```bash
+oc get clusteroperators
+```
+
+Esperamos encontrar os Operators relevantes com as seguintes condições:
+
+```text
+AVAILABLE     True
+PROGRESSING   False
+DEGRADED      False
+```
+
+Para identificar rapidamente componentes que merecem investigação:
+
+```bash
+oc get clusteroperators -o json | jq -r '
+  .items[]
+  | select(
+      any(
+        .status.conditions[];
+        (.type == "Available" and .status != "True")
+        or
+        (.type == "Degraded" and .status == "True")
+        or
+        (.type == "Progressing" and .status == "True")
+      )
+    )
+  | .metadata.name
+'
+```
+
+### 5.2. Nodes físicos
+
+```bash
+oc get nodes -o wide
+```
+
+### 5.3. OpenShift Virtualization
+
+```bash
+oc get hyperconverged \
+  -n openshift-cnv
+```
+
+```bash
+oc get kubevirt \
+  -n openshift-cnv
+```
+
+```bash
+oc get cdi
+```
+
+```bash
+oc get pods -n openshift-cnv
+```
+
+### 5.4. MCE e HyperShift
+
+```bash
+oc get multiclusterengine
+```
+
+```bash
+oc get managedcluster local-cluster
+```
+
+```bash
+oc get deployment -n hypershift
+```
+
+```bash
+oc get pods -n hypershift
+```
+
+### 5.5. Versões suportadas
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o jsonpath='{.data.supported-versions}' \
+  | jq .
+```
+
+Confirmar a presença da série 4.22:
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o jsonpath='{.data.supported-versions}' \
+  | jq -e '.versions | index("4.22") != null'
+```
+
+Resultado esperado:
+
+```text
+true
+```
+
+### 5.6. MetalLB e Ingress
+
+```bash
+oc get metallb,ipaddresspool,l2advertisement \
+  -n metallb-system
+```
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o jsonpath='{.spec.routeAdmission.wildcardPolicy}{"\n"}'
+```
+
+Resultado esperado:
+
+```text
+WildcardsAllowed
+```
+
+Essas verificações complementam o preflight preparado na Aula 04.
+
+---
+
+## 6. Passo 3 — Validar a capacidade computacional
+
+Vamos provisionar três máquinas virtuais com oito vCPUs e 32 GiB de memória cada.
+
+### 6.1. Capacidade solicitada pelos workers
+
+| Recurso | Por worker | Total para 3 workers |
+|---|---:|---:|
+| vCPU | 8 | 24 |
+| Memória | 32 GiB | 96 GiB |
+| Disco | 120 GiB | 360 GiB |
+| Máquinas virtuais | 1 | 3 |
+
+Esses valores representam os recursos configurados nas máquinas virtuais.
+
+Ainda precisamos considerar:
+
+- Overhead das VMs.
+- Recursos dos pods `virt-launcher`.
+- Recursos do Hosted Control Plane.
+- Recursos do etcd.
+- Capacidade já utilizada pelo Management Cluster.
+- Capacidade disponível para Live Migration.
+- Reserva para falha de um servidor físico.
+
+Portanto, possuir exatamente 96 GiB de memória livre na infraestrutura não é suficiente para concluir que o ambiente está dimensionado adequadamente.
+
+### 6.2. Identificar os servidores destinados à virtualização
+
+Na Fase 3, planejamos utilizar o seguinte label:
+
+```text
+workload-profile=virtualization
+```
+
+Consultar:
+
+```bash
+oc get nodes \
+  -l workload-profile=virtualization \
+  -L topology.kubernetes.io/zone
+```
+
+Resultado ilustrativo:
+
+```text
+NAME       STATUS   ROLES    ZONE
+worker-0   Ready    worker   rack-a
+worker-1   Ready    worker   rack-a
+worker-2   Ready    worker   rack-b
+worker-3   Ready    worker   rack-b
+worker-4   Ready    worker   rack-c
+worker-5   Ready    worker   rack-c
+```
+
+Se o comando não retornar servidores, não devemos configurar esse seletor no provisionamento até corrigirmos os labels ou definirmos outro conjunto elegível.
+
+### 6.3. Consultar recursos disponíveis
+
+```bash
+oc get nodes \
+  -l workload-profile=virtualization \
+  -o custom-columns='NAME:.metadata.name,CPU:.status.allocatable.cpu,MEMORY:.status.allocatable.memory'
+```
+
+Verificar o consumo quando as métricas estiverem disponíveis:
+
+```bash
+oc adm top nodes
+```
+
+Analisar individualmente os recursos solicitados:
+
+```bash
+oc describe node worker-0
+```
+
+Observe principalmente:
+
+```text
+Capacity
+Allocatable
+Allocated resources
+```
+
+Como estudamos na Fase 3, o consumo observado pelas métricas e a capacidade já comprometida por requests representam informações diferentes.
+
+### 6.4. Distribuição desejada das VMs
+
+Idealmente, gostaríamos de alcançar uma distribuição semelhante à seguinte:
+
+```mermaid
+flowchart TB
+    NP[NodePool hc-lab-01]
+
+    subgraph A[Rack A]
+        W0[Worker físico 0]
+        W1[Worker físico 1]
+        VM1[VM Worker 01]
+
+        W0 --> VM1
+    end
+
+    subgraph B[Rack B]
+        W2[Worker físico 2]
+        W3[Worker físico 3]
+        VM2[VM Worker 02]
+
+        W2 --> VM2
+    end
+
+    subgraph C[Rack C]
+        W4[Worker físico 4]
+        W5[Worker físico 5]
+        VM3[VM Worker 03]
+
+        W4 --> VM3
+    end
+
+    NP --> VM1
+    NP --> VM2
+    NP --> VM3
+```
+
+Entretanto, o parâmetro `--vm-node-selector` que utilizaremos restringe os servidores elegíveis.
+
+**Ele não garante, isoladamente, uma VM por rack ou uma VM por servidor físico.**
+
+A distribuição efetiva deverá ser verificada após a criação. As políticas avançadas de distribuição serão estudadas nas Aulas 08 e 09 desta fase.
+
+---
+
+## 7. Passo 4 — Selecionar e validar o storage
+
+No provisionamento do Hosted Cluster existem diferentes necessidades de armazenamento.
+
+Precisamos distinguir o storage do control plane, dos workers e das aplicações.
+
+### 7.1. As três camadas de armazenamento
+
+```mermaid
+flowchart TB
+    subgraph MGMT[Management Cluster]
+        subgraph CP[Hosted Control Plane]
+            ETCD[etcd]
+            PVC1[PVCs do etcd]
+        end
+
+        subgraph VIRT[OpenShift Virtualization]
+            VM[Workers KubeVirt]
+            PVC2[PVCs dos discos RHCOS]
+        end
+
+        SC1[StorageClass storage-etcd]
+        SC2[StorageClass storage-virt]
+        SC3[StorageClass para aplicações]
+
+        ETCD --> PVC1
+        PVC1 --> SC1
+
+        VM --> PVC2
+        PVC2 --> SC2
+    end
+
+    subgraph HC[Hosted Cluster]
+        APP[Aplicações]
+        PVC3[PVCs das aplicações]
+        CSI[KubeVirt CSI]
+    end
+
+    APP --> PVC3
+    PVC3 --> CSI
+    CSI -. Mapeamento .-> SC3
+```
+
+| Camada | Utilização | StorageClass planejada |
+|---|---|---|
+| Control plane | Persistência do etcd | `storage-etcd` |
+| Workers | Discos de sistema operacional RHCOS | `storage-virt` |
+| Aplicações | Persistência dos workloads internos | Configuração posterior |
+
+A documentação do OpenShift 4.22 informa que, na ausência de configuração avançada de storage, a StorageClass padrão é utilizada para as imagens das VMs, o mapeamento do KubeVirt CSI e os volumes do etcd.
+
+Para nosso laboratório, configuraremos explicitamente o storage do etcd e das VMs.
+
+### 7.2. Verificar as StorageClasses
+
+```bash
+oc get storageclass
+```
+
+Resultado ilustrativo:
+
+```text
+NAME                       PROVISIONER
+storage-virt (default)     <csi-provider>
+storage-etcd               <csi-provider>
+storage-hcp-apps           <csi-provider>
+```
+
+Consultar as duas classes:
+
+```bash
+oc get storageclass "$HC_ETCD_STORAGE_CLASS" -o yaml
+```
+
+```bash
+oc get storageclass "$HC_VM_STORAGE_CLASS" -o yaml
+```
+
+### 7.3. Verificar os StorageProfiles
+
+```bash
+oc get storageprofile
+```
+
+```bash
+oc get storageprofile "$HC_VM_STORAGE_CLASS" -o yaml
+```
+
+Na camada de virtualização, queremos confirmar as características homologadas na Fase 3, incluindo o suporte adequado a RWX para Live Migration.
+
+### 7.4. Storage do etcd
+
+Utilizaremos o parâmetro:
+
+```bash
+--etcd-storage-class "$HC_ETCD_STORAGE_CLASS"
+```
+
+Equivalente a:
+
+```bash
+--etcd-storage-class storage-etcd
+```
+
+O etcd possui requisitos de latência sensíveis ao comportamento do storage.
+
+A documentação de pré-requisitos do HCP recomenda dedicar dispositivos de armazenamento rápidos às instâncias de etcd hospedadas.
+
+Em produção, é importante que a seleção da StorageClass esteja fundamentada em testes reais de desempenho, disponibilidade e comportamento durante falhas.
+
+A existência de uma StorageClass chamada `storage-etcd` não garante essas características.
+
+### 7.5. Storage dos workers virtuais
+
+Utilizaremos:
+
+```bash
+--root-volume-storage-class storage-virt
+```
+
+Esse parâmetro seleciona a StorageClass responsável pelos discos de sistema operacional das máquinas virtuais.
+
+A documentação específica de KubeVirt 4.22 também apresenta o parâmetro:
+
+```bash
+--root-volume-size 64
+```
+
+Para nosso laboratório, desejamos discos de 120 GiB.
+
+### 7.6. Ajuste importante em relação à Aula 04
+
+Na aula anterior, definimos:
+
+```bash
+export HC_ROOT_DISK="120Gi"
+```
+
+O procedimento oficial de configuração do volume raiz apresenta um valor numérico para `--root-volume-size`.
+
+Portanto, precisamos verificar a unidade e o tipo aceitos pela CLI instalada.
+
+```bash
+hcp create cluster kubevirt --help \
+  | grep -A 2 -- '--root-volume-size'
+```
+
+Caso a ajuda confirme um valor inteiro em GiB, utilizaremos:
+
+```bash
+export HC_ROOT_VOLUME_SIZE="${HC_ROOT_DISK%Gi}"
+```
+
+Consultar:
+
+```bash
+echo "$HC_ROOT_VOLUME_SIZE"
+```
+
+Resultado:
+
+```text
+120
+```
+
+O parâmetro da CLI ficará:
+
+```bash
+--root-volume-size 120
+```
+
+> **Atenção**
+>
+> A seção oficial consultada confirma o formato numérico, mas não explicita a unidade na descrição recuperada. Confirme a unidade na ajuda do binário instalado antes de executar o comando.
+
+---
+
+## 8. Passo 5 — Validar a estratégia de disponibilidade
+
+Queremos que nosso primeiro Hosted Cluster seja criado com uma configuração adequada para estudarmos posteriormente cenários de manutenção, falhas e recuperação.
+
+### 8.1. Alta disponibilidade do control plane
+
+Em uma arquitetura de Hosted Control Planes, podemos encontrar políticas de disponibilidade como:
+
+- `HighlyAvailable`.
+- `SingleReplica`.
+
+Essas políticas estão relacionadas à disponibilidade dos componentes do control plane.
+
+O objetivo da política `HighlyAvailable` é manter redundância dos componentes apropriados.
+
+A política `SingleReplica` reduz a quantidade de réplicas e pode representar uma economia de recursos, com redução de tolerância a falhas.
+
+| Característica | HighlyAvailable | SingleReplica |
+|---|---|---|
+| Redundância dos componentes aplicáveis | Maior | Menor |
+| Consumo de recursos | Maior | Menor |
+| Tolerância a falhas | Maior | Menor |
+| Estudo de manutenção em produção | Mais representativo | Limitado |
+| Objetivo do nosso laboratório | Sim | Não prioritário |
+
+### 8.2. Não confundir disponibilidade do control plane com quantidade de workers
+
+Considere o seguinte parâmetro:
+
+```bash
+--node-pool-replicas 3
+```
+
+Ele solicita três workers virtuais.
+
+A quantidade de workers não define a quantidade de réplicas do kube-apiserver ou dos membros do etcd.
+
+São configurações independentes.
+
+```mermaid
+flowchart TB
+    HC[HostedCluster hc-lab-01]
+
+    AP[Política de disponibilidade<br/>do Control Plane]
+
+    NP[NodePool com 3 réplicas]
+
+    CP[Componentes do Control Plane]
+
+    VM1[Worker VM 01]
+    VM2[Worker VM 02]
+    VM3[Worker VM 03]
+
+    HC --> AP
+    HC --> NP
+
+    AP --> CP
+
+    NP --> VM1
+    NP --> VM2
+    NP --> VM3
+```
+
+### 8.3. Confirmar a disponibilidade do parâmetro na CLI
+
+```bash
+hcp create cluster kubevirt --help \
+  | grep -A 3 -- '--control-plane-availability-policy'
+```
+
+Consultar também as opções de disponibilidade:
+
+```bash
+hcp create cluster kubevirt --help \
+  | grep -i -A 2 availability
+```
+
+Se a ajuda específica de KubeVirt confirmar esse parâmetro e o valor `HighlyAvailable`, utilizaremos:
+
+```bash
+--control-plane-availability-policy HighlyAvailable
+```
+
+Também podemos consultar o schema instalado:
+
+```bash
+oc explain hostedcluster.spec.controllerAvailabilityPolicy
+```
+
+```bash
+oc explain hostedcluster.spec.infrastructureAvailabilityPolicy
+```
+
+> **Limitação documental**
+>
+> A documentação de criação de Hosted Clusters sobre Bare Metal com agentes apresenta explicitamente `--control-plane-availability-policy=HighlyAvailable`. O procedimento específico de criação KubeVirt 4.22 consultado não enumera essa opção.
+>
+> Não devemos transferir automaticamente para KubeVirt os valores padrão documentados para outra plataforma. Por isso, confirmaremos o parâmetro na CLI e validaremos a política efetivamente aplicada após a criação.
+>
+> Se a alta disponibilidade for um requisito obrigatório do ambiente, não prossiga sem confirmar como ela será configurada.
+
+### 8.4. Alta disponibilidade efetiva
+
+Mesmo com a política apropriada, precisamos validar posteriormente:
+
+- Quantidade de réplicas dos componentes.
+- Distribuição dos pods entre servidores físicos.
+- Disponibilidade dos PVCs do etcd.
+- Distribuição entre domínios de falha.
+- Capacidade do Management Cluster durante manutenção.
+- Disponibilidade dos endpoints externos.
+
+Uma política declarada de alta disponibilidade precisa ser acompanhada de uma infraestrutura física capaz de sustentá-la.
+
+---
+
+## 9. Passo 6 — Validar o namespace administrativo
+
+Na Aula 04, definimos:
+
+```bash
+export HC_NAME="hc-lab-01"
+```
+
+```bash
+export HC_NAMESPACE="tenant-hc-lab-01"
+```
+
+### 9.1. Por que utilizar um namespace próprio?
+
+A documentação do OpenShift 4.22 recomenda evitar armazenar todos os Hosted Clusters em um namespace compartilhado.
+
+Uma das principais justificativas é reduzir o risco de que uma operação de backup ou restore de um Hosted Cluster modifique recursos de outros clusters.
+
+Adotaremos um namespace administrativo por Hosted Cluster.
+
+```text
+Management Cluster
+│
+├── tenant-hc-lab-01
+│   ├── HostedCluster
+│   ├── NodePool
+│   └── Secrets
+│
+├── tenant-hc-dev-01
+│   ├── HostedCluster
+│   ├── NodePool
+│   └── Secrets
+│
+└── tenant-hc-prod-01
+    ├── HostedCluster
+    ├── NodePool
+    └── Secrets
+```
+
+### 9.2. Verificar conflitos
+
+```bash
+oc get hostedclusters -A
+```
+
+```bash
+oc get managedclusters
+```
+
+Verificar o nome planejado:
+
+```bash
+oc get hostedclusters -A -o json \
+  | jq --arg name "$HC_NAME" \
+    '.items[] | select(.metadata.name == $name)'
+```
+
+Verificar conflitos com ManagedClusters:
+
+```bash
+oc get managedcluster "$HC_NAME" \
+  --ignore-not-found
+```
+
+```bash
+oc get managedcluster "$HC_NAMESPACE" \
+  --ignore-not-found
+```
+
+Consultar o namespace:
+
+```bash
+oc get namespace "$HC_NAMESPACE" \
+  --ignore-not-found
+```
+
+Se o namespace já existir, examine sua finalidade antes de reutilizá-lo.
+
+### 9.3. Confirmar o parâmetro de namespace da CLI
+
+```bash
+hcp create cluster kubevirt --help \
+  | grep -A 2 -- '--namespace'
+```
+
+Precisamos confirmar que o binário instalado permite selecionar o namespace administrativo por meio dessa opção.
+
+O procedimento oficial de criação KubeVirt utiliza o namespace `clusters` nos exemplos de acompanhamento e não explicita a opção de namespace na lista de parâmetros apresentada.
+
+Para nosso procedimento, sua confirmação é necessária porque adotamos uma organização diferente da convencional.
+
+### 9.4. Criar o namespace
+
+Após confirmar a ausência de conflito e a possibilidade de selecionar o namespace pela CLI:
+
+```bash
+oc create namespace "$HC_NAMESPACE"
+```
+
+Resultado esperado:
+
+```text
+namespace/tenant-hc-lab-01 created
+```
+
+Validar:
+
+```bash
+oc get namespace "$HC_NAMESPACE"
+```
+
+```text
+NAME                STATUS   AGE
+tenant-hc-lab-01    Active   10s
+```
+
+### 9.5. Namespace administrativo e namespace do control plane
+
+Existem duas localizações que precisaremos acompanhar.
+
+| Namespace | Conteúdo |
+|---|---|
+| Namespace administrativo | HostedCluster, NodePool e Secrets de acesso |
+| Namespace do Hosted Control Plane | Componentes do control plane e recursos relacionados |
+
+Os exemplos oficiais utilizando o namespace administrativo `clusters` apresentam namespaces de control plane no formato:
+
+```text
+clusters-<nome-do-hosted-cluster>
+```
+
+Como escolhemos outro namespace administrativo, identificaremos o namespace real criado pelo HyperShift após o provisionamento.
+
+Não o criaremos manualmente.
+
+---
+
+## 10. Passo 7 — Validar a Release Image e o Pull Secret
+
+### 10.1. Confirmar o Pull Secret
+
+```bash
+test -s "$PULL_SECRET" \
+  && echo "Pull Secret encontrado"
+```
+
+```bash
+jq -e '.auths | has("quay.io")' "$PULL_SECRET"
+```
+
+Resultado esperado:
+
+```text
+true
+```
+
+### 10.2. Confirmar a Release Image
+
+```bash
+echo "$RELEASE_IMAGE"
+```
+
+Formato esperado:
+
+```text
+quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+A tag precisa ter sido efetivamente validada na Aula 04.
+
+Utilizando a opção de autenticação confirmada na CLI `oc`:
+
+```bash
+oc adm release info \
+  --registry-config="$PULL_SECRET" \
+  "$RELEASE_IMAGE"
+```
+
+### 10.3. Registrar a release selecionada
+
+```bash
+oc adm release info \
+  --registry-config="$PULL_SECRET" \
+  "$RELEASE_IMAGE" \
+  > "$HC_DIR/logs/release-info.txt"
+```
+
+Registrar também a referência utilizada:
+
+```bash
+printf '%s\n' "$RELEASE_IMAGE" \
+  > "$HC_DIR/logs/release-image.txt"
+```
+
+Uma vez homologada, mantenha essa versão explicitamente definida no ambiente do `hc-lab-01`.
+
+### 10.4. Chave SSH
+
+Confirmar a existência da chave pública:
+
+```bash
+ssh-keygen -lf "$SSH_PUBLIC_KEY"
+```
+
+Consultar a CLI:
+
+```bash
+hcp create cluster kubevirt --help \
+  | grep -i -A 2 ssh
+```
+
+Conforme discutido na Aula 04, não utilizaremos automaticamente `--ssh-key`, pois sua disponibilidade não foi confirmada no procedimento oficial específico de KubeVirt.
+
+Se o binário instalado confirmar o suporte à opção e ao fornecimento de uma chave pública, ela poderá ser adicionada ao comando final.
+
+---
+
+## 11. Passo 8 — Definir a configuração de rede
+
+Para o primeiro Hosted Cluster, utilizaremos o comportamento padrão da plataforma KubeVirt.
+
+Nossa intenção é reduzir as variáveis envolvidas no provisionamento inicial.
+
+### 11.1. Rede das VMs
+
+Utilizaremos a Pod Network padrão do Management Cluster.
+
+Não configuraremos inicialmente:
+
+- Interfaces adicionais via Multus.
+- NetworkAttachmentDefinitions secundárias.
+- VLANs adicionais.
+- Bridges adicionais.
+- Redes dedicadas para os workers virtuais.
+
+A documentação permite configurar redes adicionais e até desabilitar a conexão com a rede padrão. Esses cenários serão estudados posteriormente.
+
+### 11.2. Ingress das aplicações
+
+Não forneceremos inicialmente o parâmetro:
+
+```bash
+--base-domain
+```
+
+Dessa forma, utilizaremos o comportamento padrão estudado na Aula 03.
+
+Domínio esperado para aplicações:
+
+```text
+*.apps.hc-lab-01.apps.mgmt-01.example.com
+```
+
+Exemplo futuro:
+
+```text
+https://teste.apps.hc-lab-01.apps.mgmt-01.example.com
+```
+
+Lembre-se de que o comportamento padrão de Ingress de Hosted Clusters KubeVirt suporta HTTPS na porta 443 e rejeita HTTP sem criptografia na porta 80.
+
+### 11.3. Publicação dos endpoints do control plane
+
+Não construiremos manualmente os Services do kube-apiserver, OAuth ou Ignition.
+
+Utilizaremos a estratégia resultante do provisionamento da plataforma e inspecionaremos posteriormente os recursos gerados.
+
+Isso nos permitirá identificar:
+
+- Estratégia de publicação efetivamente selecionada.
+- IPs atribuídos pelo MetalLB.
+- Services criados.
+- Routes criadas.
+- Portas utilizadas.
+- Endpoints publicados.
+
+A configuração avançada dessas estratégias será estudada na Fase 5.
+
+---
+
+## 12. Passo 9 — Construir o comando de provisionamento
+
+Agora reuniremos as configurações preparadas.
+
+### 12.1. Parâmetros principais
+
+A documentação oficial de criação KubeVirt 4.22 apresenta os parâmetros fundamentais para criação do Hosted Cluster.
+
+As seções específicas de storage e scheduling complementam esse procedimento.
+
+| Parâmetro | Valor planejado |
+|---|---|
+| Plataforma | `kubevirt` |
+| `--name` | `hc-lab-01` |
+| `--namespace` | `tenant-hc-lab-01` |
+| `--node-pool-replicas` | `3` |
+| `--pull-secret` | Caminho do Pull Secret |
+| `--cores` | `8` |
+| `--memory` | `32Gi` |
+| `--arch` | `amd64` |
+| `--release-image` | Release Image validada |
+| `--etcd-storage-class` | `storage-etcd` |
+| `--root-volume-storage-class` | `storage-virt` |
+| `--root-volume-size` | `120`, após confirmação da unidade |
+| `--vm-node-selector` | `workload-profile=virtualization` |
+
+O parâmetro de namespace deverá ter sido confirmado pela ajuda da CLI instalada.
+
+### 12.2. Definir o seletor das VMs
+
+```bash
+export HC_VM_NODE_SELECTOR="workload-profile=virtualization"
+```
+
+A documentação do OpenShift 4.22 informa que, por padrão, as VMs criadas por um NodePool podem ser agendadas nos nodes disponíveis.
+
+O argumento `--vm-node-selector` permite restringir esse conjunto.
+
+Em nosso ambiente:
+
+```bash
+--vm-node-selector workload-profile=virtualization
+```
+
+permitirá restringir as VMs aos servidores que possuem esse label, respeitando também os demais requisitos de scheduling.
+
+### 12.3. Comando completo planejado
+
+Após confirmar os parâmetros e as unidades apresentados anteriormente, o comando de criação será:
+
+```bash
+hcp create cluster kubevirt \
+  --name "$HC_NAME" \
+  --namespace "$HC_NAMESPACE" \
+  --node-pool-replicas "$HC_REPLICAS" \
+  --pull-secret "$PULL_SECRET" \
+  --cores "$HC_CORES" \
+  --memory "$HC_MEMORY" \
+  --arch "$HC_ARCH" \
+  --release-image "$RELEASE_IMAGE" \
+  --etcd-storage-class "$HC_ETCD_STORAGE_CLASS" \
+  --root-volume-storage-class "$HC_VM_STORAGE_CLASS" \
+  --root-volume-size "$HC_ROOT_VOLUME_SIZE" \
+  --vm-node-selector "$HC_VM_NODE_SELECTOR"
+```
+
+O bloco acima apresenta a composição do comando. No próximo passo, faremos uma única execução utilizando uma lista de argumentos com validações preventivas.
+
+### 12.4. Como ficaria com os valores expandidos?
+
+Exemplo ilustrativo:
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-lab-01 \
+  --namespace tenant-hc-lab-01 \
+  --node-pool-replicas 3 \
+  --pull-secret /home/admin/hcp-lab/credentials/pull-secret.json \
+  --cores 8 \
+  --memory 32Gi \
+  --arch amd64 \
+  --release-image 'quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi' \
+  --etcd-storage-class storage-etcd \
+  --root-volume-storage-class storage-virt \
+  --root-volume-size 120 \
+  --vm-node-selector workload-profile=virtualization
+```
+
+O valor `<patch>` é apenas um marcador ilustrativo.
+
+### 12.5. Configuração adicional de alta disponibilidade
+
+Se confirmada pela ajuda da plataforma KubeVirt, acrescentaremos:
+
+```bash
+--control-plane-availability-policy HighlyAvailable
+```
+
+### 12.6. Configuração adicional de SSH
+
+Caso confirmada pela CLI instalada:
+
+```bash
+--ssh-key "$SSH_PUBLIC_KEY"
+```
+
+### 12.7. Quais parâmetros deixaremos de utilizar?
+
+| Parâmetro | Motivo |
+|---|---|
+| `--base-domain` | Utilizaremos o domínio padrão |
+| `--additional-network` | Inicialmente utilizaremos a Pod Network |
+| `--attach-default-network=false` | Manteremos a rede padrão |
+| `--image-content-sources` | Ambiente conectado |
+| `--additional-trust-bundle` | Não planejamos uma CA adicional nesta etapa |
+| `--disable-cluster-capabilities` | Manteremos as capacidades padrão |
+| `--enable-cluster-capabilities` | Não adicionaremos capacidades opcionais nesta etapa |
+
+Essa configuração facilita o diagnóstico inicial, mantendo o provisionamento próximo ao procedimento oficial da plataforma.
+
+---
+
+## 13. Entendendo cada parâmetro do comando
+
+### 13.1. `--name`
+
+```bash
+--name hc-lab-01
+```
+
+Define o nome do Hosted Cluster.
+
+Esse nome será utilizado na identificação dos recursos e na composição de diferentes objetos relacionados ao cluster.
+
+A documentação exige um nome único e diferente dos ManagedClusters existentes.
+
+### 13.2. `--namespace`
+
+```bash
+--namespace tenant-hc-lab-01
+```
+
+Seleciona o namespace administrativo planejado para os recursos do cluster, quando disponível na CLI instalada.
+
+Essa organização permitirá separar os recursos administrativos de cada Hosted Cluster.
+
+### 13.3. `--node-pool-replicas`
+
+```bash
+--node-pool-replicas 3
+```
+
+Solicita a criação de um NodePool inicial contendo três workers.
+
+A documentação informa que é necessário especificar um número de réplicas igual ou superior a zero para criar o NodePool correspondente.
+
+Sem a definição do número de réplicas, o procedimento pode criar o Hosted Cluster sem NodePools.
+
+| Valor | Comportamento esperado |
+|---|---|
+| `0` | NodePool sem workers ativos |
+| `1` | Um worker virtual |
+| `3` | Três workers virtuais |
+| `6` | Seis workers virtuais |
+| Omitido | Nenhum NodePool criado pelo fluxo documentado |
+
+Essa característica é importante porque o control plane pode existir independentemente da quantidade de workers provisionados.
+
+### 13.4. `--pull-secret`
+
+```bash
+--pull-secret "$PULL_SECRET"
+```
+
+Informa o arquivo com as credenciais necessárias para acesso aos registries.
+
+A CLI utiliza o conteúdo desse arquivo na preparação dos recursos do Hosted Cluster.
+
+### 13.5. `--cores`
+
+```bash
+--cores 8
+```
+
+Define a quantidade de CPUs virtuais solicitadas para cada máquina virtual do NodePool inicial.
+
+O valor é individual por worker.
+
+```text
+3 workers × 8 vCPUs = 24 vCPUs
+```
+
+Esse cálculo não determina automaticamente a quantidade de CPUs físicas exclusivas reservadas pelo KubeVirt.
+
+A política de alocação de CPU depende das configurações de virtualização e dos recursos efetivamente gerados.
+
+### 13.6. `--memory`
+
+```bash
+--memory 32Gi
+```
+
+Define a memória de cada worker virtual.
+
+```text
+3 workers × 32 GiB = 96 GiB
+```
+
+O consumo do Management Cluster incluirá também os recursos adicionais necessários à execução das VMs.
+
+### 13.7. `--arch`
+
+```bash
+--arch amd64
+```
+
+Determina a arquitetura do NodePool.
+
+Utilizamos `amd64` porque nossa infraestrutura física é x86_64.
+
+### 13.8. `--release-image`
+
+```bash
+--release-image "$RELEASE_IMAGE"
+```
+
+Define a versão desejada do OpenShift Container Platform para o Hosted Cluster.
+
+O parâmetro permite selecionar explicitamente uma versão suportada pelo HyperShift.
+
+### 13.9. `--etcd-storage-class`
+
+```bash
+--etcd-storage-class storage-etcd
+```
+
+Seleciona a StorageClass utilizada para persistência do etcd hospedado.
+
+Essa seleção é independente do disco dos workers virtuais.
+
+### 13.10. `--root-volume-storage-class`
+
+```bash
+--root-volume-storage-class storage-virt
+```
+
+Seleciona a StorageClass para os discos das máquinas virtuais KubeVirt.
+
+É nessa camada que devemos considerar os requisitos de provisionamento, clonagem, desempenho e Live Migration.
+
+### 13.11. `--root-volume-size`
+
+```bash
+--root-volume-size 120
+```
+
+Define o tamanho do volume raiz de cada worker, conforme o formato e a unidade confirmados na CLI.
+
+O objetivo do nosso laboratório é provisionar 120 GiB por worker.
+
+### 13.12. `--vm-node-selector`
+
+```bash
+--vm-node-selector workload-profile=virtualization
+```
+
+Restringe os servidores físicos elegíveis para executar as VMs.
+
+Esse parâmetro atua sobre a localização dos workers virtuais no Management Cluster.
+
+Ele não configura o placement dos pods do Hosted Control Plane nem o scheduling das aplicações internas do Hosted Cluster.
+
+---
+
+## 14. Passo 10 — Executar o provisionamento
+
+Chegamos ao momento de criar o Hosted Cluster.
+
+### 14.1. Última verificação dos parâmetros
+
+```bash
+hcp create cluster kubevirt --help \
+  > "$HC_DIR/logs/hcp-create-kubevirt-help.txt"
+```
+
+Consultar os parâmetros críticos:
+
+```bash
+grep -E -- \
+  '--namespace|--root-volume-size|--root-volume-storage-class|--vm-node-selector|--control-plane-availability-policy|--ssh-key' \
+  "$HC_DIR/logs/hcp-create-kubevirt-help.txt"
+```
+
+Antes de executar o procedimento abaixo, confirme que:
+
+- `--namespace` está disponível.
+- `--root-volume-size` aceita o valor numérico planejado na unidade desejada.
+- `--control-plane-availability-policy` aceita `HighlyAvailable`.
+- O seletor corresponde aos servidores físicos elegíveis.
+- A Release Image foi validada.
+
+### 14.2. Montar os argumentos com validação preventiva
+
+Como desejamos explicitamente alta disponibilidade, o exemplo operacional a seguir interrompe a execução caso a CLI não disponibilize esse parâmetro.
+
+Isso evita criar involuntariamente o cluster com uma política de disponibilidade desconhecida.
+
+```bash
+create_hc_lab_01() {
+  local help_output
+
+  help_output="$(hcp create cluster kubevirt --help)" || return 1
+
+  local required_flags=(
+    --name
+    --namespace
+    --node-pool-replicas
+    --pull-secret
+    --cores
+    --memory
+    --arch
+    --release-image
+    --etcd-storage-class
+    --root-volume-storage-class
+    --root-volume-size
+    --vm-node-selector
+    --control-plane-availability-policy
+  )
+
+  local flag
+
+  for flag in "${required_flags[@]}"
+  do
+    if ! grep -Eq -- "(^|[[:space:]])${flag}([[:space:]=]|$)" \
+      <<< "$help_output"
+    then
+      echo "[ERRO] Parâmetro não confirmado: $flag"
+      return 1
+    fi
+  done
+
+  if [[ "$(oc whoami --show-server)" != \
+    "https://api.mgmt-01.example.com:6443" ]]
+  then
+    echo "[ERRO] Management Cluster inesperado."
+    return 1
+  fi
+
+  if [[ ! -s "$PULL_SECRET" ]]
+  then
+    echo "[ERRO] Pull Secret ausente."
+    return 1
+  fi
+
+  if [[ ! "${HC_ROOT_VOLUME_SIZE:-}" =~ ^[0-9]+$ ]]
+  then
+    echo "[ERRO] Tamanho do volume raiz inválido."
+    return 1
+  fi
+
+  if [[ ! "$RELEASE_IMAGE" =~ :4\.22\.[0-9]+-multi$ ]]
+  then
+    echo "[ERRO] Release Image fora do padrão do laboratório."
+    return 1
+  fi
+
+  local existing_cluster
+
+  existing_cluster="$(
+    oc get hostedcluster "$HC_NAME" \
+      -n "$HC_NAMESPACE" \
+      --ignore-not-found \
+      -o name
+  )" || return 1
+
+  if [[ -n "$existing_cluster" ]]
+  then
+    echo "[ERRO] Hosted Cluster já existente."
+    return 1
+  fi
+
+  local args=(
+    create cluster kubevirt
+    --name "$HC_NAME"
+    --namespace "$HC_NAMESPACE"
+    --node-pool-replicas "$HC_REPLICAS"
+    --pull-secret "$PULL_SECRET"
+    --cores "$HC_CORES"
+    --memory "$HC_MEMORY"
+    --arch "$HC_ARCH"
+    --release-image "$RELEASE_IMAGE"
+    --etcd-storage-class "$HC_ETCD_STORAGE_CLASS"
+    --root-volume-storage-class "$HC_VM_STORAGE_CLASS"
+    --root-volume-size "$HC_ROOT_VOLUME_SIZE"
+    --vm-node-selector "$HC_VM_NODE_SELECTOR"
+    --control-plane-availability-policy HighlyAvailable
+  )
+
+  hcp "${args[@]}"
+}
+```
+
+A função é uma adaptação operacional para o nosso laboratório. Ela não substitui a validação semântica da ajuda da CLI, especialmente quanto à unidade do disco e aos valores aceitos pela política de disponibilidade.
+
+Caso tenha confirmado o suporte a SSH e deseje configurá-lo, acrescente ao array `args`:
+
+```bash
+--ssh-key "$SSH_PUBLIC_KEY"
+```
+
+### 14.3. Executar uma única vez
+
+```bash
+create_hc_lab_01
+```
+
+A partir desse momento, a CLI começará a solicitar a criação dos recursos necessários no Management Cluster.
+
+Não apresentarei uma saída textual específica do comando como se ela fosse garantida, pois o formato das mensagens pode variar conforme o binário instalado.
+
+O primeiro indicador objetivo de sucesso será a existência dos recursos `HostedCluster` e `NodePool`.
+
+> **Importante**
+>
+> Se o comando apresentar timeout ou erro após iniciar a criação, verifique os recursos existentes antes de executá-lo novamente.
+>
+> É possível que uma parte dos recursos já tenha sido persistida na API do Management Cluster.
+
+---
+
+## 15. O que acontece depois da execução do comando?
+
+A partir desse momento, começam diversos processos de reconciliação.
+
+### 15.1. Sequência lógica simplificada
+
+```mermaid
+sequenceDiagram
+    participant Admin as Administrador
+    participant CLI as CLI hcp
+    participant API as API Management
+    participant HO as HyperShift Operator
+    participant CPO as Control Plane Operator
+    participant KV as KubeVirt
+    participant VM as Worker RHCOS
+    participant HC as API Hosted Cluster
+
+    Admin->>CLI: create cluster kubevirt
+
+    CLI->>API: Cria recursos administrativos
+
+    API->>HO: Disponibiliza HostedCluster e NodePool
+
+    HO->>API: Reconcilia HostedControlPlane
+
+    HO->>CPO: Disponibiliza o Control Plane Operator
+
+    CPO->>API: Cria componentes do control plane
+
+    CPO->>HC: Inicializa a API hospedada
+
+    HO->>KV: Inicia fluxo de provisionamento dos workers
+
+    KV->>VM: Cria e inicializa as VMs
+
+    VM->>HC: Registra os workers
+
+    HC-->>VM: Reconciliação dos nodes
+
+    Admin->>API: Consulta HostedCluster
+
+    Admin->>HC: Consulta nodes e ClusterOperators
+```
+
+As etapas podem ocorrer parcialmente em paralelo e envolver recursos intermediários que não estão representados no diagrama.
+
+### 15.2. Comparação com IPI tradicional
+
+| Etapa | IPI VMware tradicional | HyperShift KubeVirt |
+|---|---|---|
+| Solicitação de instalação | openshift-install | hcp |
+| Bootstrap | VM de bootstrap | Fluxo de inicialização do control plane hospedado |
+| Control plane | VMs masters | Pods no Management Cluster |
+| Persistência do etcd | Storage dos masters | PVCs no Management Cluster |
+| Workers | VMs no vSphere | VMs KubeVirt |
+| Gerenciamento da infraestrutura | Integração com vSphere | Operators e recursos Kubernetes |
+| Representação do cluster | Cluster instalado | HostedCluster |
+| Representação dos workers | MachineSets | NodePools |
+| Acompanhamento | Logs do instalador e APIs | Recursos, condições, eventos e logs |
+
+Você perceberá que o processo de instalação se torna muito mais centrado na observação de recursos Kubernetes e na atuação dos controllers.
+
+---
+
+## 16. Passo 11 — Acompanhar o HostedCluster
+
+Abra outro terminal e carregue as variáveis.
+
+```bash
+source "$HOME/hcp-lab/clusters/hc-lab-01/environment.sh"
+```
+
+### 16.1. Verificar a criação do recurso
+
+```bash
+oc get hostedcluster \
+  -n "$HC_NAMESPACE"
+```
+
+Também podemos acompanhar continuamente:
+
+```bash
+oc get hostedcluster \
+  -n "$HC_NAMESPACE" \
+  -w
+```
+
+Durante o provisionamento, os campos de disponibilidade e progresso serão atualizados.
+
+Quando o provisionamento estiver concluído, esperamos um resultado semelhante ao exemplo oficial.
+
+```text
+NAME        VERSION    PROGRESS    AVAILABLE   PROGRESSING
+hc-lab-01   4.22.z     Completed   True        False
+```
+
+A mensagem deverá indicar que o Hosted Control Plane está disponível.
+
+### 16.2. Consultar o recurso completo
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o yaml
+```
+
+Nesta etapa, observe especialmente:
+
+```yaml
+spec:
+```
+
+e:
+
+```yaml
+status:
+```
+
+O `spec` representa a configuração desejada.
+
+O `status` apresenta a visão dos controllers sobre o estado atual da reconciliação.
+
+### 16.3. Consultar as condições
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq -r '
+    .status.conditions[]? |
+    [
+      .type,
+      .status,
+      .reason,
+      .message
+    ] | @tsv
+  '
+```
+
+Esse comando é especialmente útil durante instalações que aparentemente não apresentam progresso.
+
+Ele permite identificar:
+
+- Condições ainda não satisfeitas.
+- Dependências pendentes.
+- Mensagens de erro.
+- Motivos registrados pelos controllers.
+
+### 16.4. Consultar as políticas efetivamente aplicadas
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '{
+    controllerAvailabilityPolicy:
+      .spec.controllerAvailabilityPolicy,
+    infrastructureAvailabilityPolicy:
+      .spec.infrastructureAvailabilityPolicy,
+    release:
+      .spec.release,
+    platform:
+      .spec.platform.type
+  }'
+```
+
+Precisamos verificar o valor resultante no recurso e posteriormente comparar com a quantidade de réplicas efetivamente criada.
+
+---
+
+## 17. Passo 12 — Acompanhar o NodePool
+
+Consultar:
+
+```bash
+oc get nodepool \
+  -n "$HC_NAMESPACE"
+```
+
+Acompanhar continuamente:
+
+```bash
+oc get nodepool \
+  -n "$HC_NAMESPACE" \
+  -w
+```
+
+Não presumiremos antecipadamente o nome gerado para o NodePool.
+
+Podemos identificá-lo pelo relacionamento com o Hosted Cluster.
+
+```bash
+oc get nodepool \
+  -n "$HC_NAMESPACE" \
+  -o json | jq -r \
+  --arg name "$HC_NAME" '
+    .items[]
+    | select(.spec.clusterName == $name)
+    | .metadata.name
+  '
+```
+
+Como nosso laboratório possui um único NodePool inicial:
+
+```bash
+export NP_NAME=$(
+  oc get nodepool \
+    -n "$HC_NAMESPACE" \
+    -o json | jq -r \
+    --arg name "$HC_NAME" '
+      .items[]
+      | select(.spec.clusterName == $name)
+      | .metadata.name
+    '
+)
+```
+
+Consultar:
+
+```bash
+echo "$NP_NAME"
+```
+
+### 17.1. Verificar a configuração criada
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o yaml
+```
+
+Para visualizar apenas as configurações principais:
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '{
+    clusterName: .spec.clusterName,
+    replicas: .spec.replicas,
+    release: .spec.release,
+    platform: .spec.platform
+  }'
+```
+
+Queremos confirmar:
+
+- Associação com `hc-lab-01`.
+- Três réplicas desejadas.
+- Plataforma KubeVirt.
+- Configuração de CPU.
+- Configuração de memória.
+- Configuração de disco.
+- StorageClass.
+- Seletor de nodes físicos.
+
+### 17.2. Consultar o estado do NodePool
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.status'
+```
+
+Consultar as condições:
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq -r '
+    .status.conditions[]? |
+    [
+      .type,
+      .status,
+      .reason,
+      .message
+    ] | @tsv
+  '
+```
+
+O HostedCluster e o NodePool possuem ciclos de reconciliação relacionados, mas independentes.
+
+Portanto, é possível que o control plane já esteja disponível enquanto os workers ainda estão sendo provisionados.
+
+---
+
+## 18. Passo 13 — Identificar o namespace do Hosted Control Plane
+
+Agora precisamos localizar os componentes do control plane hospedado.
+
+### 18.1. Consultar HostedControlPlanes existentes
+
+```bash
+oc get hostedcontrolplanes -A
+```
+
+Identificar o recurso correspondente:
+
+```bash
+oc get hostedcontrolplanes -A \
+  -o json | jq -r \
+  --arg name "$HC_NAME" '
+    .items[]
+    | select(.metadata.name == $name)
+    | [
+        .metadata.namespace,
+        .metadata.name
+      ] | @tsv
+  '
+```
+
+Após confirmar que encontramos uma única correspondência:
+
+```bash
+export HCP_NAMESPACE=$(
+  oc get hostedcontrolplanes -A \
+    -o json | jq -r \
+    --arg name "$HC_NAME" '
+      .items[]
+      | select(.metadata.name == $name)
+      | .metadata.namespace
+    '
+)
+```
+
+Consultar:
+
+```bash
+echo "$HCP_NAMESPACE"
+```
+
+Se o resultado estiver vazio, o recurso pode ainda não ter sido criado.
+
+Nesse caso, retorne às condições do HostedCluster e aos eventos do namespace administrativo.
+
+### 18.2. Consultar os pods
+
+```bash
+oc get pods \
+  -n "$HCP_NAMESPACE" \
+  -o wide
+```
+
+Acompanhar:
+
+```bash
+oc get pods \
+  -n "$HCP_NAMESPACE" \
+  -w
+```
+
+Entre os componentes que poderemos identificar durante a reconciliação estão:
+
+| Componente | Responsabilidade |
+|---|---|
+| Control Plane Operator | Reconciliação dos componentes hospedados |
+| etcd | Persistência do estado do cluster |
+| kube-apiserver | API Kubernetes |
+| kube-controller-manager | Controllers Kubernetes |
+| kube-scheduler | Scheduling dos workloads do Hosted Cluster |
+| openshift-apiserver | APIs adicionais do OpenShift |
+| OAuth | Autenticação |
+| Ignition Server | Configuração inicial dos workers |
+| Cluster API | Gerenciamento do ciclo de vida das máquinas |
+| Konnectivity | Comunicação entre as camadas |
+| Catalog Operator | Gerenciamento dos catálogos de Operators |
+
+A composição e os nomes exatos dos pods podem variar conforme a versão e as capacidades habilitadas.
+
+### 18.3. Consultar Deployments e StatefulSets
+
+```bash
+oc get deployments,statefulsets \
+  -n "$HCP_NAMESPACE"
+```
+
+Verificar a distribuição física:
+
+```bash
+oc get pods \
+  -n "$HCP_NAMESPACE" \
+  -o custom-columns='POD:.metadata.name,NODE:.spec.nodeName,PHASE:.status.phase'
+```
+
+Essa consulta nos permitirá identificar se componentes redundantes estão concentrados nos mesmos servidores físicos.
+
+---
+
+## 19. Passo 14 — Acompanhar o provisionamento dos volumes
+
+### 19.1. Consultar PVCs
+
+```bash
+oc get pvc \
+  -n "$HCP_NAMESPACE"
+```
+
+Consultar todos os detalhes:
+
+```bash
+oc get pvc \
+  -n "$HCP_NAMESPACE" \
+  -o custom-columns='NAME:.metadata.name,STATUS:.status.phase,CLASS:.spec.storageClassName,SIZE:.spec.resources.requests.storage'
+```
+
+Também podemos localizar PVCs nos namespaces relacionados ao nosso cluster:
+
+```bash
+oc get pvc -A | grep "$HC_NAME"
+```
+
+Devemos identificar os volumes relacionados ao control plane e aos workers, conforme os recursos forem reconciliados.
+
+### 19.2. Validar as StorageClasses efetivamente utilizadas
+
+Precisamos confirmar duas informações:
+
+```text
+Volumes do etcd     → storage-etcd
+Discos dos workers  → storage-virt
+```
+
+### 19.3. Acompanhar DataVolumes
+
+```bash
+oc get datavolumes -A | grep "$HC_NAME"
+```
+
+Caso existam DataVolumes associados ao fluxo de criação:
+
+```bash
+oc get datavolumes \
+  -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc describe datavolume <nome-do-datavolume> \
+  -n "$HCP_NAMESPACE"
+```
+
+O comportamento de criação, importação e clonagem dependerá da configuração de storage e da estratégia de provisionamento utilizada.
+
+### 19.4. Cuidados durante a interpretação
+
+Um PVC em `Pending` não representa necessariamente um erro imediato.
+
+Precisamos verificar:
+
+- Eventos do PVC.
+- StorageClass.
+- VolumeBindingMode.
+- Disponibilidade do provisionador CSI.
+- Capacidade do storage.
+- Compatibilidade de access modes.
+- Existência de um consumidor elegível.
+
+Esses conceitos foram estudados na Fase 3.
+
+---
+
+## 20. Passo 15 — Acompanhar a criação das VMs KubeVirt
+
+Agora chegamos à camada de virtualização.
+
+### 20.1. Identificar as VirtualMachines
+
+```bash
+oc get vm -A | grep "$HC_NAME"
+```
+
+Consultar o namespace identificado:
+
+```bash
+oc get vm \
+  -n "$HCP_NAMESPACE" \
+  -o wide
+```
+
+### 20.2. Consultar as VirtualMachineInstances
+
+```bash
+oc get vmi \
+  -n "$HCP_NAMESPACE" \
+  -o wide
+```
+
+Caso os recursos estejam em outro namespace, utilize o namespace efetivamente identificado na consulta global.
+
+Exemplo ilustrativo:
+
+```text
+NAME                    PHASE     NODE
+hc-lab-01-worker-abc    Running   worker-0
+hc-lab-01-worker-def    Running   worker-2
+hc-lab-01-worker-ghi    Running   worker-4
+```
+
+Os nomes reais serão gerados pelos controllers responsáveis pelo provisionamento.
+
+### 20.3. Identificar os pods virt-launcher
+
+```bash
+oc get pods \
+  -n "$HCP_NAMESPACE" \
+  -l kubevirt.io=virt-launcher \
+  -o wide
+```
+
+Também podemos consultar globalmente:
+
+```bash
+oc get pods -A \
+  -l kubevirt.io=virt-launcher \
+  -o wide
+```
+
+### 20.4. Validar a distribuição física
+
+```bash
+oc get vmi \
+  -n "$HCP_NAMESPACE" \
+  -o custom-columns='VM:.metadata.name,PHASE:.status.phase,NODE:.status.nodeName'
+```
+
+Comparar com os labels dos servidores físicos:
+
+```bash
+oc get nodes \
+  -l workload-profile=virtualization \
+  -L topology.kubernetes.io/zone
+```
+
+O objetivo é verificar:
+
+- Se existem três VMs.
+- Se estão executando.
+- Se foram agendadas em servidores elegíveis.
+- Se estão distribuídas entre servidores físicos.
+- Se existe concentração em um mesmo rack.
+
+### 20.5. Uma VM Running significa que o worker está Ready?
+
+**Não.**
+
+Cada camada possui seu próprio estado.
+
+```mermaid
+flowchart TD
+    A[VirtualMachine criada]
+
+    B[Disco disponível]
+
+    C[VirtualMachineInstance criada]
+
+    D[virt-launcher Running]
+
+    E[VM Running]
+
+    F[RHCOS inicializado]
+
+    G[Ignition processado]
+
+    H[Kubelet iniciado]
+
+    I[Node registrado]
+
+    J[Node Ready]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+    F --> G
+    G --> H
+    H --> I
+    I --> J
+```
+
+O diagrama representa os marcos de diagnóstico, cujas etapas internas podem se sobrepor.
+
+É possível encontrar uma VM em estado `Running` e, ao mesmo tempo:
+
+- O RHCOS ainda estar inicializando.
+- O Ignition apresentar uma falha.
+- O kubelet não conseguir acessar a API.
+- O node não estar registrado.
+- O node estar `NotReady`.
+
+Essa distinção será central na Aula 07.
+
+---
+
+## 21. Passo 16 — Verificar a exposição dos serviços
+
+No Management Cluster, consultar os Services relacionados ao Hosted Control Plane.
+
+```bash
+oc get services \
+  -n "$HCP_NAMESPACE" \
+  -o wide
+```
+
+Consultar as Routes:
+
+```bash
+oc get routes \
+  -n "$HCP_NAMESPACE"
+```
+
+Identificar Services do tipo LoadBalancer:
+
+```bash
+oc get services -A \
+  -o json | jq -r '
+    .items[]
+    | select(.spec.type == "LoadBalancer")
+    | [
+        .metadata.namespace,
+        .metadata.name,
+        (.status.loadBalancer.ingress[0].ip // "PENDING")
+      ]
+    | @tsv
+  '
+```
+
+### 21.1. Consultar a estratégia de publicação
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.spec.services'
+```
+
+Essa consulta permitirá identificar como cada serviço foi configurado.
+
+Devemos analisar especialmente:
+
+- API server.
+- OAuth.
+- Ignition.
+- Konnectivity.
+- Demais endpoints definidos pelo HyperShift.
+
+### 21.2. Verificar o consumo do MetalLB
+
+```bash
+oc get ipaddresspool hcp-pool \
+  -n metallb-system \
+  -o json | jq '.status'
+```
+
+Compare o resultado com o estado anterior ao provisionamento.
+
+Esse será nosso primeiro dado real para dimensionar o consumo de IPs por Hosted Cluster.
+
+Não devemos assumir que o consumo será obrigatoriamente de um IP por cluster.
+
+---
+
+## 22. Passo 17 — Obter o kubeconfig do Hosted Cluster
+
+Quando o Hosted Control Plane disponibilizar as credenciais de acesso, poderemos acessar a nova API.
+
+A documentação oficial do OpenShift 4.22 apresenta dois métodos.
+
+- Obtenção direta dos Secrets.
+- Geração do kubeconfig pela CLI `hcp`.
+
+Utilizaremos inicialmente a CLI.
+
+### 22.1. Confirmar a disponibilidade da referência ao kubeconfig
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.status.kubeconfig'
+```
+
+Consultar os Secrets do namespace administrativo:
+
+```bash
+oc get secrets \
+  -n "$HC_NAMESPACE"
+```
+
+Evite exibir o conteúdo dos Secrets diretamente no terminal.
+
+### 22.2. Gerar o kubeconfig
+
+```bash
+mkdir -p "$HC_DIR/auth"
+```
+
+```bash
+umask 077
+```
+
+A sintaxe documentada é:
+
+```bash
+hcp create kubeconfig \
+  --namespace "$HC_NAMESPACE" \
+  --name "$HC_NAME" \
+  > "$HC_KUBECONFIG"
+```
+
+Para evitar sobrescrever um kubeconfig funcional em caso de falha na geração, podemos utilizar um arquivo temporário.
+
+```bash
+generate_hc_kubeconfig() {
+  local temporary_file
+
+  temporary_file=$(mktemp "$HC_DIR/auth/kubeconfig.XXXXXX") \
+    || return 1
+
+  if hcp create kubeconfig \
+    --namespace "$HC_NAMESPACE" \
+    --name "$HC_NAME" > "$temporary_file" \
+    && test -s "$temporary_file" \
+    && oc --kubeconfig="$temporary_file" config current-context \
+      >/dev/null
+  then
+    chmod 600 "$temporary_file"
+
+    mv "$temporary_file" "$HC_KUBECONFIG"
+
+    echo "Kubeconfig gerado com sucesso."
+  else
+    rm -f "$temporary_file"
+
+    echo "Não foi possível gerar o kubeconfig."
+
+    return 1
+  fi
+}
+```
+
+Executar:
+
+```bash
+generate_hc_kubeconfig
+```
+
+### 22.3. Confirmar o acesso
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" whoami
+```
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" whoami --show-server
+```
+
+O endereço retornado será o endpoint efetivamente configurado para a API do Hosted Cluster.
+
+Ele deverá corresponder à estratégia de publicação utilizada pelo HyperShift.
+
+### 22.4. Comparar os dois endpoints
+
+```bash
+echo "Management Cluster"
+
+oc --kubeconfig="$MGMT_KUBECONFIG" \
+  whoami --show-server
+```
+
+```bash
+echo "Hosted Cluster"
+
+oc --kubeconfig="$HC_KUBECONFIG" \
+  whoami --show-server
+```
+
+Agora teremos acesso a duas APIs independentes.
+
+```mermaid
+flowchart TB
+    ADMIN[Provisioner RHEL 9.8]
+
+    MCFG[Kubeconfig Management]
+    HCFG[Kubeconfig hc-lab-01]
+
+    MAPI[API mgmt-01]
+
+    HAPI[API hc-lab-01]
+
+    MRES[HostedCluster<br/>NodePool<br/>VMs<br/>PVCs]
+
+    HRES[Nodes<br/>ClusterOperators<br/>Deployments<br/>Routes]
+
+    ADMIN --> MCFG
+    ADMIN --> HCFG
+
+    MCFG --> MAPI
+    HCFG --> HAPI
+
+    MAPI --> MRES
+    HAPI --> HRES
+```
+
+---
+
+## 23. Passo 18 — Validar os workers no Hosted Cluster
+
+Agora executaremos os comandos utilizando o kubeconfig do `hc-lab-01`.
+
+### 23.1. Consultar os nodes
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get nodes -o wide
+```
+
+Resultado ilustrativo após a conclusão:
+
+```text
+NAME                    STATUS   ROLES    VERSION
+hc-lab-01-worker-abc    Ready    worker   <versão>
+hc-lab-01-worker-def    Ready    worker   <versão>
+hc-lab-01-worker-ghi    Ready    worker   <versão>
+```
+
+### 23.2. Onde estão os masters?
+
+Essa é uma das principais diferenças em relação ao OpenShift tradicional instalado no VMware.
+
+No cluster hospedado, não esperamos encontrar três nodes de control plane dedicados juntamente com os workers.
+
+Os componentes do control plane estão executando como pods no Management Cluster.
+
+| Consulta | Resultado esperado |
+|---|---|
+| `oc get nodes` no Management | Servidores físicos |
+| `oc get vm` no Management | VMs dos workers |
+| `oc get pods` no namespace do HCP | Componentes do control plane |
+| `oc get nodes` no Hosted Cluster | Workers virtuais registrados |
+
+Essa arquitetura reduz a necessidade de VMs dedicadas exclusivamente aos masters de cada cluster.
+
+### 23.3. Aguardar a condição Ready
+
+Após confirmar que os três workers já estão registrados:
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  wait nodes \
+  --all \
+  --for=condition=Ready \
+  --timeout=20m
+```
+
+O timeout de 20 minutos é uma escolha operacional para nosso laboratório.
+
+O comando `wait --all` considera os recursos existentes no momento da consulta. Por isso, devemos confirmar previamente que todos os workers esperados foram registrados.
+
+### 23.4. Confirmar quantidade e estado
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get nodes -o json | jq '{
+    total: (.items | length),
+    ready: (
+      [
+        .items[]
+        | select(
+            any(
+              .status.conditions[];
+              .type == "Ready" and .status == "True"
+            )
+          )
+      ] | length
+    )
+  }'
+```
+
+Resultado esperado:
+
+```json
+{
+  "total": 3,
+  "ready": 3
+}
+```
+
+---
+
+## 24. Passo 19 — Validar a saúde inicial do Hosted Cluster
+
+### 24.1. Consultar a versão
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get clusterversion
+```
+
+Consultar a versão desejada:
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get clusterversion version \
+  -o jsonpath='{.status.desired.version}{"\n"}'
+```
+
+Confirmar que corresponde à Release Image selecionada.
+
+### 24.2. Consultar os ClusterOperators
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get clusteroperators
+```
+
+Durante a inicialização, alguns Operators poderão estar em reconciliação.
+
+Após a estabilização, devemos investigar qualquer condição persistente de indisponibilidade ou degradação.
+
+### 24.3. Consultar os pods do Hosted Cluster
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get pods -A
+```
+
+Observe que determinadas funções do OpenShift estarão sendo executadas no Management Cluster.
+
+Essa característica altera o local em que coletaremos logs e evidências durante o troubleshooting.
+
+### 24.4. Verificar o Ingress
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get ingresscontroller \
+  -n openshift-ingress-operator
+```
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get pods \
+  -n openshift-ingress \
+  -o wide
+```
+
+Consultar o domínio:
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get ingresses.config.openshift.io cluster \
+  -o jsonpath='{.spec.domain}{"\n"}'
+```
+
+No modelo padrão planejado, esperamos:
+
+```text
+apps.hc-lab-01.apps.mgmt-01.example.com
+```
+
+### 24.5. Consultar a Route da console
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get route console \
+  -n openshift-console \
+  -o jsonpath='{.spec.host}{"\n"}'
+```
+
+Quando a capacidade correspondente estiver habilitada e a console disponível, poderemos utilizar o endereço retornado para acessar o novo cluster.
+
+---
+
+## 25. Quanto tempo demora o provisionamento?
+
+A documentação do OpenShift 4.22 informa que um Hosted Cluster com workers baseados em máquinas virtuais KubeVirt normalmente leva **entre 10 e 15 minutos** para ser completamente provisionado.
+
+Esse intervalo é uma referência típica da documentação.
+
+Não deve ser interpretado como um limite rígido de instalação.
+
+O tempo pode variar conforme:
+
+- Desempenho do storage.
+- Velocidade de download das imagens.
+- Disponibilidade de recursos físicos.
+- Tempo de criação dos volumes.
+- Inicialização das VMs.
+- Disponibilidade dos endpoints.
+- Reconciliação dos Operators.
+- Estado dos caches de imagens.
+
+Minha recomendação é acompanhar a evolução dos recursos em vez de utilizar somente o tempo decorrido como indicador.
+
+### 25.1. Marcos de acompanhamento
+
+| Marco | Evidência |
+|---|---|
+| Solicitação aceita | HostedCluster criado |
+| NodePool definido | NodePool criado |
+| Reconciliação iniciada | HostedControlPlane disponível para consulta |
+| Control plane em implantação | Pods sendo criados |
+| Persistência provisionada | PVCs correspondentes disponíveis |
+| Infraestrutura virtual criada | VirtualMachines existentes |
+| VMs iniciadas | VMIs em execução |
+| API acessível | Kubeconfig funcional |
+| Workers registrados | Nodes presentes |
+| Workers disponíveis | Nodes Ready |
+| Instalação concluída | HostedCluster com progresso Completed |
+
+Esses marcos são mais úteis para troubleshooting do que uma estimativa isolada de duração.
+
+---
+
+## 26. Critérios para considerar o provisionamento concluído
+
+A documentação apresenta como exemplo de Hosted Cluster completamente provisionado:
+
+```text
+PROGRESS      Completed
+AVAILABLE     True
+PROGRESSING   False
+```
+
+Para nosso laboratório, utilizaremos critérios adicionais de aceitação operacional.
+
+### 26.1. No Management Cluster
+
+```bash
+oc --kubeconfig="$MGMT_KUBECONFIG" \
+  get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc --kubeconfig="$MGMT_KUBECONFIG" \
+  get nodepool \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc --kubeconfig="$MGMT_KUBECONFIG" \
+  get hostedcontrolplanes -A
+```
+
+### 26.2. No Hosted Cluster
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get nodes
+```
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get clusteroperators
+```
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get clusterversion
+```
+
+### 26.3. Matriz de aceitação
+
+| Componente | Estado esperado |
+|---|---|
+| HostedCluster | `Completed` |
+| HostedCluster Available | `True` |
+| HostedCluster Progressing | `False` |
+| HostedControlPlane | Disponível |
+| NodePool | 3 réplicas desejadas atendidas |
+| Workers virtuais | 3 VMs operacionais |
+| VMI | Running |
+| PVCs necessários | Bound |
+| API do Hosted Cluster | Acessível |
+| Nodes | 3 Ready |
+| Versão | 4.22.z selecionada |
+| ClusterOperators | Estabilizados e saudáveis |
+| Ingress | Disponível |
+| DNS | Resolvendo corretamente |
+| Política de disponibilidade | Confirmada |
+| Placement | Conferido nos servidores elegíveis |
+
+A homologação funcional completa, incluindo aplicações, storage e publicação de serviços, será realizada na Aula 10.
+
+---
+
+## 27. Troubleshooting inicial do provisionamento
+
+Nesta etapa, precisamos identificar rapidamente em qual camada uma falha está ocorrendo.
+
+### 27.1. HostedCluster não foi criado
+
+Verificar:
+
+```bash
+oc whoami
+```
+
+```bash
+oc get namespace "$HC_NAMESPACE"
+```
+
+```bash
+oc auth can-i create hostedclusters.hypershift.openshift.io \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+hcp version
+```
+
+```bash
+hcp create cluster kubevirt --help
+```
+
+Possíveis causas:
+
+- Erro de autenticação.
+- Permissões insuficientes.
+- Parâmetros inválidos.
+- Nome duplicado.
+- Namespace incorreto.
+- CLI incompatível.
+- Release Image incorreta.
+
+### 27.2. HostedCluster existe, mas HostedControlPlane não aparece
+
+Consultar:
+
+```bash
+oc describe hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc get events \
+  -n "$HC_NAMESPACE" \
+  --sort-by=.lastTimestamp
+```
+
+```bash
+oc get pods -n hypershift
+```
+
+```bash
+oc get deployments -n hypershift
+```
+
+Identificar o Deployment do HyperShift Operator e consultar seus logs.
+
+```bash
+oc logs \
+  -n hypershift \
+  deployment/<deployment-do-hypershift-operator> \
+  --since=30m
+```
+
+Concentre a investigação inicialmente na reconciliação do HostedCluster.
+
+### 27.3. Control plane não inicializa
+
+Verificar:
+
+```bash
+oc get pods -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc get pvc -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc get services -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc get events \
+  -n "$HCP_NAMESPACE" \
+  --sort-by=.lastTimestamp
+```
+
+Possíveis causas:
+
+- PVCs pendentes.
+- Problemas de acesso às imagens.
+- Falta de CPU ou memória.
+- Restrições de scheduling.
+- Indisponibilidade de endpoints.
+- Falhas nos componentes do control plane.
+
+### 27.4. NodePool existe, mas nenhuma VM é criada
+
+Consultar:
+
+```bash
+oc describe nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc get vm -A
+```
+
+```bash
+oc get datavolumes -A
+```
+
+```bash
+oc get pvc -A | grep "$HC_NAME"
+```
+
+```bash
+oc get nodes \
+  -l "$HC_VM_NODE_SELECTOR"
+```
+
+Investigar:
+
+- Réplicas desejadas.
+- Condições do NodePool.
+- Disponibilidade da infraestrutura KubeVirt.
+- StorageClass.
+- Disco raiz.
+- Dependências de provisionamento.
+- Disponibilidade de nodes elegíveis.
+
+### 27.5. VM criada, mas não inicia
+
+Verificar:
+
+```bash
+oc get vm,vmi \
+  -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc describe vm <nome-da-vm> \
+  -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc describe vmi <nome-da-vmi> \
+  -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc get events \
+  -n "$HCP_NAMESPACE" \
+  --sort-by=.lastTimestamp
+```
+
+Investigar:
+
+- Capacidade computacional.
+- Afinidade e seletores.
+- Taints e tolerations.
+- Disponibilidade dos discos.
+- Falhas de scheduling.
+- Disponibilidade do KubeVirt.
+
+### 27.6. VM Running, mas worker não aparece
+
+Nesse cenário, precisamos avançar da camada de virtualização para a inicialização do RHCOS.
+
+Verificar no Hosted Cluster:
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get nodes
+```
+
+No Management Cluster:
+
+```bash
+oc get vmi \
+  -n "$HCP_NAMESPACE" \
+  -o wide
+```
+
+Consultar a console serial da VM, quando disponível:
+
+```bash
+virtctl console <nome-da-vm> \
+  -n "$HCP_NAMESPACE"
+```
+
+Investigar:
+
+- Inicialização do sistema operacional.
+- Obtenção da configuração Ignition.
+- Resolução DNS.
+- Conectividade com a API.
+- Inicialização do kubelet.
+- Registro do worker.
+
+### 27.7. Worker registrado, mas NotReady
+
+Consultar:
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  describe node <nome-do-worker>
+```
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get pods -A -o wide
+```
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get clusteroperators
+```
+
+A investigação passa a envolver principalmente a camada interna do Hosted Cluster e a comunicação com seu control plane.
+
+### 27.8. Resumo do diagnóstico por camada
+
+| Sintoma | Primeira camada a investigar |
+|---|---|
+| Comando `hcp` falha | CLI, autenticação e parâmetros |
+| HostedCluster ausente | API e RBAC |
+| HostedControlPlane ausente | HyperShift Operator |
+| Pods do control plane pendentes | Scheduling e storage |
+| API inacessível | Publicação de serviços e rede |
+| NodePool sem progresso | Reconciliação do NodePool |
+| VM ausente | Provisionamento da infraestrutura |
+| VM não inicia | KubeVirt, CDI e storage |
+| VM Running sem registro | RHCOS, Ignition e conectividade |
+| Worker NotReady | Kubelet, rede e componentes do Hosted Cluster |
+| Aplicações inacessíveis | DNS, Ingress e serviços |
+
+---
+
+## 28. Cuidados operacionais importantes
+
+### 28.1. Não administrar diretamente as VMs como se fossem independentes
+
+Os workers foram solicitados por meio de um NodePool.
+
+Consequentemente, alterações permanentes de capacidade devem ser realizadas na camada responsável pelo estado desejado.
+
+Evite utilizar alterações manuais nos recursos gerados como método normal de administração.
+
+### 28.2. Não executar novamente a criação sem verificar o estado atual
+
+Se houver falha durante o provisionamento, investigue primeiro:
+
+```bash
+oc get hostedclusters -A
+```
+
+```bash
+oc get nodepools -A
+```
+
+```bash
+oc get hostedcontrolplanes -A
+```
+
+```bash
+oc get vm -A
+```
+
+```bash
+oc get pvc -A
+```
+
+Uma instalação parcialmente reconciliada pode conter recursos que precisam ser analisados antes de qualquer nova tentativa.
+
+### 28.3. Não remover namespaces para corrigir falhas de instalação
+
+O namespace administrativo e o namespace do Hosted Control Plane podem conter:
+
+- Recursos de gerenciamento.
+- Secrets.
+- PVCs do etcd.
+- Credenciais administrativas.
+- Recursos relacionados às máquinas virtuais.
+
+A remoção indiscriminada desses namespaces pode resultar em perda de dados ou inconsistências.
+
+Procedimentos de remoção deverão respeitar o ciclo de vida suportado pelo HyperShift.
+
+### 28.4. Registrar a configuração utilizada
+
+Recomendo manter um inventário sanitizado contendo:
+
+- Nome do Hosted Cluster.
+- Namespace administrativo.
+- Namespace do Hosted Control Plane.
+- Nome do NodePool.
+- Versão do OpenShift.
+- Release Image e digest.
+- Recursos das VMs.
+- StorageClasses.
+- Estratégias de publicação.
+- Endereços IP.
+- Domínios DNS.
+- Versão do MCE.
+- Data do provisionamento.
+
+Esse inventário facilitará operações de upgrade, troubleshooting e recuperação.
+
+---
+
+## 29. Checklist final da Aula 05
+
+### Preparação
+
+- [ ] Management Cluster saudável.
+- [ ] OpenShift Virtualization operacional.
+- [ ] MCE 2.17 operacional.
+- [ ] HyperShift Operator disponível.
+- [ ] Release Image 4.22 validada.
+- [ ] Pull Secret válido.
+- [ ] Capacidade computacional conferida.
+- [ ] StorageClasses existentes.
+- [ ] MetalLB disponível.
+- [ ] Wildcard Routes habilitadas.
+- [ ] Namespace administrativo validado.
+- [ ] Parâmetros confirmados na CLI instalada.
+
+### Provisionamento
+
+- [ ] Comando `hcp create cluster kubevirt` executado.
+- [ ] HostedCluster criado.
+- [ ] NodePool criado.
+- [ ] HostedControlPlane identificado.
+- [ ] Namespace do control plane identificado.
+- [ ] Pods do control plane inicializados.
+- [ ] Storage do etcd provisionado.
+- [ ] Discos dos workers provisionados.
+- [ ] Três VMs criadas.
+- [ ] Três VMIs em execução.
+- [ ] Estratégias de publicação identificadas.
+- [ ] Política de disponibilidade confirmada.
+
+### Validação inicial
+
+- [ ] Kubeconfig do Hosted Cluster obtido.
+- [ ] API acessível.
+- [ ] Três workers registrados.
+- [ ] Três workers Ready.
+- [ ] ClusterVersion correspondente à release escolhida.
+- [ ] ClusterOperators estabilizados.
+- [ ] Ingress disponível.
+- [ ] HostedCluster com progresso `Completed`.
+- [ ] Distribuição física das VMs conferida.
+
+---
+
+## 30. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+1. Qual é a responsabilidade da CLI `hcp` durante o provisionamento?
+
+2. Qual é a diferença entre o HostedCluster, o HostedControlPlane e o NodePool?
+
+3. O que acontece quando criamos um Hosted Cluster sem especificar a quantidade de réplicas do NodePool?
+
+4. Como selecionar StorageClasses diferentes para etcd e discos dos workers?
+
+5. Como restringir a execução das VMs a determinados servidores físicos?
+
+6. Por que o `--vm-node-selector` não garante distribuição entre racks?
+
+7. Qual é a diferença entre o namespace administrativo e o namespace do Hosted Control Plane?
+
+8. Como identificar em qual servidor físico um worker virtual está executando?
+
+9. Por que uma VirtualMachineInstance Running pode corresponder a um worker que ainda não está Ready?
+
+10. Como obter o kubeconfig do Hosted Cluster?
+
+11. Como identificar se uma falha pertence ao HyperShift, ao OpenShift Virtualization ou ao Hosted Cluster?
+
+12. Quais evidências indicam que o provisionamento foi concluído com sucesso?
+
+---
+
+## 31. Estado esperado da nossa infraestrutura
+
+Considerando a execução bem-sucedida dos procedimentos desta aula, teremos a seguinte arquitetura.
+
+```mermaid
+flowchart TB
+    ADMIN[Administrador]
+
+    subgraph MGMT[Management Cluster mgmt-01]
+        MAPI[API Management]
+
+        subgraph MANAGEMENT[Gerenciamento]
+            MCE[MCE 2.17]
+            HO[HyperShift Operator]
+            HC[HostedCluster hc-lab-01]
+            NP[NodePool 3 réplicas]
+        end
+
+        subgraph HCP[Hosted Control Plane hc-lab-01]
+            API[API Hosted Cluster]
+            ETCD[etcd]
+            CPO[Control Plane Operator]
+        end
+
+        subgraph VIRT[OpenShift Virtualization 4.22]
+            VM1[Worker VM 01<br/>Ready]
+            VM2[Worker VM 02<br/>Ready]
+            VM3[Worker VM 03<br/>Ready]
+        end
+
+        subgraph NET[Networking]
+            MLB[MetalLB]
+            ING[Ingress Management]
+        end
+
+        MCE --> HO
+        HC --> HO
+        HO --> CPO
+
+        NP --> VIRT
+
+        CPO --> API
+        CPO --> ETCD
+
+        VM1 --> API
+        VM2 --> API
+        VM3 --> API
+
+        MLB -. Conforme publicação .-> API
+
+        ING --> VIRT
+    end
+
+    ADMIN --> MAPI
+    ADMIN --> API
+```
+
+| Componente | Estado esperado após o provisionamento |
+|---|---|
+| Management Cluster | Operacional |
+| OpenShift Virtualization | Operacional |
+| MCE 2.17 | Operacional |
+| HyperShift Operator | Operacional |
+| HostedCluster `hc-lab-01` | Criado |
+| HostedControlPlane | Disponível |
+| NodePool | 3 workers |
+| Máquinas virtuais | 3 Running |
+| Workers OpenShift | 3 Ready |
+| API do Hosted Cluster | Acessível |
+| Kubeconfig | Disponível |
+| Análise declarativa | Próxima aula |
+
+Os comandos apresentados constituem um procedimento de laboratório fundamentado na documentação do OpenShift 4.22. Não foram executados em uma infraestrutura real durante a elaboração desta aula. As opções cuja disponibilidade depende da CLI instalada foram identificadas explicitamente.
+
+---
+
+## 32. Próxima aula
+
+Nesta aula, utilizamos uma abordagem imperativa para solicitar a criação do Hosted Cluster.
+
+Agora precisamos entender exatamente quais recursos representam essa configuração dentro do Management Cluster.
+
+Essa será uma etapa fundamental para sua autonomia operacional, especialmente considerando sua experiência com GitOps e ArgoCD.
+
+Na próxima aula, estudaremos:
+
+- Estrutura completa do recurso HostedCluster.
+- Estrutura completa do recurso NodePool.
+- Relacionamento entre `spec` e `status`.
+- Referências a Secrets.
+- Configuração declarativa da Release Image.
+- Políticas de disponibilidade.
+- Configuração de storage.
+- Configuração declarativa das VMs KubeVirt.
+- Estratégias de publicação dos serviços.
+- Identificação dos recursos administrados pelos Operators.
+- Preparação dos manifests para GitOps.
+- Cuidados com campos gerados automaticamente e credenciais.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Container Platform 4.22 — Provisionamento de Hosted Clusters
+
+1. [Creating a hosted cluster with the KubeVirt platform by using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli)  
+   Procedimento principal de criação com a CLI `hcp`, parâmetros de configuração, NodePool inicial, organização dos namespaces, tempo típico de provisionamento e validação do HostedCluster.
+
+2. [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)  
+   Pré-requisitos de virtualização, storage, rede, permissões administrativas, Pull Secret e identificação dos Hosted Clusters.
+
+3. [Deploying hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro)  
+   Visão geral da implantação de Hosted Control Planes com workers baseados em máquinas virtuais KubeVirt.
+
+4. [Support matrix for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_support_matrix_3)  
+   Compatibilidade entre Management Cluster, MCE 2.17, HyperShift Operator e versões dos Hosted Clusters.
+
+5. [Versioning for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2)  
+   Versionamento dos componentes, ConfigMap `supported-versions`, HostedCluster e NodePool.
+
+### Red Hat OpenShift Container Platform 4.22 — Storage e scheduling
+
+6. [Configuring KubeVirt VM root volume](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_virt_root_volume)  
+   Configuração dos discos das máquinas virtuais utilizando `--root-volume-storage-class` e `--root-volume-size`.
+
+7. [Storage for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2)  
+   Comportamento padrão de storage, volumes do etcd, discos das VMs e mapeamento do KubeVirt CSI.
+
+8. [Scheduling KubeVirt VMs on a set of nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_sched_vms)  
+   Seleção de servidores físicos elegíveis para execução dos workers virtuais pelo parâmetro `--vm-node-selector`.
+
+### Red Hat OpenShift Container Platform 4.22 — Networking e disponibilidade
+
+9. [Configuring MetalLB](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_metallb)  
+   Preparação da infraestrutura de Load Balancing para Hosted Clusters KubeVirt.
+
+10. [Configuring the default ingress and DNS for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_ingress_dns)  
+    Comportamento padrão de DNS, Ingress, Wildcard Routes e restrição de HTTPS.
+
+11. [Using an additional network as default](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-hcp_virt_addl_network_deploying_hosted_control_planes_on_openshift_virtualization)  
+    Configuração de redes adicionais e desabilitação opcional da Pod Network padrão.
+
+12. [High availability and disaster recovery for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-high_availability_for_hosted_control_planes_about)  
+    Alta disponibilidade, recuperação e resiliência dos Hosted Control Planes.
+
+13. [Creating a hosted cluster by using the CLI — Bare Metal](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_bm_hc_2)  
+    Referência complementar sobre políticas de disponibilidade, namespace e chave SSH na plataforma com agentes. Os parâmetros específicos dessa plataforma dependem de confirmação para utilização com KubeVirt.
+
+### Red Hat OpenShift Container Platform 4.22 — Administração e acesso
+
+14. [Manage hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_manage_virt_con_2)  
+    Administração posterior ao provisionamento, acesso, storage e gerenciamento dos recursos de virtualização.
+
+15. [Accessing the hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_access_2)  
+    Obtenção das credenciais administrativas, localização dos Secrets e geração do kubeconfig utilizando `hcp create kubeconfig`.
+
+16. [Installing the hosted control planes command-line interface from the terminal](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_cli_terminal)  
+    Instalação e validação da CLI `hcp` disponibilizada pelo Management Cluster.
+
+---
+
