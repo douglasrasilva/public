@@ -14793,3 +14793,2496 @@ Estudaremos:
 
 ---
 
+<a name="aula-07"></a>
+
+## Aula 07 — NMState, bridges, VLANs e preparação das redes físicas
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**  
+**Versões de referência — OpenShift Virtualization 4.22 e OpenShift Container Platform 4.22**
+
+---
+
+## 1. Objetivo da aula
+
+Na aula anterior, estudamos como uma máquina virtual se conecta à rede padrão de Pods do OpenShift e como podemos disponibilizar interfaces adicionais utilizando Multus e NetworkAttachmentDefinitions (NADs).
+
+Entretanto, para disponibilizar uma rede física às máquinas virtuais, precisamos preparar os servidores bare metal que executarão essas VMs.
+
+Nesta aula, vamos estudar como realizar essa configuração de maneira declarativa, utilizando o Kubernetes NMState Operator.
+
+Ao final, você deverá ser capaz de:
+
+- Instalar e validar o Kubernetes NMState Operator.
+- Compreender as responsabilidades de NNS, NNCP e NNCE.
+- Consultar a configuração de rede dos servidores físicos.
+- Criar bonds adicionais para virtualização.
+- Configurar Linux bridges.
+- Disponibilizar VLANs para máquinas virtuais.
+- Criar NetworkAttachmentDefinitions.
+- Preparar os servidores para receber workers KubeVirt de Hosted Clusters.
+- Validar a infraestrutura para Live Migration.
+- Diagnosticar e reverter configurações incorretas de rede.
+
+Nosso laboratório utilizará interfaces físicas dedicadas à virtualização, preservando a infraestrutura de gerenciamento configurada durante a instalação IPI Bare Metal da Fase 2.
+
+> **Atenção:** alterações de rede em servidores físicos podem provocar perda de comunicação com a API do Management Cluster e indisponibilidade simultânea de diversos Hosted Clusters. Os procedimentos devem ser executados inicialmente em um servidor piloto.
+
+---
+
+## 2. Arquitetura física do nosso laboratório
+
+Vamos recuperar a infraestrutura planejada nas fases anteriores.
+
+### 2.1. Management Cluster
+
+| Função | Quantidade | Identificação |
+|---|---:|---|
+| Control Plane | 3 | master-0 a master-2 |
+| Infraestrutura | 3 | infra-0 a infra-2 |
+| Virtualização | 6 | worker-0 a worker-5 |
+
+Os seis servidores destinados à virtualização estão distribuídos entre três racks.
+
+| Servidor | Rack | IP de gerenciamento |
+|---|---|---|
+| worker-0 | rack-a | 192.168.10.31 |
+| worker-1 | rack-a | 192.168.10.32 |
+| worker-2 | rack-b | 192.168.10.33 |
+| worker-3 | rack-b | 192.168.10.34 |
+| worker-4 | rack-c | 192.168.10.35 |
+| worker-5 | rack-c | 192.168.10.36 |
+
+### 2.2. Interfaces físicas
+
+Para esta aula, acrescentaremos como premissa de laboratório duas interfaces físicas dedicadas às redes adicionais das VMs.
+
+| Interface | Finalidade | Associação |
+|---|---|---|
+| `eno1` | Rede de gerenciamento | bond0 |
+| `eno2` | Rede de gerenciamento | bond0 |
+| `eno3` | Rede de virtualização | bond1 |
+| `eno4` | Rede de virtualização | bond1 |
+| `bond0` | Conectividade principal do OpenShift | Configurado durante a instalação |
+| `bond1` | Transporte das VLANs das VMs | Configurado pelo NMState |
+| `br1` | Linux bridge para virtualização | Associada ao bond1 |
+
+Os nomes das interfaces devem ser substituídos pelos nomes efetivamente encontrados nos servidores.
+
+### 2.3. VLANs utilizadas
+
+| VLAN | Rede | Finalidade |
+|---|---|---|
+| 10 | 192.168.10.0/24 | Management Cluster |
+| 100 | 192.168.100.0/24 | BMC e iDRAC |
+| 120 | 192.168.120.0/24 | Rede corporativa adicional |
+| 130 | 192.168.130.0/24 | Rede adicional de serviços |
+
+As VLANs 120 e 130 são exemplos de redes que poderão ser disponibilizadas às máquinas virtuais.
+
+Não existe uma exigência de criar essas VLANs para utilizar Hosted Control Planes. Conforme estudamos na aula anterior, os workers KubeVirt podem utilizar inicialmente apenas a Pod Network.
+
+---
+
+## 3. Arquitetura de rede que implementaremos
+
+O objetivo será disponibilizar uma infraestrutura de camada 2 compartilhada pelos servidores de virtualização.
+
+```mermaid
+flowchart TB
+    subgraph SWITCHES["Infraestrutura física"]
+        SWA["Switch A"]
+        SWB["Switch B"]
+    end
+
+    subgraph NODE["Servidor físico worker-0"]
+
+        E1["eno1"]
+        E2["eno2"]
+        E3["eno3"]
+        E4["eno4"]
+
+        B0["bond0<br/>Gerenciamento"]
+        B1["bond1<br/>Virtualização"]
+
+        BR["Linux bridge br1"]
+
+        OVS["OVN / OVS<br/>Management Cluster"]
+
+        E1 --- B0
+        E2 --- B0
+
+        E3 --- B1
+        E4 --- B1
+
+        B0 --- OVS
+        B1 --- BR
+
+        subgraph VM["Worker virtual KubeVirt"]
+            NIC1["Interface principal"]
+            NIC2["Interface adicional"]
+        end
+
+        OVS --- NIC1
+        BR --- NIC2
+    end
+
+    SWA --- E1
+    SWB --- E2
+    SWA --- E3
+    SWB --- E4
+
+    style B0 fill:#dbeafe,stroke:#2563eb,color:#000
+    style B1 fill:#dcfce7,stroke:#16a34a,color:#000
+    style BR fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+A arquitetura possui dois caminhos principais de comunicação.
+
+### Caminho 1 — Rede principal do Management Cluster
+
+```text
+eno1 + eno2
+     │
+   bond0
+     │
+  OVN / OVS
+     │
+ Pod Network
+```
+
+Essa infraestrutura já existe e será preservada.
+
+### Caminho 2 — Redes adicionais das máquinas virtuais
+
+```text
+eno3 + eno4
+     │
+   bond1
+     │
+    br1
+     │
+ Multus / Bridge CNI
+     │
+ Interface adicional da VM
+```
+
+A separação física proposta reduz o risco de uma alteração nas redes secundárias interromper a comunicação principal do Management Cluster.
+
+Essa é uma decisão de arquitetura para nosso laboratório, e não uma exigência universal do OpenShift Virtualization.
+
+---
+
+## 4. Kubernetes NMState Operator
+
+O Kubernetes NMState Operator disponibiliza uma API declarativa para administrar a configuração de rede dos nodes do OpenShift.
+
+Entre as configurações que podem ser administradas estão:
+
+- Interfaces Ethernet.
+- Endereçamento IP.
+- Bonds.
+- Linux bridges.
+- VLANs.
+- MTU.
+- Rotas estáticas.
+- Configurações DNS.
+- Estado administrativo das interfaces.
+
+O operador permite aplicar uma configuração desejada a um conjunto de servidores selecionados por labels.
+
+### 4.1. Diferença em relação à configuração durante a instalação
+
+Durante a Fase 2, utilizamos configurações de rede associadas ao processo de instalação do OpenShift Bare Metal.
+
+Agora estamos trabalhando com um cluster já instalado.
+
+| Momento | Mecanismo |
+|---|---|
+| Instalação IPI Bare Metal | Configuração de rede fornecida ao instalador |
+| Provisionamento inicial dos servidores | Configurações utilizadas durante o deployment |
+| Alterações pós-instalação | Kubernetes NMState Operator |
+| Consulta do estado atual | NodeNetworkState |
+| Aplicação de novos estados | NodeNetworkConfigurationPolicy |
+| Verificação do resultado | NodeNetworkConfigurationEnactment |
+
+### 4.2. Arquitetura do NMState
+
+```mermaid
+flowchart TB
+    ADM["Administrador / GitOps"]
+
+    API["OpenShift API"]
+
+    NNCP["NodeNetworkConfigurationPolicy"]
+
+    OP["Kubernetes NMState Operator"]
+
+    DS["NMState State Controller<br/>DaemonSet"]
+
+    ADM --> NNCP
+    NNCP --> API
+
+    OP --> DS
+    API --> DS
+
+    subgraph N1["worker-0"]
+        H1["NMState Handler"]
+        NET1["Configuração de rede local"]
+        H1 --> NET1
+    end
+
+    subgraph N2["worker-1"]
+        H2["NMState Handler"]
+        NET2["Configuração de rede local"]
+        H2 --> NET2
+    end
+
+    DS --> H1
+    DS --> H2
+
+    H1 --> NNS1["NodeNetworkState"]
+    H2 --> NNS2["NodeNetworkState"]
+
+    H1 --> NNCE1["NNCE worker-0"]
+    H2 --> NNCE2["NNCE worker-1"]
+
+    NNS1 --> API
+    NNS2 --> API
+    NNCE1 --> API
+    NNCE2 --> API
+```
+
+O DaemonSet permite que a configuração e o estado de rede sejam administrados individualmente em cada servidor.
+
+O administrador interage com a API do OpenShift, enquanto os componentes locais executam as operações necessárias nos nodes.
+
+---
+
+## 5. NNS, NNCP e NNCE
+
+Esses são os três recursos fundamentais para administrar a rede física utilizando NMState.
+
+| Recurso | Abreviação | Responsabilidade |
+|---|---|---|
+| NodeNetworkState | NNS | Informar a configuração atual do node |
+| NodeNetworkConfigurationPolicy | NNCP | Declarar a configuração desejada |
+| NodeNetworkConfigurationEnactment | NNCE | Informar o resultado da aplicação da política em cada node |
+
+Uma forma simples de memorizar é:
+
+| Pergunta | Recurso |
+|---|---|
+| Como está a rede atualmente? | NNS |
+| Como quero que a rede fique? | NNCP |
+| A configuração foi aplicada corretamente? | NNCE |
+
+### 5.1. Relação entre os recursos
+
+```mermaid
+flowchart LR
+    NNS1["NNS<br/>Estado atual"]
+
+    NNCP["NNCP<br/>Estado desejado"]
+
+    APPLY["Aplicação da configuração"]
+
+    NNCE["NNCE<br/>Resultado por servidor"]
+
+    NNS2["NNS<br/>Novo estado observado"]
+
+    NNS1 --> APPLY
+    NNCP --> APPLY
+    APPLY --> NNCE
+    APPLY --> NNS2
+
+    style NNCP fill:#dbeafe,stroke:#2563eb,color:#000
+    style NNCE fill:#fef3c7,stroke:#d97706,color:#000
+    style NNS2 fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+### 5.2. Escopo dos recursos
+
+| Característica | NNS | NNCP | NNCE |
+|---|---|---|---|
+| Escopo de cluster | Sim | Sim | Sim |
+| Criado diretamente pelo administrador | Não | Sim | Não |
+| Representa configuração desejada | Não | Sim | Não |
+| Representa estado observado | Sim | Indiretamente | Resultado da execução |
+| Pode ser utilizado para troubleshooting | Sim | Sim | Sim |
+| Deve ser editado para alterar a rede | Não | Sim | Não |
+
+O NNCE é um recurso de leitura que contém o resultado da execução da política para determinado servidor.
+
+Isso permite identificar uma falha restrita a um node mesmo quando utilizamos uma única política para vários servidores.
+
+---
+
+## 6. Instalação do Kubernetes NMState Operator
+
+O OpenShift Virtualization exige que o Kubernetes NMState Operator esteja instalado para utilizar o procedimento documentado de configuração de Linux bridges por NNCP.
+
+Primeiro verifique se ele já está presente.
+
+```bash
+oc get csv -A | grep nmstate
+```
+
+```bash
+oc get nmstate
+```
+
+Caso esteja instalado e operacional, não é necessário repetir a instalação.
+
+### 6.1. Instalação pelo console
+
+No console do Management Cluster:
+
+1. Acesse **Ecosystem → Software Catalog**.
+2. Pesquise por `nmstate`.
+3. Selecione **Kubernetes NMState Operator**.
+4. Clique em **Install**.
+5. Aguarde a conclusão da instalação.
+6. Acesse **View Operator**.
+7. Em **Provided APIs**, selecione **Create Instance**.
+8. Utilize o nome `nmstate`.
+9. Aceite as configurações padrão.
+10. Clique em **Create**.
+
+A documentação informa que a instância deve utilizar o nome `nmstate` e que existe uma única instância para todo o cluster.
+
+### 6.2. Instalação pela CLI
+
+Como você já possui experiência com OLM, concentraremos o procedimento nos recursos necessários.
+
+#### Criar o namespace
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: openshift-nmstate
+```
+
+#### Criar o OperatorGroup
+
+```yaml
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: openshift-nmstate
+  namespace: openshift-nmstate
+spec:
+  targetNamespaces:
+    - openshift-nmstate
+```
+
+#### Criar a Subscription
+
+```yaml
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: kubernetes-nmstate-operator
+  namespace: openshift-nmstate
+
+spec:
+  channel: stable
+  installPlanApproval: Automatic
+  name: kubernetes-nmstate-operator
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+```
+
+Os recursos podem ser armazenados em um único manifesto, separados por `---`.
+
+```bash
+oc apply -f nmstate-operator.yaml
+```
+
+Valide a instalação:
+
+```bash
+oc get csv -n openshift-nmstate \
+  -o custom-columns=NAME:.metadata.name,PHASE:.status.phase
+```
+
+Resultado esperado:
+
+```text
+NAME                                  PHASE
+kubernetes-nmstate-operator.vX.Y.Z     Succeeded
+```
+
+#### Criar a instância NMState
+
+```yaml
+apiVersion: nmstate.io/v1
+kind: NMState
+metadata:
+  name: nmstate
+```
+
+```bash
+oc apply -f nmstate-instance.yaml
+```
+
+Aguarde a condição de disponibilidade:
+
+```bash
+oc wait \
+  --for=condition=Available \
+  nmstate/nmstate \
+  --timeout=600s
+```
+
+### 6.3. Validação pós-instalação
+
+```bash
+oc get nmstate
+```
+
+```bash
+oc get pods -n openshift-nmstate -o wide
+```
+
+```bash
+oc get daemonset -n openshift-nmstate
+```
+
+```bash
+oc get nns
+```
+
+O resultado esperado é encontrar os componentes operacionais e um recurso NodeNetworkState correspondente a cada node.
+
+Em um ambiente disconnected, também deve ser considerada a configuração das verificações de conectividade DNS do NMState. A documentação 4.22 permite personalizar o hostname utilizado nessas verificações por meio do recurso `NMState`.
+
+---
+
+## 7. NodeNetworkState — Consultando a rede física
+
+Antes de realizar qualquer alteração, precisamos identificar exatamente como os servidores estão configurados.
+
+### 7.1. Listando os estados de rede
+
+```bash
+oc get nns
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME
+master-0
+master-1
+master-2
+infra-0
+infra-1
+infra-2
+worker-0
+worker-1
+worker-2
+worker-3
+worker-4
+worker-5
+```
+
+Cada objeto representa o estado de rede observado em um servidor.
+
+### 7.2. Consultando um servidor específico
+
+```bash
+oc get nns worker-0 -o yaml
+```
+
+Os campos mais relevantes estão em:
+
+```yaml
+status:
+  currentState:
+    interfaces:
+    routes:
+    dns-resolver:
+```
+
+O `currentState` é atualizado periodicamente e permite verificar a configuração efetiva do node.
+
+### 7.3. Criando um inventário das interfaces
+
+```bash
+oc get nns worker-0 -o json | jq -r '
+  .status.currentState.interfaces[]
+  | [
+      .name,
+      .type,
+      .state,
+      (.mtu // "-"),
+      (.["mac-address"] // "-")
+    ]
+  | @tsv
+'
+```
+
+Exemplo ilustrativo:
+
+```text
+eno1     ethernet      up       1500   AA:BB:CC:00:00:01
+eno2     ethernet      up       1500   AA:BB:CC:00:00:02
+eno3     ethernet      down     1500   AA:BB:CC:00:00:03
+eno4     ethernet      down     1500   AA:BB:CC:00:00:04
+bond0    bond          up       1500   AA:BB:CC:00:00:01
+br-ex    ovs-interface up       1500   AA:BB:CC:00:00:01
+```
+
+A saída real depende da configuração aplicada durante a instalação.
+
+### 7.4. Examinando o bond existente
+
+```bash
+oc get nns worker-0 -o json | jq '
+  .status.currentState.interfaces[]
+  | select(.name == "bond0")
+'
+```
+
+Procure pela configuração de agregação.
+
+```yaml
+name: bond0
+type: bond
+state: up
+
+link-aggregation:
+  mode: active-backup
+  port:
+    - eno1
+    - eno2
+```
+
+### 7.5. Verificando as rotas existentes
+
+```bash
+oc get nns worker-0 -o json | jq '
+  .status.currentState.routes
+'
+```
+
+Antes de criar qualquer política, identifique:
+
+- Qual interface possui a rota default.
+- Quais interfaces pertencem ao bond de gerenciamento.
+- Quais interfaces estão associadas ao OVS.
+- Quais interfaces estão realmente disponíveis.
+- Qual MTU está configurado.
+- Quais interfaces possuem endereços IP.
+- Se existem VLANs ou bridges previamente configuradas.
+
+Uma interface em estado `down` não deve ser automaticamente considerada livre. Ela pode pertencer a outra configuração ou estar reservada para determinada finalidade.
+
+---
+
+## 8. Planejamento dos bonds
+
+No nosso laboratório, utilizaremos um segundo bond chamado `bond1`.
+
+Ele será composto pelas interfaces `eno3` e `eno4`.
+
+```mermaid
+flowchart TB
+    SWA["Switch A"]
+    SWB["Switch B"]
+
+    E3["eno3"]
+    E4["eno4"]
+
+    BOND["bond1<br/>active-backup"]
+
+    BR["Linux bridge br1"]
+
+    SWA --- E3
+    SWB --- E4
+
+    E3 --- BOND
+    E4 --- BOND
+
+    BOND --- BR
+```
+
+### 8.1. Modos de bonding suportados
+
+A documentação do OpenShift Virtualization 4.22 estabelece suporte aos seguintes modos.
+
+| Modo | Identificação Linux | Característica |
+|---|---:|---|
+| `active-backup` | 1 | Uma interface ativa e outra de contingência |
+| `balance-xor` | 2 | Distribuição de tráfego baseada em política de hash |
+| `802.3ad` | 4 | Agregação dinâmica de links utilizando LACP |
+
+Os demais modos não são suportados para OpenShift Virtualization conforme a documentação específica de NNCP.
+
+### 8.2. Comparação operacional
+
+| Característica | Active-backup | Balance-XOR | 802.3ad |
+|---|---|---|---|
+| Redundância física | Sim | Sim | Sim |
+| Utilização simultânea dos links | Não | Sim | Sim |
+| Agregação configurada no switch | Não exigida pelo modo | Necessária | Necessária |
+| Complexidade | Menor | Maior | Maior |
+| Indicação para nosso primeiro laboratório | Sim | Não inicialmente | Avaliar posteriormente |
+
+Para este laboratório, utilizaremos `active-backup` pela menor complexidade de implantação.
+
+Isso não elimina a necessidade de configurar corretamente as VLANs permitidas nas duas portas dos switches.
+
+### 8.3. Configuração esperada nos switches
+
+Para as interfaces de virtualização:
+
+| Parâmetro | Configuração de laboratório |
+|---|---|
+| Porta conectada à eno3 | Trunk com VLANs 120 e 130 |
+| Porta conectada à eno4 | Trunk com VLANs 120 e 130 |
+| MTU | 1500 |
+| Bond | Active-backup |
+| Agregação LACP | Não utilizada |
+| Conectividade de camada 2 | Disponível nos diferentes racks |
+
+A configuração específica dos switches depende do fabricante e da arquitetura física utilizada. Não utilizaremos comandos de configuração de switches nesta aula.
+
+---
+
+## 9. NodeNetworkConfigurationPolicy — Criando bond e bridge
+
+O recurso `NodeNetworkConfigurationPolicy` representa a configuração desejada para os nodes selecionados.
+
+```yaml
+apiVersion: nmstate.io/v1
+kind: NodeNetworkConfigurationPolicy
+```
+
+Os campos mais importantes são:
+
+| Campo | Finalidade |
+|---|---|
+| `metadata.name` | Identificação da política |
+| `spec.nodeSelector` | Seleção dos servidores |
+| `spec.maxUnavailable` | Limite de paralelismo da aplicação |
+| `spec.desiredState` | Estado desejado da rede |
+| `spec.desiredState.interfaces` | Interfaces que serão configuradas |
+
+### 9.1. Por que criar bond e bridge na mesma política?
+
+A documentação permite configurar múltiplas interfaces em uma única NNCP, inclusive quando uma depende de outra.
+
+Isso é particularmente importante no nosso cenário.
+
+```text
+eno3 + eno4 → bond1 → br1
+```
+
+A criação da bridge depende da disponibilidade do bond.
+
+A documentação alerta que, durante a reinicialização de um node, o NMState Operator não controla necessariamente a ordem de aplicação de políticas independentes.
+
+Por esse motivo, utilizaremos uma única NNCP para criar o bond e a bridge relacionados.
+
+> **Recomendação:** mantenha interfaces interdependentes na mesma política sempre que possível. Isso reduz o risco de uma bridge ser configurada quando sua interface de suporte ainda não está disponível.
+
+### 9.2. Selecionando um servidor piloto
+
+Antes de aplicar a política aos seis servidores, utilizaremos apenas o `worker-0`.
+
+Adicionaremos uma label específica para controlar a implantação.
+
+```bash
+oc label node worker-0 \
+  virt-network=enabled
+```
+
+Confirme:
+
+```bash
+oc get nodes \
+  -l virt-network=enabled \
+  -L topology.kubernetes.io/zone
+```
+
+Resultado esperado:
+
+```text
+NAME       STATUS   ROLES    ZONE
+worker-0   Ready    worker   rack-a
+```
+
+Essa label é uma convenção do nosso laboratório.
+
+A principal vantagem é permitir ampliar o conjunto de nodes gradativamente sem alterar o conteúdo da política.
+
+---
+
+## 10. Criando a NNCP para virtualização
+
+O manifesto abaixo combina os exemplos oficiais de bond e Linux bridge, adaptados à arquitetura proposta.
+
+Ele pressupõe que `eno3` e `eno4` estejam disponíveis e que as VLANs sejam entregues pelas portas físicas em modo trunk.
+
+```yaml
+apiVersion: nmstate.io/v1
+kind: NodeNetworkConfigurationPolicy
+
+metadata:
+  name: virt-bond1-br1
+
+spec:
+  nodeSelector:
+    virt-network: enabled
+
+  maxUnavailable: 1
+
+  desiredState:
+    interfaces:
+
+      - name: bond1
+        description: Bond dedicado às redes de virtualização
+        type: bond
+        state: up
+        mtu: 1500
+
+        ipv4:
+          enabled: false
+
+        ipv6:
+          enabled: false
+
+        link-aggregation:
+          mode: active-backup
+
+          options:
+            miimon: "140"
+
+          port:
+            - eno3
+            - eno4
+
+      - name: br1
+        description: Linux bridge para redes adicionais das VMs
+        type: linux-bridge
+        state: up
+        mtu: 1500
+
+        ipv4:
+          enabled: false
+
+        ipv6:
+          enabled: false
+
+        bridge:
+          options:
+            stp:
+              enabled: false
+
+          port:
+            - name: bond1
+```
+
+### 10.1. Entendendo o nodeSelector
+
+```yaml
+nodeSelector:
+  virt-network: enabled
+```
+
+Somente os nodes que possuem essa label serão selecionados.
+
+> **Cuidado:** quando `nodeSelector` é omitido, a política é aplicada por padrão a todos os nodes do cluster.
+
+Isso poderia incluir control planes e infraestrutura, dependendo da configuração apresentada.
+
+### 10.2. Entendendo o maxUnavailable
+
+```yaml
+maxUnavailable: 1
+```
+
+Determina que essa política será aplicada a um node por vez.
+
+A documentação informa que, por padrão, a configuração pode atingir até 50% dos nodes simultaneamente.
+
+Em nosso laboratório com seis workers, isso poderia representar três servidores sendo configurados em paralelo.
+
+Para alterações de infraestrutura de rede, prefiro iniciar com:
+
+```yaml
+maxUnavailable: 1
+```
+
+Também é importante entender que o controle de paralelismo é independente entre diferentes NNCPs.
+
+Duas políticas simultâneas podem atingir conjuntos diferentes de servidores e aumentar o impacto total da alteração.
+
+### 10.3. Entendendo o bond1
+
+```yaml
+link-aggregation:
+  mode: active-backup
+
+  options:
+    miimon: "140"
+
+  port:
+    - eno3
+    - eno4
+```
+
+O campo `mode` define o algoritmo de bonding.
+
+O parâmetro `miimon` determina o intervalo de monitoramento do estado dos links, em milissegundos.
+
+O valor de 140 ms acompanha o exemplo da documentação oficial. Não representa um requisito obrigatório ou um valor universal de produção.
+
+### 10.4. Por que desabilitar IPv4 e IPv6?
+
+```yaml
+ipv4:
+  enabled: false
+
+ipv6:
+  enabled: false
+```
+
+Nesse desenho, o `bond1` e a `br1` possuem finalidade de transporte de camada 2.
+
+O servidor físico não precisa receber um endereço na VLAN 120 ou 130 para disponibilizar essas redes às máquinas virtuais.
+
+Os endereços IP serão utilizados pelas interfaces dos sistemas operacionais convidados.
+
+Essa escolha também evita introduzir desnecessariamente novos endereços e rotas no servidor de gerenciamento.
+
+### 10.5. Entendendo a Linux bridge
+
+```yaml
+bridge:
+  options:
+    stp:
+      enabled: false
+
+  port:
+    - name: bond1
+```
+
+O `bond1` passa a ser uma porta da Linux bridge `br1`.
+
+A desativação do STP acompanha o exemplo oficial de configuração de uma Linux bridge. Em produção, a decisão deve estar alinhada à topologia física e às medidas de prevenção de loops da infraestrutura.
+
+A documentação também apresenta nomes reservados que não podem ser utilizados nas configurações NMState, incluindo `br0`, `br-int` e outros nomes utilizados pela infraestrutura do OpenShift.
+
+Por esse motivo, adotamos o nome `br1`.
+
+---
+
+## 11. Aplicando e acompanhando a política
+
+### 11.1. Validação preliminar do manifesto
+
+Antes da aplicação efetiva, podemos solicitar a validação do servidor de API.
+
+```bash
+oc apply \
+  --dry-run=server \
+  -f virt-bond1-br1.yaml
+```
+
+Essa operação ajuda a identificar erros de estrutura e validação da API.
+
+Ela não comprova que as interfaces existem fisicamente ou que a conectividade será preservada.
+
+### 11.2. Aplicação
+
+```bash
+oc apply -f virt-bond1-br1.yaml
+```
+
+Resultado esperado:
+
+```text
+nodenetworkconfigurationpolicy.nmstate.io/virt-bond1-br1 created
+```
+
+### 11.3. Acompanhando o estado geral
+
+```bash
+oc get nncp -w
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME              STATUS
+virt-bond1-br1    Progressing
+virt-bond1-br1    Available
+```
+
+Para consultar os detalhes:
+
+```bash
+oc get nncp virt-bond1-br1 -o yaml
+```
+
+Ou:
+
+```bash
+oc describe nncp virt-bond1-br1
+```
+
+### 11.4. Acompanhando os resultados individuais
+
+```bash
+oc get nnce
+```
+
+Para localizar o resultado do servidor piloto:
+
+```bash
+oc get nnce worker-0.virt-bond1-br1 -o yaml
+```
+
+O padrão de identificação utilizado é:
+
+```text
+<nome-do-node>.<nome-da-politica>
+```
+
+O resultado individual deve ser examinado antes de ampliar a aplicação para os demais servidores.
+
+---
+
+## 12. NodeNetworkConfigurationEnactment — NNCE
+
+O NNCE é particularmente útil quando a mesma política é aplicada em diversos servidores.
+
+Considere a seguinte situação hipotética.
+
+```bash
+oc get nncp
+```
+
+```text
+NAME              STATUS
+virt-bond1-br1    FailedToConfigure
+```
+
+A consulta da NNCP indica que existe um problema, mas ainda não sabemos quantos nodes foram afetados.
+
+Agora consultamos os NNCEs.
+
+```bash
+oc get nnce
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME                            STATUS
+worker-0.virt-bond1-br1         Available
+worker-1.virt-bond1-br1         Available
+worker-2.virt-bond1-br1         FailedToConfigure
+worker-3.virt-bond1-br1         Available
+worker-4.virt-bond1-br1         Available
+worker-5.virt-bond1-br1         Available
+```
+
+A investigação passa a ser direcionada ao `worker-2`.
+
+```bash
+oc get nnce worker-2.virt-bond1-br1 -o yaml
+```
+
+Para consultar as condições:
+
+```bash
+oc get nnce worker-2.virt-bond1-br1 \
+  -o json | jq '.status.conditions'
+```
+
+A documentação informa que o NNCE pode apresentar um traceback quando ocorre uma falha na aplicação da configuração.
+
+### 12.1. Interpretação operacional
+
+| Resultado | Hipótese inicial |
+|---|---|
+| Todos os servidores falham | Erro comum no manifesto |
+| Apenas um servidor falha | Diferença de hardware ou configuração local |
+| Apenas um rack apresenta problemas | Investigar infraestrutura comum ao rack |
+| Política aplicada, mas VM sem conectividade | Investigar bridge, Multus, VLAN e rede física |
+| Política permanece em progresso | Investigar aplicação local e dependências |
+
+Um dos primeiros passos será comparar o NNS do servidor com falha com o NNS de um servidor saudável.
+
+```bash
+oc get nns worker-0 -o yaml
+```
+
+```bash
+oc get nns worker-2 -o yaml
+```
+
+Uma diferença simples no nome da interface pode explicar o problema.
+
+Por exemplo:
+
+| Servidor | Interface 1 | Interface 2 |
+|---|---|---|
+| worker-0 | eno3 | eno4 |
+| worker-2 | ens3f0 | ens3f1 |
+
+Nesse caso, a mesma NNCP não pode ser aplicada indiscriminadamente aos dois modelos de hardware utilizando nomes fixos.
+
+A solução de projeto pode envolver políticas diferentes e labels que identifiquem grupos de servidores com configurações físicas equivalentes.
+
+---
+
+## 13. Validando o bond e a bridge no servidor físico
+
+Após a aplicação da política, precisamos confirmar a configuração efetiva.
+
+### 13.1. Verificação utilizando NNS
+
+```bash
+oc get nns worker-0 -o json | jq '
+  .status.currentState.interfaces[]
+  | select(
+      .name == "bond1"
+      or .name == "br1"
+      or .name == "eno3"
+      or .name == "eno4"
+    )
+'
+```
+
+Procure confirmar:
+
+- Existência do `bond1`.
+- Existência da `br1`.
+- Estado administrativo `up`.
+- Associação das interfaces físicas ao bond.
+- Associação do bond à bridge.
+- MTU configurado.
+- Ausência de endereços IP inesperados.
+
+### 13.2. Verificação diretamente no servidor
+
+Utilizando o mecanismo de debug:
+
+```bash
+oc debug node/worker-0
+```
+
+Dentro da sessão:
+
+```bash
+chroot /host
+```
+
+Consulte as interfaces:
+
+```bash
+ip -br link
+```
+
+Exemplo ilustrativo:
+
+```text
+eno1       UP
+eno2       UP
+eno3       UP
+eno4       UP
+bond0      UP
+bond1      UP
+br1        UP
+```
+
+### 13.3. Inspecionando o bonding
+
+```bash
+cat /proc/net/bonding/bond1
+```
+
+Resultado ilustrativo simplificado:
+
+```text
+Bonding Mode: fault-tolerance (active-backup)
+Currently Active Slave: eno3
+MII Status: up
+MII Polling Interval (ms): 140
+
+Slave Interface: eno3
+MII Status: up
+
+Slave Interface: eno4
+MII Status: up
+```
+
+Verifique especialmente:
+
+| Campo | Resultado esperado |
+|---|---|
+| Bonding Mode | active-backup |
+| Currently Active Slave | eno3 ou eno4 |
+| MII Status do bond | up |
+| MII Status de eno3 | up |
+| MII Status de eno4 | up |
+
+Uma interface ativa não comprova que a redundância está funcionando. O link de contingência também precisa estar disponível e corretamente configurado.
+
+### 13.4. Inspecionando a bridge
+
+```bash
+ip -d link show br1
+```
+
+```bash
+bridge link show
+```
+
+```bash
+bridge vlan show
+```
+
+Essas consultas permitem investigar:
+
+- Configuração da bridge.
+- Interfaces associadas.
+- Participação das portas nas VLANs.
+- Estado dos links.
+
+As configurações relacionadas às portas das VMs também dependem das interfaces que estiverem efetivamente conectadas naquele momento.
+
+---
+
+## 14. VLANs — Duas formas de estruturar a conectividade
+
+Neste momento, já temos uma infraestrutura física semelhante à seguinte.
+
+```text
+eno3 ─┐
+      ├── bond1 ── br1
+eno4 ─┘
+```
+
+Precisamos agora disponibilizar as VLANs às máquinas virtuais.
+
+Existem duas estruturas conceituais que vale a pena distinguir.
+
+### 14.1. Modelo A — Bridge compartilhada e VLAN definida na NAD
+
+```mermaid
+flowchart TB
+    BOND["bond1<br/>Trunk VLAN 120 e 130"]
+
+    BR["Linux bridge br1"]
+
+    NAD1["NAD vlan120"]
+    NAD2["NAD vlan130"]
+
+    VM1["VM A<br/>Rede 192.168.120.0/24"]
+    VM2["VM B<br/>Rede 192.168.130.0/24"]
+
+    BOND --- BR
+
+    BR --- NAD1
+    BR --- NAD2
+
+    NAD1 --- VM1
+    NAD2 --- VM2
+```
+
+Nesse modelo, a Linux bridge é compartilhada e o identificador de VLAN é informado na definição da rede adicional.
+
+A documentação de criação de Linux bridge NAD estabelece que, quando o campo `vlan` é utilizado, não é necessária configuração adicional dessa VLAN na NNCP.
+
+Esse será o modelo adotado no laboratório.
+
+### 14.2. Modelo B — Interface VLAN definida no servidor
+
+O NMState também permite criar interfaces VLAN sobre uma interface física ou bond.
+
+Exemplo conceitual:
+
+```yaml
+- name: bond1.120
+  type: vlan
+  state: up
+
+  vlan:
+    base-iface: bond1
+    id: 120
+```
+
+A arquitetura poderia utilizar interfaces VLAN distintas associadas às respectivas estruturas de rede.
+
+```mermaid
+flowchart TB
+    BOND["bond1"]
+
+    V120["bond1.120"]
+    V130["bond1.130"]
+
+    B120["Bridge dedicada à VLAN 120"]
+    B130["Bridge dedicada à VLAN 130"]
+
+    BOND --> V120
+    BOND --> V130
+
+    V120 --> B120
+    V130 --> B130
+```
+
+Esse trecho demonstra a criação de uma interface VLAN. Ele não representa uma configuração completa alternativa para aplicação simultânea ao nosso laboratório.
+
+> **Cuidado:** não combine automaticamente uma interface VLAN como `bond1.120` com uma NAD que também adiciona a tag VLAN 120. Defina claramente em qual camada a marcação será realizada.
+
+### 14.3. Por que utilizaremos o modelo A?
+
+Para nosso objetivo inicial, ele oferece uma configuração mais simples de administrar.
+
+- Uma estrutura de bond e bridge por servidor.
+- Diferentes VLANs declaradas pelas NADs.
+- Menor quantidade de interfaces lógicas no sistema operacional do node.
+- Possibilidade de disponibilizar novas redes declarativamente.
+
+A equipe de rede continuará responsável por garantir que as VLANs estejam disponíveis nas portas físicas correspondentes.
+
+---
+
+## 15. Criando as NetworkAttachmentDefinitions
+
+Após preparar os servidores físicos, precisamos disponibilizar as redes para as VMs.
+
+O Kubernetes NMState Operator configura as interfaces nos servidores.
+
+O Multus utiliza as NADs para solicitar a associação das interfaces adicionais aos workloads.
+
+### 15.1. NAD para VLAN 120
+
+```yaml
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+
+metadata:
+  name: vlan120
+  namespace: virt-lab
+
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: bridge.network.kubevirt.io/br1
+
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "vlan120",
+      "type": "bridge",
+      "bridge": "br1",
+      "macspoofchk": true,
+      "vlan": 120,
+      "disableContainerInterface": true,
+      "preserveDefaultVlan": false
+    }
+```
+
+### 15.2. NAD para VLAN 130
+
+```yaml
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+
+metadata:
+  name: vlan130
+  namespace: virt-lab
+
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: bridge.network.kubevirt.io/br1
+
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "vlan130",
+      "type": "bridge",
+      "bridge": "br1",
+      "macspoofchk": true,
+      "vlan": 130,
+      "disableContainerInterface": true,
+      "preserveDefaultVlan": false
+    }
+```
+
+As duas NADs utilizam a mesma Linux bridge.
+
+O que diferencia as redes é o identificador da VLAN.
+
+### 15.3. Aplicando os recursos
+
+```bash
+oc apply -f nad-vlan120.yaml
+```
+
+```bash
+oc apply -f nad-vlan130.yaml
+```
+
+Verifique:
+
+```bash
+oc get net-attach-def -n virt-lab
+```
+
+Exemplo esperado:
+
+```text
+NAME      AGE
+vlan120   30s
+vlan130   20s
+```
+
+### 15.4. Validando a configuração CNI
+
+```bash
+oc get net-attach-def vlan120 \
+  -n virt-lab \
+  -o json | jq -r '.spec.config' | jq
+```
+
+Resultado:
+
+```json
+{
+  "cniVersion": "0.3.1",
+  "name": "vlan120",
+  "type": "bridge",
+  "bridge": "br1",
+  "macspoofchk": true,
+  "vlan": 120,
+  "disableContainerInterface": true,
+  "preserveDefaultVlan": false
+}
+```
+
+### 15.5. Pontos importantes da configuração
+
+#### ResourceName
+
+```yaml
+k8s.v1.cni.cncf.io/resourceName: bridge.network.kubevirt.io/br1
+```
+
+Permite relacionar o scheduling das VMs à disponibilidade da bridge indicada.
+
+#### VLAN
+
+```json
+"vlan": 120
+```
+
+Identifica a VLAN associada à conexão.
+
+#### MAC spoof checking
+
+```json
+"macspoofchk": true
+```
+
+Habilita a verificação de endereço MAC.
+
+Essa configuração foi escolhida para o laboratório. A documentação informa que, quando habilitada, limita a saída ao endereço MAC permitido. Avalie a compatibilidade antes de utilizá-la com workloads que necessitem apresentar outros endereços MAC.
+
+#### IPAM
+
+Observe que não configuramos:
+
+```json
+"ipam": {}
+```
+
+A documentação do OpenShift Virtualization 4.22 informa que configurar IPAM na NAD de Linux bridge para VMs não é suportado.
+
+O endereçamento deverá ser fornecido pela infraestrutura correspondente ou configurado no sistema operacional convidado.
+
+---
+
+## 16. Laboratório prático — Conectando uma VM à VLAN 120
+
+Antes de utilizar a rede em um Hosted Cluster, recomendo homologá-la com uma VM convencional.
+
+Isso facilita a identificação de problemas porque ainda não introduzimos as dependências do HyperShift.
+
+### 16.1. Arquitetura esperada
+
+```mermaid
+flowchart TB
+    subgraph NODE["worker-0"]
+        subgraph VM["VM RHEL 9"]
+
+            NIC1["Interface padrão"]
+            NIC2["Interface corporativa"]
+
+        end
+
+        MASQ["Masquerade"]
+        BR["Linux bridge br1"]
+        BOND["bond1"]
+
+        NIC1 --> MASQ
+        NIC2 --> BR
+        BR --> BOND
+    end
+
+    MASQ --> PODNET["Pod Network"]
+    BOND --> VLAN["VLAN 120"]
+    VLAN --> GW["192.168.120.1"]
+```
+
+### 16.2. Configurando a VM
+
+O exemplo abaixo representa um trecho da configuração de uma VM existente.
+
+```yaml
+spec:
+  template:
+    spec:
+
+      domain:
+        devices:
+          interfaces:
+            - name: default
+              masquerade: {}
+
+            - name: corporativa
+              bridge: {}
+
+      networks:
+        - name: default
+          pod: {}
+
+        - name: corporativa
+          multus:
+            networkName: vlan120
+```
+
+Para o primeiro teste, utilize uma VM desligada, com a NAD e a VM no mesmo namespace, evitando introduzir dependências adicionais de hot plug e Live Migration.
+
+Depois de atualizar o manifesto completo da VM:
+
+```bash
+oc apply -f vm-rhel-9.yaml
+```
+
+Inicie a máquina:
+
+```bash
+virtctl start vm-rhel-9 -n virt-lab
+```
+
+### 16.3. Validando a localização da VM
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o wide
+```
+
+Como inicialmente apenas o `worker-0` foi preparado para a rede, confirme que a VM foi agendada em um node compatível.
+
+Se permanecer em `Pending`, investigue os eventos do `virt-launcher` e a disponibilidade do recurso associado à bridge.
+
+### 16.4. Consultando as interfaces da VMI
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '.status.interfaces'
+```
+
+Consulte também o Pod:
+
+```bash
+oc get pods -n virt-lab \
+  -l kubevirt.io=virt-launcher \
+  -o wide
+```
+
+Depois examine os dados reportados pelo Multus:
+
+```bash
+oc get pod <virt-launcher> \
+  -n virt-lab \
+  -o json | jq -r '
+    .metadata.annotations[
+      "k8s.v1.cni.cncf.io/network-status"
+    ]
+  '
+```
+
+### 16.5. Validação dentro do sistema operacional
+
+Acesse o console serial:
+
+```bash
+virtctl console vm-rhel-9 -n virt-lab
+```
+
+Dentro da VM:
+
+```bash
+ip -br address
+```
+
+Exemplo ilustrativo:
+
+```text
+lo        UNKNOWN    127.0.0.1/8
+enp1s0    UP         10.0.2.2/24
+enp2s0    UP         192.168.120.50/24
+```
+
+Consulte as rotas:
+
+```bash
+ip route
+```
+
+Verifique qual interface será utilizada para alcançar o gateway da VLAN.
+
+```bash
+ip route get 192.168.120.1
+```
+
+Teste a conectividade, considerando que o gateway permita ICMP:
+
+```bash
+ping -c 4 192.168.120.1
+```
+
+Além do gateway, teste um serviço real disponível na rede corporativa.
+
+```bash
+curl -I https://servico.example.com
+```
+
+O serviço utilizado deve existir e ser acessível pela infraestrutura do laboratório.
+
+### 16.6. O que precisa ser comprovado
+
+| Verificação | Resultado esperado |
+|---|---|
+| VM inicia | Sim |
+| VMI executa no servidor preparado | Sim |
+| Interface principal existe | Sim |
+| Interface adicional existe | Sim |
+| Endereço da VLAN recebido ou configurado | Sim |
+| Gateway acessível | Conforme política de rede |
+| Serviço corporativo acessível | Sim |
+| Rota principal da VM preservada | Conforme projeto |
+| Rede de gerenciamento do servidor preservada | Sim |
+
+---
+
+## 17. Expandindo a configuração para os demais servidores
+
+Depois de homologar o servidor piloto, podemos ampliar o conjunto de nodes selecionados pela NNCP.
+
+Nossa arquitetura possui três racks. Recomendo validar inicialmente um servidor de cada rack.
+
+### 17.1. Primeira expansão
+
+```bash
+oc label node worker-2 virt-network=enabled
+```
+
+Acompanhe:
+
+```bash
+oc get nncp
+```
+
+```bash
+oc get nnce worker-2.virt-bond1-br1 -o yaml
+```
+
+Depois de validar o `worker-2`, prossiga para o terceiro rack.
+
+```bash
+oc label node worker-4 virt-network=enabled
+```
+
+Teremos inicialmente:
+
+| Rack | Servidor homologado |
+|---|---|
+| rack-a | worker-0 |
+| rack-b | worker-2 |
+| rack-c | worker-4 |
+
+Realize os testes de conectividade em cada localização antes de expandir para os demais servidores.
+
+### 17.2. Segunda expansão
+
+Após a validação dos três racks:
+
+```bash
+oc label node worker-1 virt-network=enabled
+```
+
+```bash
+oc label node worker-3 virt-network=enabled
+```
+
+```bash
+oc label node worker-5 virt-network=enabled
+```
+
+Execute as inclusões sucessivamente, verificando o resultado de cada uma.
+
+### 17.3. Validação consolidada
+
+```bash
+oc get nodes \
+  -l virt-network=enabled \
+  -L topology.kubernetes.io/zone
+```
+
+```bash
+oc get nncp virt-bond1-br1
+```
+
+```bash
+oc get nnce | grep virt-bond1-br1
+```
+
+Também podemos criar um inventário das interfaces por servidor.
+
+```bash
+for NODE in worker-0 worker-1 worker-2 worker-3 worker-4 worker-5
+do
+  echo "===== ${NODE} ====="
+
+  oc get nns "${NODE}" -o json | jq -r '
+    .status.currentState.interfaces[]
+    | select(
+        .name == "bond1"
+        or .name == "br1"
+      )
+    | [
+        .name,
+        .type,
+        .state,
+        .mtu
+      ]
+    | @tsv
+  '
+done
+```
+
+Exemplo esperado:
+
+```text
+===== worker-0 =====
+bond1   bond           up   1500
+br1     linux-bridge   up   1500
+
+===== worker-1 =====
+bond1   bond           up   1500
+br1     linux-bridge   up   1500
+```
+
+Repita a análise para os demais servidores.
+
+> **Importante:** `NNCP Available` e interfaces em estado `up` representam validações da configuração local. A homologação também exige testes de tráfego através da infraestrutura física.
+
+---
+
+## 18. Disponibilizando as redes para os workers KubeVirt de HCP
+
+Depois de homologar a infraestrutura com VMs convencionais, podemos planejá-la para utilização pelos Hosted Clusters.
+
+A documentação do OpenShift 4.22 permite conectar os workers de um NodePool a redes adicionais utilizando NADs.
+
+### 18.1. Arquitetura final
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        HC["HostedCluster hc-prod-01"]
+        NP["NodePool workers"]
+
+        HC --> NP
+
+        subgraph N1["worker-0 — rack-a"]
+            VM1["Worker KubeVirt 01"]
+            BR1["br1"]
+            B1["bond1"]
+
+            VM1 --- BR1
+            BR1 --- B1
+        end
+
+        subgraph N2["worker-2 — rack-b"]
+            VM2["Worker KubeVirt 02"]
+            BR2["br1"]
+            B2["bond1"]
+
+            VM2 --- BR2
+            BR2 --- B2
+        end
+
+        subgraph N3["worker-4 — rack-c"]
+            VM3["Worker KubeVirt 03"]
+            BR3["br1"]
+            B3["bond1"]
+
+            VM3 --- BR3
+            BR3 --- B3
+        end
+
+        NP --> VM1
+        NP --> VM2
+        NP --> VM3
+
+        OVN["Pod Network do Management Cluster"]
+
+        OVN --- VM1
+        OVN --- VM2
+        OVN --- VM3
+    end
+
+    B1 --- VLAN["VLAN 120"]
+    B2 --- VLAN
+    B3 --- VLAN
+
+    VLAN --- LAN["Rede corporativa"]
+```
+
+Nesse modelo, cada worker possui:
+
+- Uma interface principal conectada à Pod Network.
+- Uma interface adicional conectada à VLAN 120.
+
+### 18.2. Preparação das NADs para HCP
+
+As NADs criadas anteriormente pertencem ao namespace de laboratório `virt-lab`.
+
+Para utilizar a infraestrutura em HCP, será necessário disponibilizar as definições nos namespaces apropriados para os workers e referenciá-las conforme o procedimento de criação do Hosted Cluster.
+
+O parâmetro utilizado é:
+
+```bash
+--additional-network name:<namespace>/<nad>
+```
+
+Exemplo conceitual:
+
+```bash
+--additional-network name:infra-hcp/vlan120
+```
+
+O namespace `infra-hcp` é ilustrativo e precisa ser compatibilizado com a implantação efetiva dos recursos de infraestrutura.
+
+### 18.3. Criação de um Hosted Cluster com rede adicional
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-prod-01 \
+  --node-pool-replicas 3 \
+  --pull-secret /caminho/pull-secret.json \
+  --memory 8Gi \
+  --cores 2 \
+  --additional-network name:infra-hcp/vlan120
+```
+
+Para solicitar duas redes adicionais:
+
+```bash
+--additional-network name:infra-hcp/vlan120 \
+--additional-network name:infra-hcp/vlan130
+```
+
+Esses exemplos demonstram os parâmetros de networking e não representam o procedimento completo de implantação.
+
+### 18.4. A interface adicional do worker pode ser utilizada automaticamente pelos Pods?
+
+Precisamos distinguir dois níveis de configuração.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+        NAD1["NAD da infraestrutura"]
+        BR["Linux bridge física"]
+        VM["Worker KubeVirt"]
+
+        NAD1 --> BR
+        BR --> VM
+    end
+
+    subgraph GUEST["Hosted Cluster"]
+        NODE["Node RHCOS"]
+        NETWORK["Configuração de rede do Hosted Cluster"]
+        APP["Pod da aplicação"]
+
+        NODE --> NETWORK
+        NETWORK --> APP
+    end
+
+    VM --> NODE
+```
+
+A associação de uma interface adicional ao worker disponibiliza conectividade ao sistema operacional virtualizado.
+
+A disponibilização dessa rede para os Pods das aplicações envolve configurações adicionais dentro do Hosted Cluster.
+
+O procedimento de conexão de redes adicionais ao NodePool, por si só, não descreve a configuração completa dessas redes para os workloads consumidores.
+
+Portanto, não devemos considerar que uma NAD criada no Management Cluster estará automaticamente disponível na API do Hosted Cluster.
+
+Esse assunto será retomado na Fase 5.
+
+---
+
+## 19. Impactos sobre Live Migration e alta disponibilidade
+
+Nas aulas anteriores, estudamos os requisitos de storage e as características das interfaces de rede.
+
+Agora podemos relacionar essas dependências à distribuição física dos servidores.
+
+### 19.1. Cenário saudável
+
+```mermaid
+flowchart LR
+    subgraph A["Rack A"]
+        VM1["VM em execução"]
+        BR1["br1"]
+        B1["bond1"]
+
+        VM1 --> BR1
+        BR1 --> B1
+    end
+
+    subgraph B["Rack B"]
+        VM2["Destino da VM"]
+        BR2["br1"]
+        B2["bond1"]
+
+        VM2 --> BR2
+        BR2 --> B2
+    end
+
+    VM1 -->|"Live Migration"| VM2
+
+    B1 --> VLAN["VLAN 120"]
+    B2 --> VLAN
+
+    VM1 --> STORAGE["Storage RWX"]
+    VM2 --> STORAGE
+```
+
+Nesse cenário, o servidor de destino possui os recursos necessários para manter a VM conectada.
+
+### 19.2. Cenário de falha parcial
+
+Considere a seguinte situação.
+
+| Servidor | bond1 | br1 | VLAN 120 liberada no switch |
+|---|---|---|---|
+| worker-0 | UP | UP | Sim |
+| worker-1 | UP | UP | Sim |
+| worker-2 | UP | UP | Não |
+| worker-3 | UP | UP | Sim |
+
+O NMState pode ter concluído a configuração local do `worker-2` com sucesso.
+
+Entretanto, a conectividade da VM com a VLAN 120 poderá falhar quando ela executar nesse servidor.
+
+Esse tipo de problema demonstra por que precisamos validar a infraestrutura de rede de ponta a ponta.
+
+### 19.3. Bonding e Live Migration resolvem problemas diferentes
+
+| Evento | Mecanismo de proteção |
+|---|---|
+| Falha de uma interface física | Bonding |
+| Falha de um cabo | Bonding |
+| Falha de um switch, com caminho redundante funcional | Bonding e arquitetura física |
+| Manutenção planejada de um servidor | Live Migration |
+| Falha abrupta de um servidor | Mecanismos de recuperação das VMs e workloads |
+| Falha de uma VLAN em todos os racks | Recuperação da infraestrutura de rede |
+| Falha do backend de storage | Mecanismos de disponibilidade do armazenamento |
+
+A redundância de interfaces também não substitui a distribuição das VMs entre servidores e racks diferentes.
+
+Esses mecanismos são complementares.
+
+---
+
+## 20. Troubleshooting de NMState e redes físicas
+
+### 20.1. Fluxo recomendado
+
+```mermaid
+flowchart TD
+    START["VM sem conectividade na rede adicional"]
+
+    NNCP{"NNCP aplicada?"}
+    NNCE{"NNCE saudável no node?"}
+    BOND{"Bond operacional?"}
+    BR{"Bridge disponível?"}
+    NAD{"NAD correta?"}
+    VMI{"Interface associada à VM?"}
+    IP{"Guest possui endereço IP?"}
+    VLAN{"VLAN disponível no switch?"}
+
+    A["Investigar seletor e manifesto"]
+    B["Examinar traceback e NNS"]
+    C["Investigar NICs, cabos e switches"]
+    D["Investigar configuração da bridge"]
+    E["Verificar configuração CNI"]
+    F["Investigar Multus e virt-launcher"]
+    G["Verificar DHCP e configuração do guest"]
+    H["Investigar trunk e infraestrutura física"]
+    OK["Investigar rotas, MTU e serviços"]
+
+    START --> NNCP
+
+    NNCP -->|Não| A
+    NNCP -->|Sim| NNCE
+
+    NNCE -->|Não| B
+    NNCE -->|Sim| BOND
+
+    BOND -->|Não| C
+    BOND -->|Sim| BR
+
+    BR -->|Não| D
+    BR -->|Sim| NAD
+
+    NAD -->|Não| E
+    NAD -->|Sim| VMI
+
+    VMI -->|Não| F
+    VMI -->|Sim| IP
+
+    IP -->|Não| G
+    IP -->|Sim| VLAN
+
+    VLAN -->|Não| H
+    VLAN -->|Sim| OK
+```
+
+### 20.2. Cenário 1 — NNCP em FailedToConfigure
+
+```bash
+oc get nncp
+```
+
+```bash
+oc get nnce
+```
+
+```bash
+oc get nnce worker-2.virt-bond1-br1 -o yaml
+```
+
+Verifique se os nomes das interfaces utilizados na política correspondem ao inventário físico.
+
+```bash
+oc get nns worker-2 -o json | jq -r '
+  .status.currentState.interfaces[].name
+'
+```
+
+A própria documentação oficial apresenta como exemplo de troubleshooting uma política que referencia uma interface inexistente.
+
+### 20.3. Cenário 2 — Bond operacional com perda de redundância
+
+```bash
+oc debug node/worker-2 -- \
+  chroot /host cat /proc/net/bonding/bond1
+```
+
+Exemplo ilustrativo:
+
+```text
+Currently Active Slave: eno3
+
+Slave Interface: eno3
+MII Status: up
+
+Slave Interface: eno4
+MII Status: down
+```
+
+Nesse cenário, as VMs ainda podem estar acessíveis.
+
+Entretanto, existe uma degradação da capacidade de recuperação diante da próxima falha de link.
+
+Investigue:
+
+- Cabo.
+- Transceiver.
+- Interface física.
+- Porta do switch.
+- Estado administrativo da porta.
+- Configuração de velocidade e negociação.
+
+### 20.4. Cenário 3 — Bridge existe, mas a VM não recebe DHCP
+
+Verifique:
+
+```bash
+oc get net-attach-def vlan120 \
+  -n virt-lab \
+  -o yaml
+```
+
+```bash
+oc debug node/worker-2 -- \
+  chroot /host bridge vlan show
+```
+
+```bash
+oc describe vmi vm-rhel-9 -n virt-lab
+```
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Correlacione os resultados com:
+
+- VLAN definida na NAD.
+- VLAN permitida no trunk.
+- Disponibilidade do servidor DHCP.
+- Configuração da interface dentro da VM.
+- Funcionamento do caminho físico ativo do bond.
+
+### 20.5. Cenário 4 — Comunicação funciona somente em um rack
+
+Considere o resultado dos testes:
+
+| Rack | VLAN 120 | VLAN 130 |
+|---|---|---|
+| rack-a | OK | OK |
+| rack-b | OK | OK |
+| rack-c | Falha | OK |
+
+Esse padrão sugere uma dependência compartilhada pelas portas ou switches do rack-c.
+
+Antes de alterar as NADs de todo o ambiente, compare:
+
+- Configuração das portas físicas.
+- VLANs permitidas nos trunks.
+- Distribuição das VLANs entre switches.
+- Estado das interfaces do bond.
+- Configurações efetivas apresentadas pelos NNS.
+
+Essa abordagem ajuda a evitar alterações globais para solucionar um problema restrito a determinada localização física.
+
+---
+
+## 21. Como reverter uma configuração NMState
+
+Este é um dos pontos mais importantes da aula para administração em produção.
+
+### 21.1. Excluir uma NNCP não desfaz a configuração
+
+Considere o comando:
+
+```bash
+oc delete nncp virt-bond1-br1
+```
+
+A documentação estabelece explicitamente que excluir a política não remove automaticamente as interfaces que foram criadas.
+
+O bond e a bridge podem continuar presentes nos servidores físicos.
+
+Da mesma forma, remover manualmente uma interface administrada por uma política ativa pode resultar em sua recriação posterior.
+
+Portanto, precisamos declarar explicitamente o estado desejado para a remoção.
+
+### 21.2. Utilizando state: absent
+
+O NMState permite solicitar a remoção de uma interface utilizando:
+
+```yaml
+state: absent
+```
+
+Exemplo conceitual para remover a bridge e o bond adicionais do nosso laboratório:
+
+```yaml
+apiVersion: nmstate.io/v1
+kind: NodeNetworkConfigurationPolicy
+
+metadata:
+  name: virt-bond1-br1
+
+spec:
+  nodeSelector:
+    virt-network: enabled
+
+  maxUnavailable: 1
+
+  desiredState:
+    interfaces:
+
+      - name: br1
+        type: linux-bridge
+        state: absent
+
+      - name: bond1
+        type: bond
+        state: absent
+```
+
+Esse exemplo expressa a intenção de remover as duas interfaces virtuais que criamos.
+
+**Ele não representa uma restauração completa da configuração anterior das interfaces físicas.**
+
+A documentação alerta que as interfaces anteriormente subordinadas a bonds e bridges podem permanecer em estado `down` após a remoção.
+
+Caso elas precisem continuar operacionais, é necessário declarar também sua configuração final apropriada na política.
+
+### 21.3. Procedimento recomendado de reversão
+
+Antes de executar essa operação:
+
+1. Identifique todas as VMs que utilizam a bridge.
+2. Retire os consumidores da rede de maneira planejada.
+3. Confirme a configuração original das interfaces físicas.
+4. Prepare o manifesto que representa o estado final desejado.
+5. Preserve o acesso à rede de gerenciamento e ao BMC.
+6. Aplique a alteração inicialmente em um servidor piloto, com uma política cujo escopo esteja devidamente isolado.
+7. Valide NNCP, NNCE e NNS.
+8. Confirme a conectividade física e lógica.
+9. Prossiga gradativamente para os demais servidores.
+
+Somente depois de confirmar que o estado desejado de remoção foi aplicado deve-se avaliar a exclusão da política.
+
+> **Atenção:** remover a label de seleção de um node também não deve ser utilizado como mecanismo de rollback. A remoção da seleção não equivale à declaração explícita de restauração da configuração física.
+
+---
+
+## 22. Cuidados para preservar a conectividade do Management Cluster
+
+Durante a administração de redes físicas, algumas decisões possuem impacto muito maior do que a configuração de uma VM individual.
+
+### 22.1. Evitar alterações desnecessárias na rede principal
+
+No nosso projeto, a infraestrutura de gerenciamento está associada a:
+
+```text
+eno1
+eno2
+bond0
+br-ex
+```
+
+As alterações desta aula foram intencionalmente concentradas em:
+
+```text
+eno3
+eno4
+bond1
+br1
+```
+
+Evite incorporar a interface principal do cluster a uma nova Linux bridge sem um projeto específico e um procedimento compatível com a topologia existente.
+
+### 22.2. Preservar o acesso fora de banda
+
+Antes de alterações em produção, confirme o funcionamento do:
+
+- iDRAC.
+- Console remoto.
+- BMC.
+- Acesso à rede de gerenciamento físico.
+
+Se a conectividade do sistema operacional for perdida, o acesso fora de banda pode ser necessário para identificar e recuperar a configuração.
+
+### 22.3. Não depender exclusivamente do resultado da NNCP
+
+O estado `Available` precisa ser combinado com outros testes.
+
+| Camada | Validação |
+|---|---|
+| NMState | NNCP e NNCE |
+| Sistema operacional | NNS e interfaces |
+| Bond | Estado dos dois links |
+| Linux bridge | Associação das portas |
+| Multus | Associação das redes adicionais |
+| Infraestrutura física | VLANs e switches |
+| VM | Endereçamento e rotas |
+| Aplicação | Comunicação com o serviço de destino |
+
+### 22.4. Manter configurações versionadas
+
+Como você já trabalha com GitOps, considero especialmente interessante manter os seguintes manifests sob controle de versão:
+
+- Instalação do Kubernetes NMState Operator.
+- Instância NMState.
+- NNCPs por perfil de hardware.
+- NetworkAttachmentDefinitions.
+- Configurações de redes adicionais dos NodePools.
+- Manifestos de reversão previamente revisados.
+
+O processo de sincronização das políticas deve respeitar a expansão controlada entre servidores e racks.
+
+Uma sincronização automática mal planejada pode propagar uma configuração incorreta para diversos servidores simultaneamente.
+
+---
+
+## 23. Checklist de homologação da rede física
+
+Antes de considerar a infraestrutura preparada para os Hosted Clusters, recomendo validar os seguintes itens.
+
+### 23.1. NMState
+
+- [ ] Kubernetes NMState Operator instalado.
+- [ ] Instância `nmstate` disponível.
+- [ ] Componentes operacionais em todos os nodes.
+- [ ] NNS disponível para cada servidor.
+- [ ] NNCP aplicada somente aos servidores desejados.
+- [ ] NNCE sem falhas nos servidores selecionados.
+- [ ] Configuração de reversão planejada.
+
+### 23.2. Infraestrutura física
+
+- [ ] Interfaces de gerenciamento identificadas e preservadas.
+- [ ] Interfaces adicionais inventariadas.
+- [ ] Bonds configurados.
+- [ ] Links físicos redundantes operacionais.
+- [ ] VLANs liberadas em ambos os caminhos.
+- [ ] MTU consistente.
+- [ ] Configuração validada em todos os racks.
+- [ ] Acesso ao BMC disponível.
+
+### 23.3. OpenShift Virtualization
+
+- [ ] Linux bridges configuradas.
+- [ ] NADs criadas.
+- [ ] VMs de laboratório conectadas às redes adicionais.
+- [ ] Endereçamento IP funcional.
+- [ ] Rotas validadas.
+- [ ] Comunicação com serviços externos validada.
+- [ ] Conectividade testada em diferentes servidores físicos.
+
+### 23.4. Preparação para HCP
+
+- [ ] Definição da rede principal dos workers.
+- [ ] Necessidade de redes secundárias identificada.
+- [ ] Topologias compatíveis com o suporte do HyperShift.
+- [ ] Namespaces das NADs planejados.
+- [ ] Conectividade necessária aos endpoints do Hosted Control Plane prevista.
+- [ ] Disponibilidade das redes nos destinos de Live Migration.
+- [ ] Testes de migração e manutenção previstos para a Aula 09.
+
+Os exemplos desta aula são destinados ao planejamento e ao laboratório. Não foram executados em uma infraestrutura real. O manifesto combinado de `bond1` e `br1` foi elaborado a partir dos exemplos oficiais e precisa ser validado contra o inventário físico e a configuração dos switches do ambiente.
+
+---
+
+## 24. Comandos essenciais para consulta rápida
+
+### Estado do NMState
+
+```bash
+oc get nmstate
+
+oc get pods -n openshift-nmstate -o wide
+
+oc get daemonset -n openshift-nmstate
+```
+
+### Estado atual da rede
+
+```bash
+oc get nns
+
+oc get nns worker-0 -o yaml
+```
+
+### Políticas
+
+```bash
+oc get nncp
+
+oc describe nncp virt-bond1-br1
+
+oc get nncp virt-bond1-br1 -o yaml
+```
+
+### Resultados individuais
+
+```bash
+oc get nnce
+
+oc get nnce worker-0.virt-bond1-br1 -o yaml
+```
+
+### Bridges e bonds
+
+```bash
+oc debug node/worker-0 -- \
+  chroot /host ip -br link
+```
+
+```bash
+oc debug node/worker-0 -- \
+  chroot /host cat /proc/net/bonding/bond1
+```
+
+```bash
+oc debug node/worker-0 -- \
+  chroot /host bridge link show
+```
+
+```bash
+oc debug node/worker-0 -- \
+  chroot /host bridge vlan show
+```
+
+### Redes adicionais
+
+```bash
+oc get net-attach-def -A
+
+oc get net-attach-def vlan120 -n virt-lab -o yaml
+```
+
+### Máquinas virtuais
+
+```bash
+oc get vmi -A -o wide
+
+oc get pods -A -l kubevirt.io=virt-launcher -o wide
+```
+
+---
+
+## 25. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+- [ ] Qual é a responsabilidade do Kubernetes NMState Operator?
+- [ ] Qual é a diferença entre NNS, NNCP e NNCE?
+- [ ] Como identificar as interfaces físicas disponíveis em um servidor?
+- [ ] Como restringir a aplicação de uma NNCP a determinados nodes?
+- [ ] Qual é o impacto do parâmetro `maxUnavailable`?
+- [ ] Quais modos de bonding são suportados pelo OpenShift Virtualization?
+- [ ] Por que devemos evitar políticas independentes para interfaces interdependentes?
+- [ ] Como criar um bond e uma Linux bridge utilizando uma única NNCP?
+- [ ] Por que a bridge de virtualização pode operar sem endereço IP?
+- [ ] Qual é a diferença entre definir uma VLAN na NNCP e defini-la na NAD?
+- [ ] Como disponibilizar múltiplas VLANs utilizando uma bridge compartilhada?
+- [ ] Como identificar uma falha restrita a um servidor?
+- [ ] Por que uma NNCP aplicada com sucesso não comprova a comunicação externa?
+- [ ] Por que excluir uma NNCP não restaura a rede anterior?
+- [ ] Como preparar as redes adicionais para os workers KubeVirt?
+- [ ] Como validar a disponibilidade da rede em potenciais destinos de Live Migration?
+
+Para o nosso objetivo, não considero necessário aprofundar neste momento configurações avançadas de roteamento baseado em políticas, VRFs, SR-IOV ou administração interna dos componentes do NMState.
+
+O conhecimento desenvolvido nas Aulas 06 e 07 fornece a base necessária para preparar e administrar a conectividade convencional das VMs e iniciar a integração com os Hosted Clusters.
+
+---
+
+## 26. Próxima aula
+
+Na **Aula 08 — Scheduling, CPU, memória e distribuição das máquinas virtuais**, estudaremos como o Management Cluster seleciona os servidores físicos que executarão os workers virtuais.
+
+Esse assunto será especialmente importante porque planejamos hospedar múltiplos Hosted Clusters utilizando os mesmos servidores bare metal.
+
+Precisaremos compreender:
+
+- Como CPU e memória são solicitadas pelas VMs.
+- Relação entre recursos da VM e requests do `virt-launcher`.
+- Overcommit.
+- Recursos computacionais reservados para virtualização.
+- CPU dedicada e compartilhada.
+- Node selectors, affinity e anti-affinity.
+- TopologySpreadConstraints.
+- Distribuição entre servidores e racks.
+- Capacidade necessária para manutenção e Live Migration.
+- Scheduling dos workers KubeVirt administrados por NodePools.
+
+**Pergunta sugerida para continuidade:**
+
+> Vamos continuar a Fase 3, Aula 08. Explique o scheduling e o dimensionamento de CPU e memória das VMs no OpenShift Virtualization 4.22 para hospedar múltiplos Hosted Clusters, incluindo requests do virt-launcher, overhead, overcommit, CPU dedicada, nodeSelector, affinity, anti-affinity, topologySpreadConstraints e distribuição dos workers KubeVirt entre servidores físicos e racks. Utilize exclusivamente o MCP da Red Hat.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Container Platform 4.22 — Kubernetes NMState
+
+1. [NMState Operator](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/plan-telco_core_nmstate_operator)  
+   Responsabilidades do operador e gerenciamento declarativo das configurações de rede dos nodes.
+
+2. [Install the Kubernetes NMState Operator by using the web console](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-k8s_nmstate_installing_the_kubernetes_nmstate_operator)  
+   Instalação pelo console e criação da instância singleton NMState.
+
+3. [Install the Kubernetes NMState Operator by using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-k8s_nmstate_deploying_nmstate_cli)  
+   Namespace, OperatorGroup, Subscription, instância NMState e validação da instalação.
+
+4. [View the network state of a node by using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_viewing_network_state_of_node)  
+   Consulta dos recursos NodeNetworkState e configuração atual das interfaces.
+
+5. [About the NodeNetworkConfigurationPolicy manifest file](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-node_network_configuration_policy_file)  
+   Estrutura das políticas, nomes reservados, ordenação e comportamento durante exclusão.
+
+6. [Create an interface on nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_creating_interface_on_nodes)  
+   Utilização de nodeSelector, aplicação de políticas e controle de paralelismo com maxUnavailable.
+
+7. [Confirm node network policy updates on nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_confirming_policy_updates_on_nodes)  
+   Validação de NNCPs, resultados individuais de NNCEs e diagnóstico de falhas.
+
+8. [Example policy configurations for different interfaces](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_nmstate_example_policy_configurations)  
+   Considerações sobre dependência entre políticas e aplicação de configurações relacionadas.
+
+9. [Example: Bond interface node network configuration policy](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_example_bond_nncp)  
+   Configuração de bonds, modos suportados e requisitos de integração com switches.
+
+10. [Example: Multiple interfaces in the same node network configuration policy](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_example_nmstate_multiple_interfaces)  
+    Configuração de interfaces interdependentes, agregação de links e interfaces VLAN.
+
+11. [Troubleshoot an incorrect node network configuration policy configuration](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_troubleshooting_incorrect_policy_config)  
+    Investigação de políticas incorretas, interfaces inexistentes e falhas individuais de aplicação.
+
+12. [Remove an interface from nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_removing_interface_from_nodes)  
+    Remoção de interfaces utilizando `state: absent` e cuidados com a restauração da conectividade.
+
+### Red Hat OpenShift Virtualization 4.22
+
+13. [Connect a VM to the physical network with a Linux bridge](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_connect_vms_to_linux_bridge_network)  
+    Integração entre configuração física dos nodes, Linux bridges, NADs e máquinas virtuais.
+
+14. [Create a Linux bridge node network configuration policy](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_creating_linux_bridge_nncp_2)  
+    Criação de Linux bridge por NNCP, associação de portas e configuração de endereçamento.
+
+15. [Create a Linux bridge NAD with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_creating_linux_bridge_nad_cli)  
+    Configuração de VLANs, resourceName, MAC spoof checking, seleção de nodes e restrições de IPAM.
+
+16. [Hot plug a secondary network interface with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_hot_plugging_bridge_network_interface_cli)  
+    Associação de interfaces adicionais a máquinas virtuais e relação com Live Migration.
+
+### Red Hat OpenShift Container Platform 4.22 — Hosted Control Planes
+
+17. [Adding multiple networks to a node pool](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_add_networks)  
+    Disponibilização de NADs para workers KubeVirt, argumento `--additional-network` e topologias de rede suportadas.
+
+18. [Using an additional network as default](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-hcp_virt_addl_network_deploying_hosted_control_planes_on_openshift_virtualization)  
+    Configuração de uma rede adicional como rede principal dos workers dos Hosted Clusters.
+
+---
+
