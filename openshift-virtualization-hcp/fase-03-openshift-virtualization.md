@@ -7506,10 +7506,6 @@ A próxima aula deverá concentrar-se em:
 - Requisitos específicos para Hosted Control Planes sobre KubeVirt.
 - Diferenças entre o armazenamento das VMs e o armazenamento consumido pelas aplicações dos Hosted Clusters.
 
-**Pergunta sugerida para continuidade:**
-
-> Vamos continuar a Fase 3, Aula 04. Explique a arquitetura de armazenamento do OpenShift Virtualization 4.22 para hospedar múltiplos Hosted Clusters, incluindo StorageClasses, StorageProfiles, PVCs, volumeMode Block e Filesystem, RWO, RWX, requisitos de Live Migration e os requisitos específicos de storage para HCP sobre KubeVirt. Utilize exclusivamente o MCP da Red Hat.
-
 ---
 
 [↑ Voltar ao índice](#indice)
@@ -9769,10 +9765,6 @@ O foco será compreender:
 - Provisionamento de discos RHCOS.
 - Relação com a criação dos workers pelo HyperShift.
 - Troubleshooting de importação e provisionamento.
-
-**Pergunta sugerida para continuidade:**
-
-> Vamos continuar a Fase 3, Aula 05. Explique o funcionamento do CDI e dos DataVolumes no OpenShift Virtualization 4.22, incluindo o provisionamento de discos de VMs, importação, clonagem, boot sources, integração com StorageProfiles e a relação com a criação dos workers RHCOS dos Hosted Clusters. Utilize exclusivamente o MCP da Red Hat.
 
 ---
 
@@ -12361,10 +12353,6 @@ Precisaremos compreender especialmente:
 
 O objetivo será compreender a conectividade das máquinas virtuais antes de avançarmos para a preparação das interfaces físicas, VLANs e bridges na Aula 07.
 
-**Pergunta sugerida para continuidade:**
-
-> Vamos continuar a Fase 3, Aula 06. Explique a arquitetura de rede das máquinas virtuais no OpenShift Virtualization 4.22, incluindo OVN-Kubernetes, Pod Network, virt-launcher, masquerade, bridge, Multus, NetworkAttachmentDefinition e as implicações para os workers KubeVirt dos Hosted Clusters. Utilize exclusivamente o MCP da Red Hat.
-
 ---
 
 [↑ Voltar ao índice](#indice)
@@ -14731,10 +14719,6 @@ Estudaremos:
 - Distribuição das redes entre os servidores físicos.
 - Cuidados para evitar perda de conectividade do Management Cluster.
 - Preparação para Live Migration.
-
-**Pergunta sugerida para continuidade:**
-
-> Vamos continuar a Fase 3, Aula 07. Explique como preparar a rede física dos servidores bare metal para OpenShift Virtualization 4.22 utilizando NMState Operator, NNS, NNCP, NNCE, bonds, Linux bridges, VLANs e NetworkAttachmentDefinitions. Inclua um exemplo prático para disponibilizar redes adicionais aos workers KubeVirt de HCP, considerando alta disponibilidade, Live Migration e os cuidados para preservar a conectividade do Management Cluster. Utilize exclusivamente o MCP da Red Hat.
 
 ---
 
@@ -17214,10 +17198,6 @@ Precisaremos compreender:
 - Capacidade necessária para manutenção e Live Migration.
 - Scheduling dos workers KubeVirt administrados por NodePools.
 
-**Pergunta sugerida para continuidade:**
-
-> Vamos continuar a Fase 3, Aula 08. Explique o scheduling e o dimensionamento de CPU e memória das VMs no OpenShift Virtualization 4.22 para hospedar múltiplos Hosted Clusters, incluindo requests do virt-launcher, overhead, overcommit, CPU dedicada, nodeSelector, affinity, anti-affinity, topologySpreadConstraints e distribuição dos workers KubeVirt entre servidores físicos e racks. Utilize exclusivamente o MCP da Red Hat.
-
 ---
 
 [↑ Voltar ao índice](#indice)
@@ -19558,10 +19538,6 @@ Estudaremos:
 - Diferenças entre manutenção planejada e falha abrupta.
 - Troubleshooting de migrações.
 - Impactos sobre aplicações durante upgrades do Management Cluster.
-
-**Pergunta sugerida para continuidade:**
-
-> Vamos continuar a Fase 3, Aula 09. Explique em profundidade a Live Migration, VirtualMachineInstanceMigration, EvictionStrategy, cordon, drain e manutenção dos servidores físicos no OpenShift Virtualization 4.22. Inclua o comportamento dos workers KubeVirt de HCP, requisitos de CPU, memória, storage e rede, diferenças entre manutenção planejada e falha abrupta e procedimentos de troubleshooting. Utilize exclusivamente o MCP da Red Hat.
 
 ---
 
@@ -22224,10 +22200,6 @@ A aula deverá contemplar:
 
 Após essa etapa, poderemos avançar para a Fase 4, dedicada ao HyperShift, MCE e provisionamento dos Hosted Clusters.
 
-**Pergunta sugerida para continuidade:**
-
-> Vamos concluir a Fase 3, Aula 10. Explique como realizar o troubleshooting e a homologação do OpenShift Virtualization 4.22 para hospedar múltiplos Hosted Clusters, incluindo HCO, KubeVirt, VMs, VMIs, virt-launcher, CDI, storage, networking, scheduling e Live Migration. Apresente uma metodologia de diagnóstico por camadas, comandos de investigação, coleta de evidências e um checklist final de preparação do Management Cluster para receber o HyperShift. Utilize exclusivamente o MCP da Red Hat.
-
 ---
 
 [↑ Voltar ao índice](#indice)
@@ -24730,10 +24702,6 @@ Os principais objetivos serão:
 - Diagnosticar falhas de provisionamento.
 
 A arquitetura completa de publicação de serviços, DNS, Ingress e Load Balancing continuará reservada para a Fase 5.
-
-**Pergunta sugerida para continuidade:**
-
-> Vamos iniciar a Fase 4 — HyperShift e provisionamento de Hosted Clusters. Primeiro, proponha um roteiro objetivo de aulas e gere o índice em Markdown para o GitHub, mantendo o equilíbrio entre profundidade técnica e custo de produção adotado na Fase 3. Na Aula 01, explique os pré-requisitos e a arquitetura de implantação de Hosted Control Planes sobre OpenShift Virtualization 4.22, incluindo compatibilidade entre versões do OpenShift, OpenShift Virtualization, MCE e HyperShift, requisitos de DNS, wildcard routes, storage, MTU, firewall, Load Balancing e preparação do Management Cluster. Utilize exclusivamente o MCP da Red Hat.
 
 ---
 
