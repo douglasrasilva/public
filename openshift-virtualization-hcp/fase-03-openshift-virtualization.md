@@ -17286,3 +17286,2328 @@ Precisaremos compreender:
 
 ---
 
+<a name="aula-08"></a>
+
+## Aula 08 — Scheduling, CPU, memória e distribuição das máquinas virtuais
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**  
+**Versões de referência — OpenShift Virtualization 4.22 e OpenShift Container Platform 4.22**
+
+---
+
+## 1. Objetivo da aula
+
+Até este momento, estudamos os principais componentes responsáveis pela execução das máquinas virtuais, pelo provisionamento dos discos e pela conectividade de rede.
+
+Agora precisamos responder a algumas perguntas fundamentais para o dimensionamento e a sustentação da infraestrutura:
+
+- Quantas máquinas virtuais podemos executar em cada servidor físico?
+- Uma VM com 8 vCPUs consome necessariamente 8 CPUs físicas?
+- Quanto de memória o `virt-launcher` necessita além da memória configurada para a VM?
+- Como funciona o overcommit de CPU e memória?
+- Como evitar que todos os workers de um Hosted Cluster sejam executados no mesmo servidor?
+- Como distribuir os workers entre diferentes racks?
+- Quanto de capacidade precisamos manter disponível para manutenção e recuperação de falhas?
+
+Essas decisões influenciam diretamente a disponibilidade, o desempenho e a eficiência econômica de uma infraestrutura que hospeda múltiplos Hosted Clusters.
+
+Ao final desta aula, você deverá conseguir planejar uma distribuição inicial das VMs, identificar limitações de capacidade e diagnosticar problemas de scheduling.
+
+---
+
+## 2. O principal desafio — Dois níveis de scheduling
+
+Em uma arquitetura OpenShift tradicional instalada sobre VMware, você já possui dois níveis de administração de recursos computacionais.
+
+O VMware administra os recursos físicos das máquinas virtuais, enquanto o OpenShift administra os recursos disponibilizados pelos seus nodes.
+
+Na arquitetura de Hosted Control Planes sobre OpenShift Virtualization, continuaremos tendo dois níveis de scheduling, mas ambos estarão fundamentados nos mecanismos do Kubernetes.
+
+### 2.1. Arquitetura
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        SCH1["Kubernetes Scheduler<br/>Management Cluster"]
+
+        subgraph PHYSICAL["Servidor físico worker-0"]
+
+            subgraph POD1["Pod virt-launcher"]
+                VM1["Worker virtual — hc-prod-01<br/>8 vCPU / 32 GiB"]
+            end
+
+            subgraph POD2["Pod virt-launcher"]
+                VM2["Worker virtual — hc-prod-02<br/>8 vCPU / 32 GiB"]
+            end
+
+        end
+
+        SCH1 --> POD1
+        SCH1 --> POD2
+    end
+
+    subgraph HC1["Hosted Cluster hc-prod-01"]
+        SCH2["Kubernetes Scheduler"]
+        APP1["Pods das aplicações"]
+        SCH2 --> APP1
+    end
+
+    subgraph HC2["Hosted Cluster hc-prod-02"]
+        SCH3["Kubernetes Scheduler"]
+        APP2["Pods das aplicações"]
+        SCH3 --> APP2
+    end
+
+    APP1 -.->|"Executam em"| VM1
+    APP2 -.->|"Executam em"| VM2
+```
+
+O primeiro nível decide em qual servidor físico o worker virtual será executado.
+
+O segundo nível decide em qual worker virtual os Pods das aplicações serão executados.
+
+| Característica | Management Cluster | Hosted Cluster |
+|---|---|---|
+| Unidade administrada pelo scheduler | Pod virt-launcher e demais Pods | Pods das aplicações e componentes locais |
+| Recursos disponíveis | CPU e memória dos servidores físicos | CPU e memória disponibilizadas pelas VMs |
+| Objeto que representa o servidor | Node bare metal | Node virtual RHCOS |
+| Responsabilidade | Distribuir a infraestrutura virtual | Distribuir os workloads do Hosted Cluster |
+| Domínio de falha | Servidor físico, rack e infraestrutura | Worker virtual e suas dependências |
+
+### 2.2. Consequência operacional
+
+Imagine que três réplicas de uma aplicação estejam distribuídas entre três workers virtuais diferentes.
+
+```mermaid
+flowchart TB
+    subgraph HOST["Servidor físico worker-0"]
+
+        subgraph VM1["Worker virtual 01"]
+            P1["Aplicação — Réplica 1"]
+        end
+
+        subgraph VM2["Worker virtual 02"]
+            P2["Aplicação — Réplica 2"]
+        end
+
+        subgraph VM3["Worker virtual 03"]
+            P3["Aplicação — Réplica 3"]
+        end
+
+    end
+
+    style HOST fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+Do ponto de vista do Hosted Cluster, as réplicas estão distribuídas entre três nodes.
+
+Entretanto, uma única falha física pode interromper as três réplicas simultaneamente.
+
+Esse é um dos principais motivos pelos quais precisamos administrar a distribuição das VMs no Management Cluster.
+
+> **Princípio de arquitetura:** a alta disponibilidade configurada dentro do Hosted Cluster depende também da distribuição física dos seus workers virtuais.
+
+---
+
+## 3. Como ocorre o scheduling de uma máquina virtual
+
+Na Aula 03, estudamos o relacionamento entre VM, VMI e `virt-launcher`.
+
+O ponto mais importante para esta aula é que a execução da máquina virtual depende do agendamento do Pod que hospeda seu ambiente de virtualização.
+
+```mermaid
+sequenceDiagram
+    participant NP as NodePool
+    participant CTRL as Controllers de infraestrutura
+    participant VM as VirtualMachine
+    participant VMI as VirtualMachineInstance
+    participant VC as virt-controller
+    participant SCH as kube-scheduler
+    participant NODE as Node físico
+
+    NP->>CTRL: Solicita novos workers
+    CTRL->>VM: Cria configuração da VM
+    VM->>VMI: Solicita instância
+    VMI->>VC: Instância disponível
+    VC->>SCH: Pod virt-launcher pendente
+
+    SCH->>SCH: Avalia capacidade e restrições
+    SCH->>NODE: Atribui Pod ao servidor
+
+    NODE->>NODE: Inicializa ambiente de virtualização
+```
+
+Durante a seleção do servidor físico, diferentes requisitos precisam ser atendidos simultaneamente.
+
+| Critério | Exemplo |
+|---|---|
+| CPU disponível | Request de CPU do virt-launcher |
+| Memória disponível | Memória solicitada pela VM e overhead |
+| Node selector | Node destinado à virtualização |
+| Afinidade | Preferência ou exigência de determinados servidores |
+| Anti-afinidade | Evitar concentração de VMs relacionadas |
+| Taints e tolerations | Permitir execução em servidores reservados |
+| Storage | Volume acessível pelo servidor |
+| Networking | Existência da bridge ou recurso necessário |
+| Hardware | CPU compatível ou dispositivos específicos |
+| Topologia | Distribuição entre hosts ou zonas |
+
+Uma VM pode permanecer em `Pending` mesmo quando o cluster possui grande quantidade de CPU e memória livres.
+
+Isso acontece porque os recursos necessários precisam estar disponíveis **em um mesmo servidor elegível**.
+
+---
+
+## 4. Entendendo CPU física, CPU lógica e vCPU
+
+Antes de calcularmos o overcommit, devemos distinguir três conceitos.
+
+| Conceito | Significado |
+|---|---|
+| Core físico | Núcleo físico do processador |
+| CPU lógica | Unidade de processamento apresentada pelo sistema operacional do servidor |
+| vCPU | Unidade de processamento apresentada ao sistema operacional convidado |
+
+Considere um servidor hipotético.
+
+| Característica | Quantidade |
+|---|---:|
+| Processadores físicos | 2 |
+| Cores por processador | 24 |
+| Total de cores físicos | 48 |
+| Threads por core | 2 |
+| CPUs lógicas | 96 |
+| Memória RAM | 512 GiB |
+
+Essa configuração será utilizada como referência didática para nossos cálculos.
+
+### 4.1. Consultando a capacidade reconhecida pelo OpenShift
+
+```bash
+oc get node worker-0 -o json | jq '{
+  capacity: .status.capacity,
+  allocatable: .status.allocatable
+}'
+```
+
+Para uma visão resumida:
+
+```bash
+oc get nodes \
+  -o custom-columns='NODE:.metadata.name,CPU:.status.capacity.cpu,CPU-ALLOCATABLE:.status.allocatable.cpu,MEMORY:.status.capacity.memory,MEMORY-ALLOCATABLE:.status.allocatable.memory'
+```
+
+A diferença entre `capacity` e `allocatable` deve ser considerada durante o planejamento.
+
+- `capacity` representa a capacidade reportada pelo servidor.
+- `allocatable` representa os recursos disponibilizados para o agendamento de workloads após as reservas aplicáveis.
+
+### 4.2. Identificando a topologia física
+
+```bash
+oc debug node/worker-0 -- chroot /host lscpu
+```
+
+Exemplo ilustrativo:
+
+```text
+CPU(s):                  96
+Thread(s) per core:      2
+Core(s) per socket:      24
+Socket(s):               2
+NUMA node(s):            2
+```
+
+Essas informações serão especialmente importantes quando avaliarmos workloads com CPU dedicada.
+
+> **Atenção:** 96 CPUs lógicas não equivalem automaticamente ao desempenho de 96 cores físicos independentes. No dimensionamento, diferencie a capacidade contabilizada pelo scheduler da capacidade efetiva de processamento do hardware.
+
+---
+
+## 5. CPU configurada na VM versus CPU solicitada pelo virt-launcher
+
+Uma máquina virtual pode ser configurada com determinada quantidade de vCPUs.
+
+Exemplo simplificado:
+
+```yaml
+spec:
+  template:
+    spec:
+      domain:
+        cpu:
+          sockets: 1
+          cores: 8
+          threads: 1
+
+        memory:
+          guest: 32Gi
+```
+
+Nesse exemplo, o sistema operacional convidado recebe uma topologia com oito vCPUs.
+
+```text
+1 socket × 8 cores × 1 thread = 8 vCPUs
+```
+
+Entretanto, precisamos distinguir:
+
+1. A quantidade de CPUs virtuais apresentada ao sistema operacional.
+2. A quantidade de CPU solicitada ao scheduler do Management Cluster.
+3. A quantidade de CPU efetivamente consumida em determinado momento.
+
+```mermaid
+flowchart TB
+    VM["VirtualMachine<br/>8 vCPUs"]
+
+    RATIO["Política de alocação de CPU"]
+
+    POD["virt-launcher<br/>CPU request"]
+
+    SCHED["Scheduler do Management Cluster"]
+
+    HOST["Recursos do servidor físico"]
+
+    VM --> RATIO
+    RATIO --> POD
+    POD --> SCHED
+    SCHED --> HOST
+```
+
+Essa separação é o fundamento do overcommit de CPU no OpenShift Virtualization.
+
+---
+
+## 6. Overcommit de CPU
+
+O OpenShift Virtualization 4.22 permite controlar a quantidade de vCPUs mapeadas para os recursos de CPU do servidor por meio de uma configuração do HyperConverged Operator.
+
+O parâmetro documentado é:
+
+```yaml
+spec:
+  resourceRequirements:
+    vmiCPUAllocationRatio: 10
+```
+
+Esse parâmetro define a proporção utilizada no cálculo do CPU request do Pod da VM quando aplicável.
+
+Quanto maior a proporção, menor será a quantidade de CPU solicitada pelo Pod para determinada quantidade de vCPUs.
+
+### 6.1. Fórmula oficial
+
+A documentação estabelece a seguinte relação:
+
+\[
+CPU_{request} =
+\frac{Quantidade\ de\ vCPUs}{vmiCPUAllocationRatio}
+\]
+
+Considere uma VM com oito vCPUs.
+
+| Allocation Ratio | vCPUs da VM | CPU request calculado |
+|---|---:|---:|
+| 1:1 | 8 | 8 CPUs |
+| 2:1 | 8 | 4 CPUs |
+| 4:1 | 8 | 2 CPUs |
+| 5:1 | 8 | 1,6 CPU |
+| 10:1 | 8 | 0,8 CPU |
+| 20:1 | 8 | 0,4 CPU |
+
+Em unidades Kubernetes:
+
+| Allocation Ratio | CPU request |
+|---|---:|
+| 1:1 | 8000m |
+| 2:1 | 4000m |
+| 4:1 | 2000m |
+| 5:1 | 1600m |
+| 10:1 | 800m |
+| 20:1 | 400m |
+
+Esses valores representam o cálculo referente às vCPUs, sem incorporar eventuais necessidades adicionais ou configurações específicas do Pod.
+
+A documentação apresenta a proporção 10:1 como exemplo de funcionamento. O conteúdo consultado não confirma esse valor como padrão universal da versão 4.22.
+
+### 6.2. Exemplo visual de overcommit
+
+Considere quatro VMs com quatro vCPUs cada e uma proporção de 4:1.
+
+```mermaid
+flowchart TB
+    VM1["VM 01<br/>4 vCPUs"]
+    VM2["VM 02<br/>4 vCPUs"]
+    VM3["VM 03<br/>4 vCPUs"]
+    VM4["VM 04<br/>4 vCPUs"]
+
+    R1["Request 1 CPU"]
+    R2["Request 1 CPU"]
+    R3["Request 1 CPU"]
+    R4["Request 1 CPU"]
+
+    VM1 --> R1
+    VM2 --> R2
+    VM3 --> R3
+    VM4 --> R4
+
+    R1 --> HOST["Servidor físico<br/>4 CPUs solicitadas"]
+    R2 --> HOST
+    R3 --> HOST
+    R4 --> HOST
+
+    style HOST fill:#dbeafe,stroke:#2563eb,color:#000
+```
+
+O conjunto possui:
+
+- 16 vCPUs apresentadas aos sistemas operacionais.
+- 4 CPUs calculadas como requests das VMs.
+- Uma demanda real de processamento que dependerá da utilização de cada máquina.
+
+### 6.3. O que acontece quando todas as VMs precisam de CPU?
+
+O compartilhamento permite aumentar a densidade de máquinas virtuais quando os workloads não utilizam simultaneamente toda a capacidade disponibilizada.
+
+Entretanto, se várias VMs apresentarem alta demanda de CPU ao mesmo tempo, haverá competição pelos recursos de processamento físico.
+
+Em uma infraestrutura HCP, isso pode afetar simultaneamente workers de vários Hosted Clusters.
+
+Entre os sintomas que justificam uma investigação de contenção de CPU estão:
+
+- Aumento de latência das aplicações.
+- Lentidão no processamento dos workers.
+- Maior tempo de inicialização das VMs.
+- Degradação durante picos simultâneos.
+- Diferenças de desempenho entre workers com configurações virtuais idênticas.
+
+O overcommit aumenta a eficiência de utilização, mas não aumenta a capacidade física de processamento disponível.
+
+### 6.4. Consultando a configuração atual do HCO
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '.spec.resourceRequirements'
+```
+
+Para consultar especificamente a proporção:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o jsonpath='{.spec.resourceRequirements.vmiCPUAllocationRatio}{"\n"}'
+```
+
+Se o campo estiver ausente, não conclua automaticamente que a proporção é 1:1.
+
+A ausência de configuração explícita exige verificar os valores efetivamente aplicados às VMs e aos respectivos Pods.
+
+### 6.5. Alterando a proporção de CPU
+
+O procedimento oficial utiliza a edição do recurso HyperConverged.
+
+```bash
+oc edit hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv
+```
+
+Exemplo de configuração 1:1:
+
+```yaml
+spec:
+  resourceRequirements:
+    vmiCPUAllocationRatio: 1
+```
+
+Nesse caso, o request calculado corresponde à quantidade total de vCPUs.
+
+Exemplo hipotético de configuração 4:1:
+
+```yaml
+spec:
+  resourceRequirements:
+    vmiCPUAllocationRatio: 4
+```
+
+> **Cuidado em produção:** essa configuração pertence ao HCO e possui abrangência de plataforma. Antes de alterá-la, avalie o impacto sobre as diferentes classes de workloads, os Hosted Clusters existentes e as futuras solicitações de scheduling.
+
+Para o primeiro laboratório, recomendo manter a configuração existente e medir os requests efetivos antes de iniciar qualquer ajuste global.
+
+---
+
+## 7. CPU compartilhada, CPU garantida e CPU dedicada
+
+Esses conceitos frequentemente são confundidos.
+
+### 7.1. CPU compartilhada
+
+No modelo convencional, as VMs podem compartilhar recursos de CPU com outras VMs e workloads do mesmo servidor.
+
+```mermaid
+flowchart TB
+    V1["VM 01"]
+    V2["VM 02"]
+    V3["VM 03"]
+
+    POOL["Conjunto compartilhado de CPUs"]
+
+    C1["CPU 0"]
+    C2["CPU 1"]
+    C3["CPU 2"]
+    C4["CPU 3"]
+
+    V1 --> POOL
+    V2 --> POOL
+    V3 --> POOL
+
+    POOL --> C1
+    POOL --> C2
+    POOL --> C3
+    POOL --> C4
+```
+
+Esse modelo favorece a consolidação de workloads.
+
+É uma alternativa inicial interessante para ambientes de desenvolvimento, homologação e aplicações sem requisitos rígidos de latência.
+
+### 7.2. CPU garantida para workers HCP
+
+O OpenShift Container Platform 4.22 permite solicitar recursos garantidos de CPU para as VMs KubeVirt provisionadas pelo HyperShift.
+
+O parâmetro documentado é:
+
+```bash
+--qos-class Guaranteed
+```
+
+Exemplo:
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-prod-01 \
+  --node-pool-replicas 3 \
+  --pull-secret /caminho/pull-secret.json \
+  --memory 32Gi \
+  --cores 8 \
+  --qos-class Guaranteed
+```
+
+O argumento determina que a quantidade especificada de recursos de CPU seja garantida às VMs.
+
+Os valores de CPU, memória e réplicas são exemplos para o laboratório.
+
+Ao utilizar esse modelo, devemos planejar a capacidade considerando a garantia solicitada, em vez de aplicar diretamente a fórmula de compartilhamento apresentada anteriormente.
+
+### 7.3. CPU dedicada
+
+O OpenShift Virtualization também permite configurar VMs com acesso exclusivo a CPUs físicas.
+
+Esse modelo é relevante para workloads sensíveis à latência ou que necessitam reduzir a competição por CPU.
+
+```mermaid
+flowchart LR
+    VM1["VM 01<br/>CPU dedicada"]
+    VM2["VM 02<br/>CPU dedicada"]
+
+    C1["CPU 0"]
+    C2["CPU 1"]
+    C3["CPU 2"]
+    C4["CPU 3"]
+
+    VM1 --> C1
+    VM1 --> C2
+
+    VM2 --> C3
+    VM2 --> C4
+```
+
+A documentação de virtualização estabelece que o CPU Manager deve estar configurado no servidor.
+
+Também orienta verificar a existência da label:
+
+```text
+cpumanager=true
+```
+
+Podemos consultar:
+
+```bash
+oc get nodes -L cpumanager
+```
+
+Ou filtrar os nodes identificados:
+
+```bash
+oc get nodes -l cpumanager=true
+```
+
+Para VMs convencionais, a configuração de recursos dedicados é disponibilizada pelo console em:
+
+```text
+Virtualization
+  └── VirtualMachines
+       └── Configuration
+            └── Scheduling
+                 └── Dedicated Resources
+```
+
+A VM deve estar desligada para executar o procedimento documentado de alteração.
+
+### 7.4. Comparação conceitual
+
+| Característica | Compartilhada | Guaranteed | CPU dedicada |
+|---|---|---|---|
+| Compartilhamento de processamento | Sim | Depende da configuração de execução | Acesso exclusivo aos recursos atribuídos |
+| Garantia de recursos solicitados | Conforme requests | Sim | Sim |
+| CPU Manager para exclusividade | Não exigido para compartilhamento | Verificar configuração efetiva | Necessário |
+| Potencial de consolidação | Maior | Menor | Menor |
+| Previsibilidade de desempenho | Variável | Maior garantia de recursos | Maior isolamento de CPU |
+| Consumo de capacidade reservada | Conforme configuração | Correspondente à garantia | Relação direta com CPUs dedicadas |
+
+**Importante:** configurar `vmiCPUAllocationRatio: 1` não equivale automaticamente a habilitar CPU pinning.
+
+Da mesma forma, a documentação específica do argumento `--qos-class Guaranteed` confirma a garantia de recursos, mas o procedimento consultado não detalha sozinho todas as condições necessárias para afirmar exclusividade de cores físicos em qualquer configuração.
+
+Quando essa exclusividade for um requisito, será necessário validar também CPU Manager, configuração da VMI e recursos efetivamente atribuídos no servidor.
+
+### 7.5. NUMA e Huge Pages
+
+Servidores com múltiplos sockets podem possuir diferentes domínios NUMA.
+
+Em workloads sensíveis à latência, a localização da CPU e da memória pode influenciar o desempenho.
+
+O OpenShift Virtualization também disponibiliza recursos dedicados e Huge Pages para cenários que necessitam otimizações específicas.
+
+Para nossa arquitetura inicial, considero suficiente compreender que esses mecanismos existem.
+
+Não recomendo introduzir NUMA tuning, CPU pinning e Huge Pages antes de identificar uma necessidade concreta de desempenho ou isolamento.
+
+---
+
+## 8. Memória das máquinas virtuais
+
+A memória possui características operacionais diferentes das características de compartilhamento de CPU.
+
+Ao criar uma VM com 32 GiB de RAM, precisamos considerar também a memória utilizada pelos componentes que permitem sua execução.
+
+```mermaid
+flowchart TB
+    subgraph POD["Pod virt-launcher"]
+        GUEST["Memória do sistema operacional convidado<br/>32 GiB"]
+        QEMU["Overhead de virtualização"]
+        PROCESS["Processos auxiliares"]
+        DEV["Dispositivos virtuais"]
+    end
+
+    POD --> HOST["Memória do servidor físico"]
+```
+
+O consumo planejado para a VM deve considerar:
+
+- Memória disponibilizada ao guest.
+- Processos do `virt-launcher`.
+- Estruturas associadas às vCPUs.
+- Dispositivos gráficos.
+- Dispositivos adicionais.
+- Outras funcionalidades habilitadas para virtualização.
+
+A documentação do OpenShift Virtualization 4.22 fornece uma fórmula para estimar esse overhead.
+
+---
+
+## 9. Overhead de memória por máquina virtual
+
+A fórmula apresentada pela Red Hat é aproximadamente:
+
+\[
+Overhead =
+0{,}002 \times MemóriaSolicitada
++ 218\ MiB
++ 8\ MiB \times vCPUs
++ 16\ MiB \times DispositivosGráficos
++ Adicionais
+\]
+
+Para realizar os cálculos, utilizaremos MiB como unidade de referência.
+
+### 9.1. Componentes do overhead
+
+| Componente | Memória adicional estimada |
+|---|---:|
+| Parcela proporcional à memória solicitada | 0,2% |
+| Processos do virt-launcher | 218 MiB |
+| Cada vCPU | 8 MiB |
+| Cada dispositivo gráfico | 16 MiB |
+| Cada dispositivo SR-IOV | 1 GiB |
+| Cada GPU | 1 GiB |
+| SEV habilitado | 256 MiB |
+| TPM habilitado | 53 MiB |
+
+Esses valores são estimativas baseadas na metodologia de testes da Red Hat. O consumo real pode variar conforme a configuração e a carga do ambiente.
+
+### 9.2. Exemplo — Worker HCP com 8 vCPUs e 32 GiB
+
+Considere uma VM com:
+
+| Recurso | Quantidade |
+|---|---:|
+| vCPUs | 8 |
+| Memória | 32 GiB |
+| Dispositivos gráficos | 1 |
+| SR-IOV | 0 |
+| GPU | 0 |
+| SEV | Desabilitado |
+| TPM | Desabilitado |
+
+Conversão da memória:
+
+```text
+32 GiB = 32.768 MiB
+```
+
+Cálculo:
+
+```text
+Parcela proporcional = 32.768 × 0,002 = 65,536 MiB
+Processos da VM                       = 218 MiB
+8 vCPUs × 8 MiB                       = 64 MiB
+1 dispositivo gráfico × 16 MiB        = 16 MiB
+-------------------------------------------------
+Overhead estimado                     = 363,536 MiB
+```
+
+Arredondando:
+
+```text
+Overhead ≈ 364 MiB
+```
+
+Logo, a capacidade estimada para essa VM, sem overcommit de memória, será:
+
+```text
+32.768 MiB + 363,536 MiB
+= 33.131,536 MiB
+≈ 32,36 GiB
+```
+
+### 9.3. Comparação entre diferentes perfis de worker
+
+Considerando um dispositivo gráfico por VM e ausência dos recursos adicionais:
+
+| Perfil | vCPUs | Memória guest | Overhead estimado | Total estimado |
+|---|---:|---:|---:|---:|
+| Pequeno | 4 | 16 GiB | 299 MiB | 16,29 GiB |
+| Médio | 8 | 32 GiB | 364 MiB | 32,36 GiB |
+| Grande | 16 | 64 GiB | 493 MiB | 64,48 GiB |
+| Extra grande | 32 | 128 GiB | 752 MiB | 128,73 GiB |
+
+Esses perfis são exemplos de dimensionamento para comparação. Não representam tamanhos mínimos ou recomendados oficialmente para NodePools HCP.
+
+### 9.4. Impacto em múltiplos Hosted Clusters
+
+Se utilizarmos o perfil médio de 8 vCPUs e 32 GiB:
+
+| Quantidade de VMs | Memória guest | Overhead aproximado | Total estimado |
+|---|---:|---:|---:|
+| 10 | 320 GiB | 3,55 GiB | 323,55 GiB |
+| 30 | 960 GiB | 10,65 GiB | 970,65 GiB |
+| 50 | 1.600 GiB | 17,75 GiB | 1.617,75 GiB |
+| 100 | 3.200 GiB | 35,50 GiB | 3.235,50 GiB |
+
+O overhead por VM pode parecer pequeno, mas precisa ser incorporado ao planejamento de uma plataforma com grande quantidade de workers virtuais.
+
+---
+
+## 10. Overhead da própria plataforma de virtualização
+
+Além do overhead individual das máquinas virtuais, o OpenShift Virtualization possui componentes que consomem recursos do Management Cluster.
+
+A documentação 4.22 apresenta as seguintes estimativas adicionais.
+
+### 10.1. Overhead de memória do cluster
+
+| Componente | Overhead estimado |
+|---|---:|
+| Por node de infraestrutura | 150 MiB |
+| Por worker físico | 360 MiB |
+| Recursos adicionais distribuídos entre os nodes de infraestrutura | 2.179 MiB no total |
+
+Para nosso laboratório:
+
+```text
+3 nodes de infraestrutura × 150 MiB =   450 MiB
+6 workers físicos × 360 MiB         = 2.160 MiB
+Recursos adicionais                 = 2.179 MiB
+------------------------------------------------
+Total                               = 4.789 MiB
+```
+
+Aproximadamente:
+
+```text
+4,68 GiB
+```
+
+Esse valor representa a estimativa adicional de memória da plataforma de virtualização, antes do overhead individual das VMs.
+
+### 10.2. Overhead de CPU do cluster
+
+| Componente | Capacidade adicional estimada |
+|---|---:|
+| Nodes de infraestrutura | 4 cores distribuídos entre eles |
+| Cada worker que executa VMs | 2 cores adicionais |
+| VMs com CPU dedicada | Impacto de CPU na proporção 1:1 |
+
+Para seis workers físicos:
+
+```text
+6 × 2 cores = 12 cores
+```
+
+Somando a referência para infraestrutura:
+
+```text
+12 + 4 = 16 cores
+```
+
+Essa capacidade é adicional aos requisitos convencionais do OpenShift e aos recursos necessários para executar os workloads virtuais.
+
+### 10.3. Outros consumidores de recursos
+
+Em nossa arquitetura, também precisamos contabilizar:
+
+- Componentes do Management Cluster.
+- Logging e monitoramento.
+- Ingress Controllers.
+- Storage distribuído, quando utilizado.
+- HyperShift Operator.
+- Multicluster Engine.
+- Control planes dos Hosted Clusters.
+- Componentes de rede.
+- Pods temporários de importação e clonagem.
+- Capacidade necessária para manutenção.
+
+> **Cuidado com dupla contabilização:** durante o dimensionamento teórico, utilize as estimativas documentadas. Durante uma análise de um ambiente já instalado, considere que parte desse overhead já pode estar refletida nos requests dos Pods existentes.
+
+---
+
+## 11. Overcommit de memória
+
+O OpenShift Virtualization 4.22 também possui mecanismos para aumentar a densidade das VMs por meio de overcommit de memória.
+
+A documentação apresenta o parâmetro:
+
+```text
+memoryOvercommitPercentage
+```
+
+E o componente:
+
+```text
+wasp-agent
+```
+
+O `wasp-agent` permite atribuir recursos de swap a workloads de máquinas virtuais nos workers físicos.
+
+### 11.1. Arquitetura conceitual
+
+```mermaid
+flowchart TB
+    subgraph HOST["Servidor físico"]
+        V1["VM 01"]
+        V2["VM 02"]
+        V3["VM 03"]
+
+        RAM["Memória RAM"]
+        SWAP["Recursos de swap"]
+
+        WASP["wasp-agent"]
+
+        V1 --> RAM
+        V2 --> RAM
+        V3 --> RAM
+
+        WASP --> SWAP
+
+        V1 -.-> SWAP
+        V2 -.-> SWAP
+    end
+```
+
+### 11.2. Restrições documentadas
+
+A documentação estabelece algumas condições importantes:
+
+- O `wasp-agent` pode ser implantado automaticamente quando `memoryOvercommitPercentage` é configurado acima de 100 durante a criação inicial do recurso HyperConverged.
+- Recursos de swap podem ser atribuídos somente aos Pods de VMs com QoS `Burstable`.
+- Pods de VMs com QoS `Guaranteed` não podem utilizar esse mecanismo de swap.
+- Pods convencionais que não pertencem a VMs também não podem utilizar esses recursos de swap pelo mecanismo descrito.
+- A utilização explícita de `spec.domain.resources.requests.memory` na configuração de domínio da VM desabilita a configuração de overcommit de memória.
+- O campo `domain.memory.guest` deve ser utilizado no modelo documentado de overcommit.
+
+Também existem requisitos específicos de preparação do servidor físico, incluindo MachineConfig e configuração de swap.
+
+### 11.3. CPU overcommit versus memory overcommit
+
+| Característica | CPU | Memória |
+|---|---|---|
+| Mecanismo principal | Compartilhamento de tempo de processamento | Redução da reserva física e utilização de recursos adicionais de memória |
+| Parâmetro documentado | `vmiCPUAllocationRatio` | `memoryOvercommitPercentage` |
+| Recurso adicional específico | Política de alocação | wasp-agent e swap no modelo documentado |
+| Impacto potencial | Contenção e aumento de latência | Pressão de memória e operações adicionais de I/O |
+| Compatibilidade com Guaranteed | Avaliar garantia solicitada | Swap não permitido pelo mecanismo descrito |
+
+### 11.4. Recomendação para nossa arquitetura
+
+Para o primeiro ambiente de produção HCP, recomendo:
+
+- Não habilitar inicialmente overcommit de memória.
+- Planejar a memória dos workers considerando a memória guest completa e o overhead.
+- Reservar capacidade para migrações.
+- Avaliar CPU overcommit separadamente conforme o perfil das aplicações.
+- Introduzir ajustes de densidade somente após obter métricas representativas.
+
+Essa é uma recomendação conservadora de projeto, motivada pelo fato de que cada VM hospeda um node Kubernetes que, por sua vez, administra diversos workloads.
+
+Uma pressão de memória no servidor físico pode afetar vários Hosted Clusters simultaneamente.
+
+---
+
+## 12. Inspecionando os recursos efetivamente solicitados pelo virt-launcher
+
+Os cálculos teóricos são úteis para planejamento, mas a validação operacional deve considerar os recursos efetivamente configurados nos Pods.
+
+### 12.1. Identificando a VM
+
+```bash
+oc get vmi -A -o wide
+```
+
+Exemplo ilustrativo:
+
+```text
+NAMESPACE   NAME          PHASE     NODENAME
+virt-lab    vm-rhel-9     Running   worker-2
+```
+
+Localize o `virt-launcher`.
+
+```bash
+oc get pods -n virt-lab \
+  -l kubevirt.io=virt-launcher \
+  -o wide
+```
+
+### 12.2. Consultando requests e limits
+
+```bash
+oc get pod <virt-launcher> \
+  -n virt-lab \
+  -o json | jq '
+    .spec.containers[]
+    | {
+        name: .name,
+        requests: .resources.requests,
+        limits: .resources.limits
+      }
+  '
+```
+
+Exemplo ilustrativo simplificado:
+
+```json
+{
+  "name": "compute",
+  "requests": {
+    "cpu": "2",
+    "memory": "33132Mi"
+  },
+  "limits": null
+}
+```
+
+Esse resultado é apenas uma simulação compatível com o exemplo de cálculo anterior e uma proporção hipotética de CPU de 4:1.
+
+O Pod real pode possuir outros recursos, containers auxiliares e configurações adicionais.
+
+### 12.3. Consultando a classe de QoS
+
+```bash
+oc get pod <virt-launcher> \
+  -n virt-lab \
+  -o jsonpath='{.status.qosClass}{"\n"}'
+```
+
+Exemplo:
+
+```text
+Burstable
+```
+
+Ou:
+
+```text
+Guaranteed
+```
+
+### 12.4. Comparando configuração da VM e execução da VMI
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '{
+    cpu: .spec.template.spec.domain.cpu,
+    memory: .spec.template.spec.domain.memory,
+    resources: .spec.template.spec.domain.resources,
+    instancetype: .spec.instancetype
+  }'
+```
+
+Depois consulte a configuração efetiva da instância.
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '{
+    cpu: .spec.domain.cpu,
+    memory: .spec.domain.memory,
+    resources: .spec.domain.resources
+  }'
+```
+
+Essa comparação é especialmente útil quando a VM utiliza InstanceTypes ou recebe configurações padrão durante sua criação.
+
+### 12.5. Comparando solicitação e consumo
+
+```bash
+oc adm top pods -n virt-lab
+```
+
+```bash
+oc adm top nodes
+```
+
+Para consultar os recursos solicitados no servidor:
+
+```bash
+oc describe node worker-2
+```
+
+Procure pela seção:
+
+```text
+Allocated resources:
+```
+
+Devemos distinguir três perspectivas.
+
+| Informação | Utilidade |
+|---|---|
+| Requests | Capacidade considerada para scheduling |
+| Limits | Restrições de utilização configuradas |
+| Consumo observado | Utilização atual reportada pelas métricas |
+
+Um servidor pode apresentar utilização instantânea baixa e, mesmo assim, não possuir capacidade de requests suficiente para receber uma nova VM.
+
+---
+
+## 13. NodeSelector — Selecionando os servidores de virtualização
+
+Na Aula 02, configuramos um grupo de servidores destinado à execução dos workloads de virtualização.
+
+Utilizamos a label:
+
+```text
+workload-profile=virtualization
+```
+
+Vamos recuperar essa informação.
+
+```bash
+oc get nodes \
+  -l workload-profile=virtualization \
+  -L topology.kubernetes.io/zone
+```
+
+Resultado esperado:
+
+```text
+NAME       STATUS   ROLES    ZONE
+worker-0   Ready    worker   rack-a
+worker-1   Ready    worker   rack-a
+worker-2   Ready    worker   rack-b
+worker-3   Ready    worker   rack-b
+worker-4   Ready    worker   rack-c
+worker-5   Ready    worker   rack-c
+```
+
+### 13.1. NodeSelector em uma VM convencional
+
+```yaml
+spec:
+  template:
+    spec:
+      nodeSelector:
+        workload-profile: virtualization
+```
+
+A VM somente poderá executar em nodes que possuam a label correspondente, desde que as demais condições de scheduling também sejam atendidas.
+
+### 13.2. NodeSelector para workers HCP
+
+O HyperShift disponibiliza um parâmetro específico para selecionar os servidores físicos utilizados pelas VMs de um NodePool.
+
+```bash
+--vm-node-selector
+```
+
+Exemplo:
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-prod-01 \
+  --node-pool-replicas 3 \
+  --pull-secret /caminho/pull-secret.json \
+  --memory 32Gi \
+  --cores 8 \
+  --vm-node-selector workload-profile=virtualization
+```
+
+Também podemos selecionar mais de uma característica.
+
+```bash
+--vm-node-selector workload-profile=virtualization,virt-network=enabled
+```
+
+Nesse exemplo, a VM precisa corresponder simultaneamente às duas labels.
+
+| Label | Finalidade |
+|---|---|
+| `workload-profile=virtualization` | Servidor autorizado a executar workloads de virtualização |
+| `virt-network=enabled` | Servidor previamente preparado para redes adicionais |
+
+A segunda label foi criada por nós na Aula 07 como convenção de administração.
+
+Ela não substitui a validação efetiva das bridges e VLANs.
+
+### 13.3. Separação de grupos de servidores
+
+Imagine uma infraestrutura com servidores específicos para produção e desenvolvimento.
+
+```mermaid
+flowchart TB
+    NP1["NodePool hc-prod-01"]
+    NP2["NodePool hc-dev-01"]
+
+    subgraph PROD["environment=production"]
+        W1["worker-0"]
+        W2["worker-2"]
+        W3["worker-4"]
+    end
+
+    subgraph DEV["environment=development"]
+        W4["worker-1"]
+        W5["worker-3"]
+        W6["worker-5"]
+    end
+
+    NP1 --> W1
+    NP1 --> W2
+    NP1 --> W3
+
+    NP2 --> W4
+    NP2 --> W5
+    NP2 --> W6
+```
+
+Esse modelo pode ser implementado por meio de labels específicas de infraestrutura.
+
+Entretanto, ele reduz o conjunto de destinos possíveis para scheduling e Live Migration.
+
+Quanto mais restritiva for a seleção, maior deverá ser o cuidado com a capacidade de contingência de cada grupo.
+
+---
+
+## 14. Node Affinity — Afinidade com servidores físicos
+
+O Node Affinity permite estabelecer critérios mais flexíveis do que o nodeSelector.
+
+A documentação de virtualização apresenta dois tipos principais de regras.
+
+| Regra | Comportamento |
+|---|---|
+| `requiredDuringSchedulingIgnoredDuringExecution` | Restrição obrigatória durante o scheduling |
+| `preferredDuringSchedulingIgnoredDuringExecution` | Preferência que pode ser ignorada se necessário |
+
+### 14.1. Exemplo de afinidade obrigatória
+
+Considere uma VM que somente pode executar em servidores dos racks A e B.
+
+```yaml
+spec:
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: In
+                    values:
+                      - rack-a
+                      - rack-b
+```
+
+A configuração permite:
+
+```text
+worker-0
+worker-1
+worker-2
+worker-3
+```
+
+E exclui:
+
+```text
+worker-4
+worker-5
+```
+
+Se nenhum servidor elegível possuir capacidade, a VM permanecerá sem agendamento.
+
+### 14.2. Exemplo de afinidade preferencial
+
+```yaml
+spec:
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: In
+                    values:
+                      - rack-a
+```
+
+Nesse cenário, o scheduler deve favorecer o rack-a sempre que possível.
+
+Caso nenhum servidor desse rack possa executar a máquina virtual, outros servidores elegíveis poderão ser utilizados.
+
+### 14.3. Quando utilizar cada tipo?
+
+| Requisito | Estratégia |
+|---|---|
+| VM exige determinada configuração física | Obrigatória |
+| VM necessita de hardware específico | Obrigatória |
+| Preferência por um rack com melhor conectividade | Preferencial |
+| Desejo de evitar concentração sem impedir recuperação | Preferencial |
+| Restrição contratual de localização | Obrigatória, após validar o projeto |
+
+Uma regra obrigatória deve representar uma condição que realmente impede a execução segura ou suportada da VM em outros servidores.
+
+---
+
+## 15. Pod Affinity e Pod Anti-Affinity
+
+O Node Affinity considera as características dos servidores.
+
+Pod Affinity e Pod Anti-Affinity consideram também a localização de outros Pods.
+
+Como as máquinas virtuais são executadas através de Pods `virt-launcher`, podemos utilizar essas relações para influenciar a distribuição das VMs.
+
+### 15.1. Pod Affinity
+
+Permite favorecer ou exigir que uma VM seja executada próxima a determinados Pods.
+
+O significado de proximidade depende da `topologyKey`.
+
+| TopologyKey | Domínio considerado |
+|---|---|
+| `kubernetes.io/hostname` | Mesmo servidor físico |
+| `topology.kubernetes.io/zone` | Mesma zona ou rack, conforme o mapeamento adotado |
+
+### 15.2. Pod Anti-Affinity
+
+Permite evitar que determinados workloads sejam concentrados no mesmo domínio.
+
+Considere três VMs convencionais pertencentes ao grupo:
+
+```yaml
+labels:
+  vm-group: aplicacao-critica
+```
+
+Podemos configurar uma preferência para evitar que sejam colocadas no mesmo servidor.
+
+```yaml
+spec:
+  template:
+    metadata:
+      labels:
+        vm-group: aplicacao-critica
+
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    vm-group: aplicacao-critica
+
+                topologyKey: kubernetes.io/hostname
+```
+
+O exemplo representa VMs convencionais do mesmo namespace.
+
+A intenção é produzir uma distribuição semelhante à seguinte.
+
+```mermaid
+flowchart TB
+    subgraph N1["Servidor físico worker-0"]
+        VM1["VM 01"]
+    end
+
+    subgraph N2["Servidor físico worker-2"]
+        VM2["VM 02"]
+    end
+
+    subgraph N3["Servidor físico worker-4"]
+        VM3["VM 03"]
+    end
+
+    GROUP["vm-group=aplicacao-critica"]
+
+    GROUP --> VM1
+    GROUP --> VM2
+    GROUP --> VM3
+```
+
+### 15.3. Anti-afinidade obrigatória versus preferencial
+
+Imagine três VMs com uma regra obrigatória que proíba duas delas de compartilhar o mesmo servidor.
+
+Se existirem apenas dois servidores elegíveis, a terceira VM não poderá ser agendada.
+
+| Situação | Anti-afinidade obrigatória | Anti-afinidade preferencial |
+|---|---|---|
+| Três VMs e três servidores disponíveis | Distribuição possível | Distribuição favorecida |
+| Três VMs e dois servidores disponíveis | Uma VM pode permanecer Pending | Compartilhamento pode ser permitido |
+| Manutenção de um servidor | Pode impedir a realocação | Maior flexibilidade |
+| Isolamento físico estrito | Mais apropriada | Não garante |
+
+Para uma plataforma HCP, precisamos equilibrar a distribuição física e a capacidade de recuperação após falhas.
+
+> **Importante para o HyperShift:** os exemplos de afinidade apresentados nesta seção utilizam o recurso VirtualMachine convencional. Para workers gerenciados pelo HyperShift, utilize os mecanismos suportados pelo NodePool. Evite editar diretamente as VMs geradas pelos controllers.
+
+---
+
+## 16. TopologySpreadConstraints — Distribuição entre servidores e racks
+
+Enquanto a anti-afinidade permite estabelecer relações de proximidade ou separação, as TopologySpreadConstraints permitem controlar o equilíbrio da distribuição de workloads entre diferentes domínios.
+
+Esse mecanismo é particularmente interessante para nosso cenário.
+
+### 16.1. Distribuição inadequada
+
+Considere um Hosted Cluster com seis workers virtuais.
+
+| Servidor | Rack | Workers virtuais |
+|---|---|---:|
+| worker-0 | rack-a | 4 |
+| worker-1 | rack-a | 1 |
+| worker-2 | rack-b | 1 |
+| worker-3 | rack-b | 0 |
+| worker-4 | rack-c | 0 |
+| worker-5 | rack-c | 0 |
+
+Distribuição por rack:
+
+```text
+rack-a   █████  5
+rack-b   █      1
+rack-c          0
+```
+
+Uma falha do rack-a poderia interromper cinco dos seis workers virtuais.
+
+### 16.2. Distribuição desejada
+
+| Servidor | Rack | Workers virtuais |
+|---|---|---:|
+| worker-0 | rack-a | 1 |
+| worker-1 | rack-a | 1 |
+| worker-2 | rack-b | 1 |
+| worker-3 | rack-b | 1 |
+| worker-4 | rack-c | 1 |
+| worker-5 | rack-c | 1 |
+
+```text
+rack-a   ██  2
+rack-b   ██  2
+rack-c   ██  2
+```
+
+Uma falha de servidor afetaria inicialmente um worker virtual.
+
+Uma falha de rack afetaria inicialmente dois workers virtuais.
+
+### 16.3. Principais parâmetros
+
+Exemplo didático de uma restrição de distribuição no nível de um Pod Kubernetes:
+
+```yaml
+spec:
+  topologySpreadConstraints:
+    - maxSkew: 1
+
+      topologyKey: topology.kubernetes.io/zone
+
+      whenUnsatisfiable: DoNotSchedule
+
+      labelSelector:
+        matchLabels:
+          workload-group: hc-prod-01
+```
+
+| Campo | Responsabilidade |
+|---|---|
+| `maxSkew` | Limita o desequilíbrio permitido entre domínios para a regra obrigatória |
+| `topologyKey` | Identifica a label que representa o domínio |
+| `whenUnsatisfiable` | Define o comportamento quando a restrição não puder ser atendida |
+| `labelSelector` | Identifica o conjunto de workloads considerado no cálculo |
+
+O valor de `maxSkew` deve ser maior que zero.
+
+### 16.4. Entendendo o maxSkew
+
+Considerando três domínios elegíveis e `maxSkew: 1`:
+
+| Rack A | Rack B | Rack C | Diferença | Distribuição equilibrada |
+|---:|---:|---:|---:|---|
+| 1 | 1 | 1 | 0 | Sim |
+| 2 | 1 | 1 | 1 | Sim |
+| 2 | 2 | 1 | 1 | Sim |
+| 3 | 1 | 1 | 2 | Não |
+| 4 | 2 | 0 | 4 | Não |
+
+Essa tabela ilustra o equilíbrio desejado entre domínios disponíveis. A avaliação real também depende dos critérios de elegibilidade e dos demais parâmetros da restrição.
+
+### 16.5. DoNotSchedule versus ScheduleAnyway
+
+| Opção | Comportamento |
+|---|---|
+| `DoNotSchedule` | Impede o novo agendamento quando a restrição obrigatória não pode ser satisfeita |
+| `ScheduleAnyway` | Favorece uma distribuição mais equilibrada, permitindo o agendamento mesmo quando o objetivo ideal não pode ser atendido |
+
+A escolha interfere diretamente na capacidade de recuperação diante de uma falha física.
+
+---
+
+## 17. Distribuição dos workers KubeVirt de Hosted Clusters
+
+O OpenShift Container Platform 4.22 possui uma documentação específica para distribuição das VMs de NodePools por meio de topology spread constraints.
+
+Segundo essa documentação:
+
+- As VMs KubeVirt de um NodePool são agendadas em servidores que possuam capacidade disponível.
+- Existe uma configuração de distribuição para favorecer múltiplos servidores.
+- Ainda assim, podem ocorrer situações em que várias VMs de um NodePool estejam concentradas no mesmo servidor.
+- O descheduler pode ser utilizado para manter continuamente o objetivo de distribuição.
+
+Essa última característica é particularmente importante.
+
+### 17.1. Scheduling inicial versus redistribuição contínua
+
+Imagine que temos a seguinte distribuição.
+
+```text
+worker-0   VM1  VM2  VM3
+worker-1   VM4
+worker-2   VM5
+worker-3   VM6
+worker-4
+worker-5
+```
+
+Essa situação pode aparecer, por exemplo, após uma sequência de manutenções, migrações ou alterações de disponibilidade dos servidores.
+
+Quando novos recursos ficam disponíveis, precisamos de um mecanismo que avalie a distribuição dos workloads já existentes.
+
+Esse é um dos papéis do **Kube Descheduler Operator**.
+
+```mermaid
+flowchart LR
+    CURRENT["Distribuição atual"]
+    DES["Descheduler"]
+    RULES["Avaliação das políticas"]
+    MOVE["Eviction / Migração"]
+    NEW["Nova distribuição"]
+
+    CURRENT --> DES
+    DES --> RULES
+    RULES --> MOVE
+    MOVE --> NEW
+```
+
+### 17.2. Perfis documentados para HCP
+
+A documentação de HCP sobre OpenShift Virtualization 4.22 apresenta dois perfis combinados.
+
+| Perfil | Finalidade |
+|---|---|
+| `SoftTopologyAndDuplicates` | Atuar sobre restrições flexíveis de distribuição e duplicação |
+| `KubeVirtRelieveAndMigrate` | Balancear utilização de recursos e utilizar estratégias apropriadas aos workloads KubeVirt |
+
+Exemplo baseado na configuração oficial:
+
+```yaml
+apiVersion: operator.openshift.io/v1
+kind: KubeDescheduler
+
+metadata:
+  name: cluster
+  namespace: openshift-kube-descheduler-operator
+
+spec:
+  mode: Automatic
+
+  managementState: Managed
+
+  deschedulingIntervalSeconds: 30
+
+  profiles:
+    - SoftTopologyAndDuplicates
+    - KubeVirtRelieveAndMigrate
+
+  profileCustomizations:
+    devDeviationThresholds: AsymmetricLow
+    devActualUtilizationProfile: PrometheusCPUCombined
+```
+
+O parâmetro:
+
+```yaml
+deschedulingIntervalSeconds: 30
+```
+
+estabelece o intervalo entre os ciclos de execução do descheduler no exemplo documentado.
+
+A documentação de virtualização informa que o descheduler não está disponível por padrão. É necessário instalar o Kube Descheduler Operator.
+
+Também informa que, após a instalação, as VMs migráveis podem ser elegíveis para eviction.
+
+> **Cuidado em produção:** não aplique automaticamente essa configuração em uma infraestrutura compartilhada. O modo `Automatic` pode resultar em movimentações de VMs e precisa ser avaliado juntamente com as condições de Live Migration, capacidade disponível e impacto sobre outros workloads.
+
+### 17.3. Limitação importante sobre distribuição por rack
+
+A documentação HCP consultada confirma o mecanismo de distribuição de VMs entre nodes e apresenta o uso do descheduler para manter as restrições.
+
+Entretanto, o procedimento específico não fornece um exemplo de configuração arbitrária de `topologySpreadConstraints` no recurso NodePool utilizando `topology.kubernetes.io/zone` para distribuir diretamente os workers entre racks.
+
+Portanto, não devemos presumir que a distribuição padrão do NodePool garante automaticamente equilíbrio entre racks.
+
+Precisamos validar as restrições efetivamente geradas nos Pods e utilizar os mecanismos suportados de localização dos NodePools para implementar nosso projeto de disponibilidade.
+
+---
+
+## 18. Estratégia recomendada — NodePools distribuídos por rack
+
+Como o HyperShift disponibiliza o parâmetro `--vm-node-selector`, podemos utilizar grupos de servidores identificados por labels para estabelecer uma distribuição física planejada.
+
+Considere nosso ambiente com três racks.
+
+| Rack | Servidores |
+|---|---|
+| rack-a | worker-0, worker-1 |
+| rack-b | worker-2, worker-3 |
+| rack-c | worker-4, worker-5 |
+
+Uma estratégia possível consiste em utilizar três NodePools para um Hosted Cluster.
+
+| NodePool | Servidores elegíveis | Réplicas |
+|---|---|---:|
+| `prod-rack-a` | rack-a | 2 |
+| `prod-rack-b` | rack-b | 2 |
+| `prod-rack-c` | rack-c | 2 |
+
+```mermaid
+flowchart TB
+    HC["Hosted Cluster hc-prod-01<br/>6 workers"]
+
+    NP1["NodePool prod-rack-a<br/>2 replicas"]
+    NP2["NodePool prod-rack-b<br/>2 replicas"]
+    NP3["NodePool prod-rack-c<br/>2 replicas"]
+
+    HC --> NP1
+    HC --> NP2
+    HC --> NP3
+
+    subgraph A["Rack A"]
+        W0["worker-0"]
+        W1["worker-1"]
+    end
+
+    subgraph B["Rack B"]
+        W2["worker-2"]
+        W3["worker-3"]
+    end
+
+    subgraph C["Rack C"]
+        W4["worker-4"]
+        W5["worker-5"]
+    end
+
+    NP1 --> W0
+    NP1 --> W1
+
+    NP2 --> W2
+    NP2 --> W3
+
+    NP3 --> W4
+    NP3 --> W5
+```
+
+A representação mostra os servidores elegíveis de cada grupo. A existência de dois servidores por rack não garante que os dois workers virtuais serão automaticamente separados entre eles.
+
+### 18.1. Seletores planejados
+
+Para o primeiro grupo:
+
+```bash
+--vm-node-selector workload-profile=virtualization,topology.kubernetes.io/zone=rack-a
+```
+
+Para o segundo:
+
+```bash
+--vm-node-selector workload-profile=virtualization,topology.kubernetes.io/zone=rack-b
+```
+
+Para o terceiro:
+
+```bash
+--vm-node-selector workload-profile=virtualization,topology.kubernetes.io/zone=rack-c
+```
+
+Esses trechos demonstram o princípio de seleção documentado para as VMs KubeVirt.
+
+A criação efetiva de múltiplos NodePools e seus manifests será abordada na Fase 4.
+
+### 18.2. Vantagens
+
+- Distribuição explícita da capacidade entre racks.
+- Facilidade para identificar o impacto de uma falha física.
+- Possibilidade de administrar a quantidade de workers por domínio.
+- Maior previsibilidade da localização das VMs.
+
+### 18.3. Desvantagens
+
+- Maior quantidade de NodePools para administrar.
+- Redução do conjunto de destinos de cada VM.
+- Necessidade de capacidade de contingência dentro de cada rack.
+- Menor flexibilidade para recuperação entre racks.
+- Maior complexidade durante expansão e manutenção.
+
+### 18.4. O problema das restrições excessivas
+
+Considere que o rack-a fique completamente indisponível.
+
+```mermaid
+flowchart TB
+    NP1["NodePool prod-rack-a"]
+
+    A["Rack A<br/>Indisponível"]
+    B["Rack B<br/>Capacidade disponível"]
+    C["Rack C<br/>Capacidade disponível"]
+
+    NP1 -->|"Único domínio permitido"| A
+
+    NP1 -.->|"Restrição de scheduling"| B
+    NP1 -.->|"Restrição de scheduling"| C
+
+    style A fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+Mesmo existindo capacidade livre nos racks B e C, os workers sujeitos ao seletor obrigatório do rack-a não poderão ser agendados fora dele enquanto essa configuração permanecer vigente.
+
+Esse é o principal compromisso de uma estratégia de distribuição baseada em seletores rígidos.
+
+### 18.5. Comparação de alternativas
+
+| Estratégia | Distribuição física | Flexibilidade de recuperação | Complexidade |
+|---|---|---|---|
+| NodePool único sem restrição adicional de rack | Depende do scheduling efetivo | Alta | Baixa |
+| NodePool único com grupo de servidores e descheduler | Favorece distribuição entre nodes | Alta | Média |
+| NodePools separados por rack | Explícita por domínio | Menor | Maior |
+
+Para nosso primeiro laboratório, recomendo começar com um único NodePool utilizando os seis servidores de virtualização e observar a distribuição real.
+
+Posteriormente, podemos comparar esse modelo com NodePools separados por rack e avaliar qual atende melhor aos requisitos de disponibilidade.
+
+---
+
+## 19. Dimensionamento prático do Management Cluster
+
+Vamos consolidar os conceitos anteriores em um exercício de planejamento.
+
+### 19.1. Capacidade física
+
+Considere seis servidores idênticos.
+
+| Recurso | Por servidor | Total |
+|---|---:|---:|
+| Cores físicos | 48 | 288 |
+| CPUs lógicas | 96 | 576 |
+| Memória física | 512 GiB | 3.072 GiB |
+
+Para simplificar o exercício, adotaremos uma capacidade de planejamento por servidor já descontando reservas para o sistema operacional, OpenShift, virtualização e outros consumidores.
+
+| Recurso | Capacidade disponível para VMs por servidor |
+|---|---:|
+| Orçamento de CPU para planejamento | 40 CPUs |
+| Memória | 460 GiB |
+
+Esses valores são premissas conservadoras do exercício. Não representam uma fórmula oficial de reserva da Red Hat.
+
+### 19.2. Perfil dos workers virtuais
+
+Cada worker terá:
+
+| Recurso | Valor |
+|---|---:|
+| vCPU | 8 |
+| Memória guest | 32 GiB |
+| Overhead estimado | 364 MiB |
+| Memória total estimada | 32,36 GiB |
+| Root disk | 120 GiB |
+
+### 19.3. Capacidade considerando somente CPU
+
+#### Cenário A — Proporção 1:1
+
+```text
+40 CPUs disponíveis ÷ 8 CPUs solicitadas
+= 5 VMs por servidor
+```
+
+#### Cenário B — Proporção 2:1
+
+```text
+8 vCPUs ÷ 2 = 4 CPUs solicitadas por VM
+
+40 CPUs disponíveis ÷ 4
+= 10 VMs por servidor
+```
+
+#### Cenário C — Proporção 4:1
+
+```text
+8 vCPUs ÷ 4 = 2 CPUs solicitadas por VM
+
+40 CPUs disponíveis ÷ 2
+= 20 VMs por servidor
+```
+
+### 19.4. Capacidade considerando memória
+
+Sem overcommit de memória:
+
+```text
+460 GiB ÷ 32,36 GiB
+≈ 14,21
+```
+
+Podemos acomodar teoricamente 14 VMs por servidor considerando exclusivamente esse orçamento de memória.
+
+### 19.5. Combinando os limitadores
+
+| CPU Ratio | Limite por CPU | Limite por memória | Capacidade teórica por servidor |
+|---|---:|---:|---:|
+| 1:1 | 5 | 14 | 5 |
+| 2:1 | 10 | 14 | 10 |
+| 4:1 | 20 | 14 | 14 |
+| 10:1 | 50 | 14 | 14 |
+
+Observe o resultado.
+
+A partir de determinado nível de compartilhamento de CPU, aumentar a proporção deixa de aumentar a quantidade de VMs que o servidor consegue acomodar.
+
+A memória passa a ser o recurso limitante.
+
+### 19.6. Capacidade teórica dos seis servidores
+
+| CPU Ratio | VMs por servidor | VMs nos seis servidores |
+|---|---:|---:|
+| 1:1 | 5 | 30 |
+| 2:1 | 10 | 60 |
+| 4:1 | 14 | 84 |
+| 10:1 | 14 | 84 |
+
+Esses números representam limites matemáticos simplificados do exercício.
+
+Ainda não consideramos:
+
+- Capacidade de contingência.
+- Distribuição real dos requests.
+- Fragmentação de recursos entre servidores.
+- Capacidade de IOPS e throughput.
+- Restrições de dispositivos.
+- Memória temporária durante migração.
+- Necessidades adicionais de processamento.
+- Desempenho mínimo exigido pelas aplicações.
+
+**A capacidade de scheduling calculada não representa automaticamente a capacidade segura de produção.**
+
+---
+
+## 20. Planejamento N+1 e perda de rack
+
+Uma infraestrutura destinada a Hospedar Control Planes precisa continuar operacional durante manutenção e determinados cenários de falha.
+
+Vamos utilizar o cenário hipotético de CPU 2:1, que permite acomodar matematicamente dez VMs por servidor.
+
+### 20.1. Capacidade sem contingência
+
+```text
+6 servidores × 10 VMs = 60 VMs
+```
+
+Se utilizarmos completamente essa capacidade, não teremos espaço planejado para retirar um servidor de operação.
+
+### 20.2. Capacidade N+1
+
+```text
+5 servidores × 10 VMs = 50 VMs
+```
+
+Mantendo no máximo 50 VMs na infraestrutura, existirão recursos agregados equivalentes à capacidade de um servidor.
+
+### 20.3. Capacidade para perda de um rack
+
+Cada rack possui dois servidores.
+
+```text
+4 servidores × 10 VMs = 40 VMs
+```
+
+Para que os quatro servidores remanescentes consigam acomodar a carga total, o ambiente precisaria operar com até 40 VMs nesse modelo simplificado.
+
+| Cenário | Servidores disponíveis | Capacidade teórica |
+|---|---:|---:|
+| Operação completa | 6 | 60 VMs |
+| Um servidor indisponível | 5 | 50 VMs |
+| Um rack indisponível | 4 | 40 VMs |
+
+```text
+Capacidade total        ██████████████████████████████ 60
+Capacidade N+1          █████████████████████████      50
+Perda de um rack        ████████████████████           40
+```
+
+Essa conta assume que todas as VMs podem ser realocadas nos servidores remanescentes e que as demais dependências continuam disponíveis.
+
+Seletores rígidos, incompatibilidade de CPU, redes indisponíveis ou problemas de armazenamento podem impedir a recuperação mesmo quando existe capacidade agregada suficiente.
+
+---
+
+## 21. Reserva de memória para Live Migration
+
+A documentação oficial apresenta uma orientação específica para estimar a memória adicional necessária durante operações de drain.
+
+A fórmula aproximada é:
+
+\[
+MemóriaReserva =
+NodesEmDrainSimultâneo
+\times
+MaiorSomaDeRequestsDeMemóriaDeVMsPorNode
+\]
+
+### 21.1. Exemplo
+
+Considere a seguinte utilização.
+
+| Servidor | Requests de memória das VMs |
+|---|---:|
+| worker-0 | 310 GiB |
+| worker-1 | 290 GiB |
+| worker-2 | 330 GiB |
+| worker-3 | 300 GiB |
+| worker-4 | 280 GiB |
+| worker-5 | 320 GiB |
+
+O maior valor é:
+
+```text
+330 GiB
+```
+
+Para realizar o drain de um servidor por vez:
+
+```text
+1 × 330 GiB = 330 GiB de reserva aproximada
+```
+
+Para dois servidores simultaneamente:
+
+```text
+2 × 330 GiB = 660 GiB de reserva aproximada
+```
+
+A documentação também informa que o número padrão de migrações simultâneas no cluster é cinco.
+
+Isso não significa que cinco servidores físicos completos possam ser drenados simultaneamente com segurança.
+
+São controles diferentes.
+
+### 21.2. Capacidade agregada versus capacidade utilizável
+
+Imagine que uma VM necessite de 64 GiB de memória.
+
+| Servidor | Memória disponível |
+|---|---:|
+| worker-0 | 20 GiB |
+| worker-1 | 20 GiB |
+| worker-2 | 20 GiB |
+| worker-3 | 20 GiB |
+| worker-4 | 20 GiB |
+| worker-5 | 20 GiB |
+| **Total** | **120 GiB** |
+
+Apesar de existirem 120 GiB disponíveis no conjunto, nenhum servidor possui capacidade individual para receber a VM de 64 GiB.
+
+Esse é um exemplo de fragmentação de capacidade.
+
+Durante o planejamento da Live Migration, precisamos verificar simultaneamente:
+
+- Capacidade agregada.
+- Capacidade individual de cada destino.
+- Compatibilidade de CPU.
+- Storage compartilhado.
+- Redes necessárias.
+- Restrições de scheduling.
+
+---
+
+## 22. Laboratório prático — Analisando a distribuição dos workers
+
+Quando nossos Hosted Clusters estiverem provisionados, poderemos utilizar os seguintes comandos para avaliar sua distribuição física.
+
+### 22.1. Inventário de servidores e racks
+
+```bash
+oc get nodes \
+  -L topology.kubernetes.io/zone \
+  -L workload-profile
+```
+
+### 22.2. Inventário de VMs
+
+```bash
+oc get vmi -A \
+  -o custom-columns='NAMESPACE:.metadata.namespace,VM:.metadata.name,NODE:.status.nodeName,PHASE:.status.phase'
+```
+
+### 22.3. Quantidade de VMIs por servidor
+
+```bash
+oc get vmi -A -o json | jq -r '
+  [
+    .items[]
+    | select(.status.nodeName != null)
+  ]
+  | group_by(.status.nodeName)[]
+  | [
+      .[0].status.nodeName,
+      length
+    ]
+  | @tsv
+'
+```
+
+Exemplo ilustrativo:
+
+```text
+worker-0    7
+worker-1    6
+worker-2    7
+worker-3    7
+worker-4    6
+worker-5    7
+```
+
+### 22.4. Relacionando VM, servidor e rack
+
+O exemplo abaixo consulta os nodes e as VMIs do Management Cluster e relaciona os dois conjuntos de informações.
+
+```bash
+jq -r -n \
+  --slurpfile nodes <(oc get nodes -o json) \
+  --slurpfile vmis <(oc get vmi -A -o json) '
+    (
+      $nodes[0].items
+      | map({
+          key: .metadata.name,
+          value: (
+            .metadata.labels["topology.kubernetes.io/zone"]
+            // "sem-zona"
+          )
+        })
+      | from_entries
+    ) as $zones
+
+    | $vmis[0].items[]
+
+    | select(.status.nodeName != null)
+
+    | [
+        .metadata.namespace,
+        .metadata.name,
+        .status.nodeName,
+        $zones[.status.nodeName]
+      ]
+
+    | @tsv
+  '
+```
+
+Esse comando utiliza `jq` e substituição de processos, disponível em shells como Bash e Zsh.
+
+Exemplo de saída:
+
+```text
+hc-prod-01   worker-vm-01   worker-0   rack-a
+hc-prod-01   worker-vm-02   worker-2   rack-b
+hc-prod-01   worker-vm-03   worker-4   rack-c
+hc-prod-02   worker-vm-01   worker-1   rack-a
+hc-prod-02   worker-vm-02   worker-3   rack-b
+hc-prod-02   worker-vm-03   worker-5   rack-c
+```
+
+Os nomes são ilustrativos e não representam uma convenção obrigatória de namespaces criada pelo HyperShift.
+
+Esse inventário será particularmente útil antes de realizar procedimentos de manutenção física.
+
+### 22.5. Inspecionando as regras de scheduling efetivamente aplicadas
+
+Localize um Pod virt-launcher e consulte:
+
+```bash
+oc get pod <virt-launcher> \
+  -n <namespace> \
+  -o json | jq '{
+    node: .spec.nodeName,
+    nodeSelector: .spec.nodeSelector,
+    affinity: .spec.affinity,
+    tolerations: .spec.tolerations,
+    topologySpreadConstraints: .spec.topologySpreadConstraints
+  }'
+```
+
+Esse é um dos comandos mais úteis para validar o resultado real do provisionamento de workers HCP.
+
+Ele permite verificar quais requisitos chegaram efetivamente ao Pod que será avaliado pelo scheduler.
+
+---
+
+## 23. Troubleshooting de scheduling
+
+### 23.1. Cenário 1 — VM não encontra servidor com memória suficiente
+
+```bash
+oc get vmi -A
+```
+
+```bash
+oc get pods -n <namespace>
+```
+
+Examine o Pod pendente:
+
+```bash
+oc describe pod <virt-launcher> \
+  -n <namespace>
+```
+
+Exemplo ilustrativo:
+
+```text
+Warning  FailedScheduling
+
+0/6 nodes are available:
+4 Insufficient memory,
+2 node(s) didn't match Pod's node affinity/selector.
+```
+
+Mesmo existindo seis servidores, apenas quatro atendem aos critérios de localização e nenhum deles possui a memória necessária.
+
+Investigue:
+
+```bash
+oc describe node worker-0
+```
+
+```bash
+oc adm top nodes
+```
+
+Compare os requests das VMs existentes com a capacidade allocatable.
+
+### 23.2. Cenário 2 — CPU disponível, mas worker Guaranteed não inicia
+
+Uma VM configurada com recursos garantidos pode exigir uma quantidade de CPU superior à capacidade disponível para scheduling.
+
+Verifique:
+
+```bash
+oc get pod <virt-launcher> \
+  -n <namespace> \
+  -o json | jq '{
+    qos: .status.qosClass,
+    containers: [
+      .spec.containers[]
+      | {
+          name: .name,
+          resources: .resources
+        }
+    ]
+  }'
+```
+
+Quando houver requisitos de CPU dedicada, verifique adicionalmente:
+
+```bash
+oc get nodes -L cpumanager
+```
+
+Investigue:
+
+- Quantidade de CPU solicitada.
+- Limits configurados.
+- Capacidade allocatable.
+- Configuração de CPU Manager.
+- Restrições adicionais da VMI.
+- Disponibilidade de servidores compatíveis.
+
+### 23.3. Cenário 3 — VMs concentradas em um único servidor
+
+Consulte:
+
+```bash
+oc get vmi -A -o wide
+```
+
+Depois examine as restrições dos respectivos Pods:
+
+```bash
+oc get pod <virt-launcher> \
+  -n <namespace> \
+  -o json | jq '.spec.topologySpreadConstraints'
+```
+
+Verifique também:
+
+```bash
+oc get nodes -L topology.kubernetes.io/zone
+```
+
+Quando o descheduler estiver instalado:
+
+```bash
+oc get kubedescheduler cluster \
+  -n openshift-kube-descheduler-operator \
+  -o yaml
+```
+
+Investigue:
+
+- Quais restrições são obrigatórias e quais são preferenciais.
+- Se todos os servidores possuem as labels esperadas.
+- Se os nodes alternativos possuem capacidade suficiente.
+- Se as VMs são migráveis.
+- Se o descheduler está configurado para os perfis apropriados.
+
+### 23.4. Cenário 4 — VM não encontra destino durante a manutenção
+
+Considere que o Management Cluster possui memória agregada suficiente, mas uma VM não consegue migrar.
+
+A investigação deve considerar a interseção dos requisitos.
+
+```mermaid
+flowchart TD
+    START["VM precisa de novo destino"]
+
+    CPU{"CPU compatível e disponível?"}
+    MEM{"Memória suficiente no mesmo node?"}
+    LABEL{"Seletores e afinidade atendidos?"}
+    NET{"Redes adicionais disponíveis?"}
+    STORAGE{"Storage compartilhado acessível?"}
+
+    OK["Destino potencialmente elegível"]
+    FAIL["Servidor inelegível"]
+
+    START --> CPU
+
+    CPU -->|Sim| MEM
+    CPU -->|Não| FAIL
+
+    MEM -->|Sim| LABEL
+    MEM -->|Não| FAIL
+
+    LABEL -->|Sim| NET
+    LABEL -->|Não| FAIL
+
+    NET -->|Sim| STORAGE
+    NET -->|Não| FAIL
+
+    STORAGE -->|Sim| OK
+    STORAGE -->|Não| FAIL
+```
+
+Essa análise conecta praticamente todos os assuntos estudados na Fase 3 até agora.
+
+---
+
+## 24. Recomendações para nossa arquitetura de produção
+
+Considerando a infraestrutura com seis servidores físicos distribuídos em três racks e múltiplos Hosted Clusters, adotaria inicialmente as seguintes diretrizes.
+
+| Decisão | Recomendação inicial |
+|---|---|
+| CPU compartilhada | Utilizar quando compatível com os requisitos dos workloads |
+| CPU garantida | Avaliar para clusters e aplicações sensíveis à contenção |
+| CPU dedicada | Reservar para necessidades comprovadas de isolamento e desempenho |
+| CPU overcommit | Medir o comportamento existente antes de ajustar |
+| Memory overcommit | Não habilitar inicialmente |
+| Overhead das VMs | Incorporar ao dimensionamento |
+| Servidores elegíveis | Selecionar explicitamente por labels |
+| Distribuição física | Verificar por servidor e rack |
+| Capacidade de manutenção | Planejar pelo menos a indisponibilidade de um servidor |
+| Perda de rack | Dimensionar conforme o requisito de continuidade do serviço |
+| Descheduler | Homologar antes de habilitar movimentações automáticas |
+| NUMA e Huge Pages | Aprofundar sob demanda |
+
+Não existe uma proporção universal de overcommit adequada para todos os ambientes.
+
+A escolha deve considerar:
+
+- Utilização média e de pico.
+- Simultaneidade dos picos entre Hosted Clusters.
+- Sensibilidade à latência.
+- Criticidade das aplicações.
+- Tempo de recuperação esperado.
+- Capacidade disponível durante manutenções.
+- Comportamento observado após a perda de servidores.
+
+Os comandos, saídas e cálculos de laboratório apresentados nesta aula são ilustrativos e não foram executados em um ambiente real. As fórmulas oficiais foram utilizadas como referência para construir os exemplos de planejamento.
+
+---
+
+## 25. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+- [ ] Por que existem dois níveis de scheduling na arquitetura HCP?
+- [ ] Qual é a diferença entre core físico, CPU lógica e vCPU?
+- [ ] Qual é a diferença entre vCPUs da VM e CPU request do virt-launcher?
+- [ ] Como calcular o CPU request utilizando `vmiCPUAllocationRatio`?
+- [ ] Qual é a diferença entre CPU compartilhada, garantida e dedicada?
+- [ ] Qual é o papel do CPU Manager?
+- [ ] Como calcular o overhead de memória de uma VM?
+- [ ] Quanto de memória adicional deve ser considerado para a plataforma de virtualização?
+- [ ] Quais são os riscos de utilizar overcommit de memória nos workers HCP?
+- [ ] Como limitar os servidores elegíveis de um NodePool?
+- [ ] Qual é a diferença entre afinidade obrigatória e preferencial?
+- [ ] Como a anti-afinidade pode influenciar a disponibilidade?
+- [ ] Qual é a finalidade de TopologySpreadConstraints?
+- [ ] Qual é a responsabilidade do descheduler?
+- [ ] Como distribuir workers entre racks utilizando grupos de servidores?
+- [ ] Por que capacidade agregada suficiente não garante scheduling?
+- [ ] Como estimar a reserva de memória necessária para Live Migration?
+- [ ] Como identificar quantos Hosted Clusters serão afetados pela indisponibilidade de um servidor?
+
+Com esses conhecimentos, estamos preparados para estudar a movimentação das VMs durante as operações de manutenção do Management Cluster.
+
+---
+
+## 26. Próxima aula
+
+Na **Aula 09 — Live Migration, eviction e manutenção dos servidores físicos**, reuniremos os conhecimentos de storage, networking, scheduling e capacidade computacional desenvolvidos nas aulas anteriores.
+
+Estudaremos:
+
+- Funcionamento interno da Live Migration.
+- VirtualMachineInstanceMigration.
+- Migração da memória e do estado de execução.
+- EvictionStrategy.
+- Comportamento durante `cordon` e `drain`.
+- Manutenção planejada dos servidores físicos.
+- Limites de migrações simultâneas.
+- Migração dos workers KubeVirt dos Hosted Clusters.
+- Diferenças entre manutenção planejada e falha abrupta.
+- Troubleshooting de migrações.
+- Impactos sobre aplicações durante upgrades do Management Cluster.
+
+**Pergunta sugerida para continuidade:**
+
+> Vamos continuar a Fase 3, Aula 09. Explique em profundidade a Live Migration, VirtualMachineInstanceMigration, EvictionStrategy, cordon, drain e manutenção dos servidores físicos no OpenShift Virtualization 4.22. Inclua o comportamento dos workers KubeVirt de HCP, requisitos de CPU, memória, storage e rede, diferenças entre manutenção planejada e falha abrupta e procedimentos de troubleshooting. Utilize exclusivamente o MCP da Red Hat.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Virtualization 4.22
+
+1. [Physical resource overhead requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cluster_resource_requirements)  
+   Fórmulas oficiais de overhead de memória por VM, consumo adicional dos componentes da plataforma, CPU e dispositivos especiais.
+
+2. [Overcommit CPUs to raise VM density](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_setting_cpu_allocation_ratio)  
+   Configuração do `vmiCPUAllocationRatio`, fórmula de cálculo dos requests de CPU e compartilhamento de recursos.
+
+3. [Enable dedicated resources and huge pages](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/optimize-virt_enable_dedicated_resources_and_huge_pages)  
+   CPU dedicada, requisitos de CPU Manager, exclusividade de processamento e Huge Pages.
+
+4. [Optimize VM workload density](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/optimize-virt_optimize_vm_workload_density)  
+   Overcommit de memória, classes de QoS, wasp-agent e mecanismos de aumento de densidade de VMs.
+
+5. [Use wasp-agent to increase VM workload density](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/optimize-virt_using_wasp_agent_to_configure_higher_vm_workload_density)  
+   Requisitos de preparação dos workers, configuração de swap e utilização do wasp-agent.
+
+6. [VM node placement with node affinity](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_example_vm_node_placement_node_affinity)  
+   Configuração de afinidade obrigatória e preferencial para máquinas virtuais.
+
+7. [VM node placement with pod affinity and pod anti-affinity](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_example_vm_node_placement_pod_affinity)  
+   Regras de proximidade e separação entre VMs e outros Pods.
+
+8. [Live migration requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-conditional_virt_live_migration_requirements_2)  
+   Compatibilidade de CPU, capacidade de memória, requisitos de rede e cálculo da reserva necessária durante operações de drain.
+
+### Red Hat OpenShift Container Platform 4.22
+
+9. [Example configurations for pod topology spread constraints](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-nodes_scheduler_pod_topology_spread_constraints_examples)  
+   Distribuição entre domínios de topologia, maxSkew e critérios de scheduling.
+
+10. [Requesting guaranteed CPU resources](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_virt_guaranteed_cpus_2)  
+    Solicitação de recursos garantidos de CPU para workers KubeVirt utilizando `--qos-class Guaranteed`.
+
+11. [Scheduling KubeVirt VMs on a set of nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-hcp_virt_sched_vms_deploying_hosted_control_planes_on_openshift_virtualization)  
+    Seleção de servidores físicos para VMs dos NodePools utilizando `--vm-node-selector`.
+
+12. [Spreading node pool VMs by using topologySpreadConstraint](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_topology_spread_constraint)  
+    Distribuição de workers KubeVirt, manutenção contínua das restrições de topologia e configuração dos perfis do Kube Descheduler Operator.
+
+---
+
