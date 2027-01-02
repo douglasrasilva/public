@@ -8997,3 +8997,2806 @@ Estudaremos:
 
 ---
 
+<a name="aula-04"></a>
+
+# Aula 04 — Instalação da CLI hcp, autenticação, permissões, Pull Secret, chaves SSH e Release Images
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 4 — HyperShift e provisionamento de Hosted Clusters**  
+**Versões de referência — OpenShift Container Platform 4.22, OpenShift Virtualization 4.22 e MCE 2.17**
+
+---
+
+## 1. Objetivo da aula
+
+Na aula anterior, preparamos a infraestrutura de DNS, Ingress, Wildcard Routes e Load Balancing necessária para hospedar múltiplos Hosted Clusters.
+
+Agora vamos preparar a estação administrativa e os artefatos utilizados durante o provisionamento do primeiro Hosted Cluster KubeVirt.
+
+Ao final desta aula, você deverá ser capaz de:
+
+- Compreender o papel da CLI `hcp` na arquitetura HyperShift.
+- Instalar a CLI compatível com o MCE 2.17.
+- Autenticar-se no Management Cluster.
+- Validar as permissões administrativas necessárias.
+- Organizar os kubeconfigs dos diferentes clusters.
+- Obter e validar o Pull Secret da Red Hat.
+- Preparar chaves SSH para os workers RHCOS.
+- Compreender o funcionamento das Release Images.
+- Identificar as versões suportadas pelo HyperShift Operator.
+- Selecionar uma Release Image do OpenShift 4.22.
+- Preparar variáveis de ambiente para o provisionamento.
+
+Nesta aula, **ainda não criaremos o Hosted Cluster**. Nosso objetivo é eliminar problemas relacionados a ferramentas, autenticação, permissões, credenciais e compatibilidade antes de iniciar o provisionamento.
+
+---
+
+## 2. Ambiente de referência
+
+Continuaremos utilizando a infraestrutura preparada nas aulas anteriores.
+
+### 2.1. Management Cluster
+
+| Componente | Configuração |
+|---|---|
+| Nome | `mgmt-01` |
+| Domínio | `example.com` |
+| Plataforma | Bare Metal IPI |
+| OpenShift | 4.22 |
+| OpenShift Virtualization | 4.22 |
+| MCE | 2.17 |
+| RHACM | Não instalado |
+| HyperShift Operator | Habilitado |
+| CNI | OVN-Kubernetes |
+| MetalLB | Configurado |
+| Wildcard Routes | Habilitadas |
+| Storage para VMs | `storage-virt` |
+| Storage para etcd | `storage-etcd` |
+| Estação administrativa | Provisioner RHEL 9.8 |
+| Arquitetura | x86_64 |
+
+### 2.2. Primeiro Hosted Cluster
+
+| Parâmetro | Configuração planejada |
+|---|---|
+| Nome | `hc-lab-01` |
+| Plataforma | KubeVirt |
+| OpenShift | 4.22 |
+| Arquitetura dos workers | amd64 |
+| Workers virtuais | 3 |
+| vCPU por worker | 8 |
+| Memória por worker | 32 GiB |
+| Disco por worker | 120 GiB |
+| Rede inicial | Pod Network padrão |
+| Ingress | Comportamento padrão do HCP |
+| Ambiente | Conectado à internet |
+
+Esses valores representam o planejamento do nosso laboratório. A disponibilidade efetiva dos recursos deverá ser confirmada antes da criação.
+
+---
+
+## 3. O que é a CLI hcp?
+
+A CLI `hcp`, ou Hosted Control Planes Command-Line Interface, é uma ferramenta disponibilizada pela Red Hat para facilitar o provisionamento e o gerenciamento inicial de Hosted Clusters.
+
+Ela permite executar operações sobre a API do HyperShift utilizando comandos parametrizados.
+
+Exemplo simplificado:
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-lab-01 \
+  --node-pool-replicas 3 \
+  --cores 8 \
+  --memory 32Gi \
+  ...
+```
+
+A partir dessas informações, são definidos os recursos necessários para representar o Hosted Cluster e seus NodePools.
+
+O HyperShift Operator assume a responsabilidade pela reconciliação desses recursos.
+
+### 3.1. Onde a CLI hcp é executada?
+
+A CLI pode ser executada na estação administrativa que possui conectividade e autenticação com o Management Cluster.
+
+Em nosso ambiente, utilizaremos o mesmo servidor RHEL 9.8 empregado como provisioner durante a instalação IPI Bare Metal.
+
+```mermaid
+flowchart TB
+    ADMIN[Administrador]
+
+    subgraph RHEL[Provisioner RHEL 9.8]
+        OC[CLI oc]
+        HCP[CLI hcp]
+        KCFG[Kubeconfig Management]
+        PS[Pull Secret]
+        SSH[Chave SSH pública]
+    end
+
+    subgraph MGMT[Management Cluster OCP 4.22]
+        API[Kubernetes API]
+
+        HC[HostedCluster]
+        NP[NodePool]
+
+        HO[HyperShift Operator]
+
+        subgraph CP[Hosted Control Plane]
+            CPO[Control Plane Operator]
+            KAPI[kube-apiserver]
+            ETCD[etcd]
+        end
+
+        subgraph VIRT[OpenShift Virtualization]
+            VM1[Worker VM 01]
+            VM2[Worker VM 02]
+            VM3[Worker VM 03]
+        end
+
+        API --> HC
+        API --> NP
+
+        HC --> HO
+        NP --> HO
+
+        HO --> CPO
+        CPO --> KAPI
+        CPO --> ETCD
+
+        NP -. Provisionamento .-> VIRT
+    end
+
+    ADMIN --> OC
+    ADMIN --> HCP
+
+    KCFG --> OC
+    KCFG --> HCP
+
+    PS --> HCP
+    SSH -. Quando configurada .-> HCP
+
+    OC --> API
+    HCP --> API
+```
+
+O provisioner funciona como estação de administração.
+
+Após a criação dos recursos, a reconciliação é conduzida pelos controllers executados no Management Cluster.
+
+Isso significa que a estação administrativa não precisa permanecer ligada para manter os Hosted Clusters funcionando.
+
+### 3.2. Comparação com o openshift-install
+
+Como você já possui experiência com IPI no VMware, uma comparação importante é entre o `openshift-install` e o `hcp`.
+
+| Característica | openshift-install | hcp |
+|---|---|---|
+| Finalidade principal | Instalar clusters tradicionais | Provisionar Hosted Clusters |
+| Infraestrutura de destino | Plataforma de infraestrutura | Management Cluster existente |
+| Configuração inicial | `install-config.yaml` | Parâmetros CLI e recursos HyperShift |
+| Control plane | Nodes dedicados no IPI tradicional | Pods hospedados no Management |
+| Workers | Máquinas da plataforma | NodePools |
+| Bootstrap | Infraestrutura de bootstrap tradicional | Orquestrado pela arquitetura HCP |
+| Gerenciamento posterior | APIs e Operators do cluster | HostedCluster, NodePool e Operators |
+| Dependência após criação | Instalador deixa de ser necessário | CLI deixa de ser necessária à reconciliação |
+
+Uma diferença especialmente importante é que, com HyperShift, a representação declarativa do cluster permanece disponível na API do Management Cluster.
+
+Isso favorece o gerenciamento centralizado de múltiplos clusters.
+
+### 3.3. CLI hcp e GitOps
+
+A documentação oficial posiciona a CLI `hcp` como ferramenta para iniciar a utilização de Hosted Control Planes.
+
+Para operações de Day 2, gerenciamento e configuração contínua, recomenda GitOps ou ferramentas próprias de automação.
+
+Para nosso aprendizado, adotaremos a seguinte evolução.
+
+| Etapa | Ferramenta |
+|---|---|
+| Primeiro provisionamento | `hcp` |
+| Inspeção dos recursos | `oc` |
+| Compreensão dos manifests | YAML |
+| Provisionamento declarativo | HostedCluster e NodePool |
+| Administração recorrente | `oc`, GitOps e automação |
+| Gerenciamento em escala | GitOps e APIs do HyperShift |
+
+Na Aula 06, estudaremos a representação declarativa dos recursos.
+
+---
+
+## 4. Quais ferramentas precisamos instalar?
+
+No provisioner RHEL 9.8, utilizaremos as seguintes ferramentas.
+
+| Ferramenta | Finalidade |
+|---|---|
+| `oc` | Administração do OpenShift |
+| `hcp` | Provisionamento de Hosted Clusters |
+| `jq` | Processamento de JSON |
+| `wget` | Download de arquivos |
+| `curl` | Testes de conectividade HTTP/HTTPS |
+| `tar` | Extração dos arquivos da CLI |
+| `ssh-keygen` | Geração de chaves SSH |
+| `dig` | Validação de DNS |
+| `virtctl` | Administração e diagnóstico das VMs |
+
+A CLI `virtctl` não é um pré-requisito para executar o comando básico de criação do Hosted Cluster, mas será útil durante o acompanhamento e troubleshooting dos workers virtuais.
+
+### 4.1. Verificar as ferramentas existentes
+
+```bash
+command -v oc
+command -v jq
+command -v wget
+command -v curl
+command -v tar
+command -v ssh-keygen
+command -v dig
+command -v virtctl
+```
+
+Podemos automatizar essa verificação.
+
+```bash
+for tool in oc jq wget curl tar ssh-keygen dig virtctl
+do
+  if command -v "$tool" >/dev/null 2>&1
+  then
+    echo "[OK] $tool"
+  else
+    echo "[AUSENTE] $tool"
+  fi
+done
+```
+
+### 4.2. Validar a CLI oc
+
+```bash
+oc version --client
+```
+
+Para nosso ambiente, utilizaremos uma CLI `oc` correspondente ao OpenShift 4.22.
+
+Depois da autenticação, validaremos também a versão do servidor.
+
+---
+
+## 5. Organizando a estação administrativa
+
+Antes de instalar a CLI e manipular credenciais, recomendo organizar uma estrutura de diretórios que permita administrar múltiplos Hosted Clusters sem misturar arquivos.
+
+Essa organização é uma proposta operacional para nosso laboratório.
+
+### 5.1. Estrutura recomendada
+
+```text
+~/hcp-lab/
+├── bin/
+├── downloads/
+├── management/
+│   └── kubeconfig
+├── credentials/
+│   └── pull-secret.json
+├── clusters/
+│   ├── hc-lab-01/
+│   │   ├── ssh/
+│   │   ├── manifests/
+│   │   ├── auth/
+│   │   └── logs/
+│   ├── hc-dev-01/
+│   ├── hc-hml-01/
+│   ├── hc-prod-01/
+│   └── hc-prod-02/
+└── scripts/
+```
+
+### 5.2. Criar os diretórios
+
+```bash
+umask 077
+
+export HCP_HOME="$HOME/hcp-lab"
+
+mkdir -p "$HCP_HOME"/{bin,downloads,management,credentials,scripts}
+
+mkdir -p "$HCP_HOME"/clusters/hc-lab-01/{ssh,manifests,auth,logs}
+```
+
+Restringir o acesso ao diretório principal:
+
+```bash
+chmod 700 "$HCP_HOME"
+```
+
+### 5.3. Por que utilizar umask 077?
+
+Durante o provisionamento, manipularemos arquivos potencialmente sensíveis.
+
+- Pull Secret.
+- Kubeconfigs.
+- Chaves SSH privadas.
+- Credenciais administrativas.
+- Secrets exportados.
+- Manifests que podem conter credenciais.
+
+A utilização de `umask 077` restringe as permissões padrão dos novos arquivos e diretórios criados na sessão.
+
+> **Atenção para seu repositório GitHub**
+>
+> Mantenha a documentação das aulas separada dos diretórios operacionais que contêm credenciais reais.
+>
+> Nunca publique Pull Secrets, kubeconfigs, tokens, chaves privadas ou manifests contendo Secrets reais.
+
+---
+
+## 6. Autenticação no Management Cluster
+
+A CLI `hcp` utiliza a configuração de acesso ao Kubernetes disponibilizada pelo kubeconfig.
+
+Não precisamos criar um mecanismo de autenticação exclusivo para o HyperShift.
+
+Utilizaremos as credenciais administrativas do Management Cluster.
+
+### 6.1. Configurar o kubeconfig
+
+Considerando que temos acesso ao kubeconfig administrativo gerado durante a instalação IPI Bare Metal:
+
+```bash
+install -m 600 \
+  /caminho/da/instalacao/auth/kubeconfig \
+  "$HCP_HOME/management/kubeconfig"
+```
+
+Definir a variável:
+
+```bash
+export MGMT_KUBECONFIG="$HCP_HOME/management/kubeconfig"
+```
+
+```bash
+export KUBECONFIG="$MGMT_KUBECONFIG"
+```
+
+Validar:
+
+```bash
+echo "$KUBECONFIG"
+```
+
+Resultado esperado:
+
+```text
+/home/admin/hcp-lab/management/kubeconfig
+```
+
+### 6.2. Alternativa utilizando oc login
+
+Em um ambiente com provedor de identidade configurado, podemos utilizar uma conta administrativa individual.
+
+```bash
+oc login \
+  https://api.mgmt-01.example.com:6443 \
+  -u administrador
+```
+
+A senha deverá ser informada interativamente.
+
+Em produção, prefira uma identidade administrativa individual e auditável, conforme a política de acesso da organização.
+
+### 6.3. Validar a identidade
+
+```bash
+oc whoami
+```
+
+Exemplo:
+
+```text
+administrador
+```
+
+Consultar o endpoint:
+
+```bash
+oc whoami --show-server
+```
+
+Resultado esperado:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+Consultar o contexto:
+
+```bash
+oc config current-context
+```
+
+Validar a comunicação:
+
+```bash
+oc get nodes
+```
+
+```bash
+oc get clusterversion
+```
+
+```bash
+oc version
+```
+
+### 6.4. Por que essa validação é especialmente importante em HCP?
+
+Depois que começarmos a provisionar Hosted Clusters, teremos diferentes APIs Kubernetes para administrar.
+
+```mermaid
+flowchart TB
+    ADMIN[Administrador]
+
+    OC[CLI oc]
+
+    K1[Kubeconfig Management]
+    K2[Kubeconfig HC-LAB-01]
+    K3[Kubeconfig HC-PROD-01]
+
+    API1[API Management]
+    API2[API HC-LAB-01]
+    API3[API HC-PROD-01]
+
+    ADMIN --> OC
+
+    OC --> K1
+    OC --> K2
+    OC --> K3
+
+    K1 --> API1
+    K2 --> API2
+    K3 --> API3
+```
+
+Cada kubeconfig fornece acesso a uma API específica.
+
+| Operação | Cluster de destino |
+|---|---|
+| Criar HostedCluster | Management Cluster |
+| Criar NodePool | Management Cluster |
+| Consultar HostedControlPlane | Management Cluster |
+| Consultar VMs KubeVirt | Management Cluster |
+| Consultar pods do control plane hospedado | Management Cluster |
+| Consultar nodes virtuais registrados | Hosted Cluster |
+| Consultar ClusterOperators do cluster hospedado | Hosted Cluster |
+| Criar aplicações | Hosted Cluster |
+| Consultar Routes das aplicações | Hosted Cluster |
+
+Essa separação será recorrente durante todas as próximas aulas.
+
+### 6.5. Recomendação operacional
+
+Ao administrar diferentes clusters, prefiro utilizar kubeconfigs explícitos para operações críticas.
+
+```bash
+oc --kubeconfig="$MGMT_KUBECONFIG" get nodes
+```
+
+Futuramente:
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" get nodes
+```
+
+Essa prática reduz a possibilidade de executar uma alteração no cluster errado.
+
+---
+
+## 7. Permissões necessárias para administrar Hosted Clusters
+
+A documentação do OpenShift 4.22 estabelece como pré-requisito o acesso administrativo ao Management Cluster configurado na variável `KUBECONFIG`.
+
+Para nosso laboratório, utilizaremos uma identidade com privilégios de `cluster-admin`.
+
+### 7.1. Por que são necessárias permissões administrativas?
+
+Durante o provisionamento, trabalharemos com recursos como:
+
+- Namespaces.
+- Secrets.
+- HostedClusters.
+- HostedControlPlanes.
+- NodePools.
+- ConfigMaps.
+- Recursos disponibilizados pelos Operators.
+- Recursos relacionados à infraestrutura de virtualização.
+
+A identidade que executa o provisionamento precisa possuir permissões adequadas para criar e consultar os recursos necessários.
+
+Os Operators, por sua vez, utilizam suas próprias ServiceAccounts durante a reconciliação.
+
+```mermaid
+flowchart LR
+    USER[Administrador]
+
+    HCP[CLI hcp]
+
+    API[Kubernetes API]
+
+    RBAC[RBAC do administrador]
+
+    HC[HostedCluster e NodePool]
+
+    HO[HyperShift Operator]
+
+    SA[ServiceAccount do Operator]
+
+    RES[Recursos reconciliados]
+
+    USER --> HCP
+    HCP --> API
+    API --> RBAC
+    RBAC --> HC
+    HC --> HO
+    SA --> HO
+    HO --> RES
+```
+
+É importante distinguir uma falha de autorização da identidade administrativa de uma falha de autorização do próprio Operator.
+
+### 7.2. Validar privilégios administrativos
+
+```bash
+oc auth can-i '*' '*' --all-namespaces
+```
+
+Resultado esperado para uma identidade com acesso administrativo completo:
+
+```text
+yes
+```
+
+### 7.3. Validar permissões específicas
+
+Consultar HostedClusters:
+
+```bash
+oc auth can-i list hostedclusters.hypershift.openshift.io \
+  --all-namespaces
+```
+
+Criar HostedClusters:
+
+```bash
+oc auth can-i create hostedclusters.hypershift.openshift.io \
+  -n tenant-hc-lab-01
+```
+
+Criar NodePools:
+
+```bash
+oc auth can-i create nodepools.hypershift.openshift.io \
+  -n tenant-hc-lab-01
+```
+
+Criar Secrets:
+
+```bash
+oc auth can-i create secrets \
+  -n tenant-hc-lab-01
+```
+
+Criar namespaces:
+
+```bash
+oc auth can-i create namespaces
+```
+
+Consultar HostedControlPlanes:
+
+```bash
+oc auth can-i list hostedcontrolplanes.hypershift.openshift.io \
+  --all-namespaces
+```
+
+Consultar a configuração de versões suportadas:
+
+```bash
+oc auth can-i get configmaps \
+  -n hypershift
+```
+
+Consultar downloads da console:
+
+```bash
+oc auth can-i get consoleclidownloads.console.openshift.io
+```
+
+Essas verificações constituem um diagnóstico preventivo. Elas não representam uma definição completa de RBAC mínimo para delegação do provisionamento.
+
+> **Limitação documental**
+>
+> Não foi possível confirmar uma matriz completa de permissões mínimas para uma identidade sem privilégios administrativos realizar todo o provisionamento KubeVirt com o MCE 2.17.
+>
+> Portanto, não utilizaremos um ClusterRole personalizado nesta etapa.
+
+---
+
+## 8. Validando o MCE e o HyperShift antes da instalação da CLI
+
+A CLI `hcp` é disponibilizada por meio da infraestrutura instalada pelo MCE.
+
+Antes de baixá-la, precisamos verificar se os componentes estudados na Aula 02 estão disponíveis.
+
+### 8.1. Verificar o MCE
+
+```bash
+oc get multiclusterengine
+```
+
+```bash
+oc get csv -n multicluster-engine
+```
+
+Resultado ilustrativo:
+
+```text
+NAME                               PHASE
+multicluster-engine.v2.17.x        Succeeded
+```
+
+### 8.2. Verificar o local-cluster
+
+```bash
+oc get managedclusters local-cluster
+```
+
+O Management Cluster deve estar importado e disponível para o MCE.
+
+### 8.3. Verificar o HyperShift Operator
+
+```bash
+oc get deployment -n hypershift
+```
+
+```bash
+oc get pods -n hypershift -o wide
+```
+
+```bash
+oc get events -n hypershift \
+  --sort-by=.lastTimestamp
+```
+
+### 8.4. Verificar os recursos da API
+
+```bash
+oc api-resources \
+  --api-group=hypershift.openshift.io
+```
+
+Devemos encontrar, entre outros recursos:
+
+```text
+hostedclusters
+hostedcontrolplanes
+nodepools
+```
+
+Podemos consultar individualmente os CRDs.
+
+```bash
+oc get crd hostedclusters.hypershift.openshift.io
+```
+
+```bash
+oc get crd hostedcontrolplanes.hypershift.openshift.io
+```
+
+```bash
+oc get crd nodepools.hypershift.openshift.io
+```
+
+### 8.5. Verificar a disponibilidade do download da CLI
+
+```bash
+oc get consoleclidownload hcp-cli-download
+```
+
+Se esse recurso estiver disponível, poderemos seguir o procedimento oficial de download da CLI pelo terminal.
+
+---
+
+## 9. Instalando a CLI hcp pela console
+
+A documentação do OpenShift 4.22 apresenta três métodos de obtenção da CLI.
+
+- Terminal.
+- Web Console.
+- Content Gateway.
+
+Para nosso ambiente conectado, estudaremos os dois primeiros.
+
+### 9.1. Acessar as ferramentas de linha de comando
+
+Na console do Management Cluster, acessar:
+
+```text
+Help (?)
+  └── Command Line Tools
+```
+
+Localizar:
+
+```text
+hcp
+```
+
+Selecionar o download correspondente ao sistema operacional e à arquitetura da estação administrativa.
+
+Para nosso laboratório:
+
+```text
+Linux x86_64
+```
+
+### 9.2. Extrair o arquivo
+
+Considerando que o arquivo foi salvo como `hcp.tar.gz`:
+
+```bash
+tar xvzf hcp.tar.gz
+```
+
+### 9.3. Definir permissão de execução
+
+```bash
+chmod +x hcp
+```
+
+### 9.4. Instalar no PATH
+
+O procedimento oficial apresenta:
+
+```bash
+sudo mv hcp /usr/local/bin/
+```
+
+### 9.5. Validar
+
+```bash
+command -v hcp
+```
+
+```bash
+hcp create cluster --help
+```
+
+A saída deverá apresentar as opções disponíveis para criação de Hosted Clusters, incluindo a plataforma KubeVirt.
+
+---
+
+## 10. Instalando a CLI hcp pelo terminal
+
+Este será o método preferencial para nosso laboratório.
+
+A vantagem é obter o endereço de download diretamente do Management Cluster que possui o MCE instalado.
+
+### 10.1. Entendendo o recurso ConsoleCLIDownload
+
+O OpenShift disponibiliza um recurso chamado `ConsoleCLIDownload`.
+
+Ele contém as informações utilizadas pela console para apresentar determinadas ferramentas disponíveis para download.
+
+Consultar todos os recursos existentes:
+
+```bash
+oc get consoleclidownload
+```
+
+Consultar especificamente a CLI `hcp`:
+
+```bash
+oc get ConsoleCLIDownload hcp-cli-download \
+  -o json | jq -r '.spec'
+```
+
+Esse é o comando apresentado na documentação oficial para identificar a URL de download.
+
+A saída deverá conter as informações e os links disponíveis para as plataformas suportadas.
+
+Também podemos visualizar apenas as entradas de download.
+
+```bash
+oc get consoleclidownload hcp-cli-download \
+  -o json | jq -r '.spec.links[] | [.text, .href] | @tsv'
+```
+
+A URL exata dependerá da instalação existente no Management Cluster.
+
+Não utilizaremos uma URL fixa de outro ambiente.
+
+### 10.2. Selecionar a URL para Linux x86_64
+
+Copie a URL correspondente ao Linux x86_64 apresentada pelo comando anterior.
+
+Para evitar inserir uma URL fictícia no procedimento:
+
+```bash
+read -r -p "URL da CLI hcp para Linux x86_64: " HCP_DOWNLOAD_URL
+```
+
+### 10.3. Realizar o download
+
+```bash
+cd "$HCP_HOME/downloads"
+```
+
+```bash
+wget -O hcp.tar.gz "$HCP_DOWNLOAD_URL"
+```
+
+Confirmar o arquivo:
+
+```bash
+ls -lh hcp.tar.gz
+```
+
+Verificar o conteúdo do pacote antes da extração:
+
+```bash
+tar -tzf hcp.tar.gz
+```
+
+### 10.4. Extrair e instalar
+
+```bash
+tar -xvzf hcp.tar.gz
+```
+
+```bash
+chmod +x hcp
+```
+
+Podemos seguir o método oficial de instalação global:
+
+```bash
+sudo mv hcp /usr/local/bin/
+```
+
+Ou manter a ferramenta disponível apenas para o usuário administrativo do nosso laboratório:
+
+```bash
+install -m 755 hcp "$HCP_HOME/bin/hcp"
+```
+
+Nesse segundo caso, executar a instalação local em vez da movimentação global.
+
+Adicionar o diretório ao PATH:
+
+```bash
+export PATH="$HCP_HOME/bin:$PATH"
+```
+
+Para nosso cenário, utilizaremos a instalação local.
+
+### 10.5. Validar a instalação
+
+```bash
+command -v hcp
+```
+
+Resultado esperado:
+
+```text
+/home/admin/hcp-lab/bin/hcp
+```
+
+Consultar a versão:
+
+```bash
+hcp version
+```
+
+Consultar os comandos disponíveis:
+
+```bash
+hcp --help
+```
+
+Consultar as plataformas disponíveis:
+
+```bash
+hcp create cluster --help
+```
+
+Consultar as opções específicas do KubeVirt:
+
+```bash
+hcp create cluster kubevirt --help
+```
+
+Esse último comando será uma das nossas principais referências operacionais durante o provisionamento.
+
+Ele permite verificar os parâmetros efetivamente disponibilizados pelo binário instalado em nosso ambiente.
+
+---
+
+## 11. Compatibilidade entre hcp, HyperShift, MCE e OpenShift
+
+Esse é um dos assuntos mais importantes desta aula.
+
+Na arquitetura tradicional, estamos acostumados a associar o instalador `openshift-install` à versão do OpenShift que desejamos instalar.
+
+No HyperShift, precisamos considerar componentes que possuem ciclos de versão relacionados, mas distintos.
+
+### 11.1. Componentes envolvidos
+
+| Componente | Responsabilidade |
+|---|---|
+| Management Cluster | Executa a infraestrutura compartilhada |
+| MCE | Disponibiliza uma distribuição suportada do HyperShift |
+| HyperShift Operator | Reconcilia HostedClusters e NodePools |
+| CLI hcp | Permite solicitar o provisionamento |
+| Control Plane Operator | Gerencia os componentes do control plane hospedado |
+| Release Image | Define a versão do OpenShift do Hosted Cluster |
+
+```mermaid
+flowchart TB
+    MGMT[Management Cluster<br/>OCP 4.22]
+
+    MCE[MCE 2.17]
+
+    HO[HyperShift Operator]
+
+    CLI[CLI hcp]
+
+    CM[ConfigMap<br/>supported-versions]
+
+    IMG[Release Image<br/>OCP 4.22]
+
+    HC[Hosted Cluster<br/>hc-lab-01]
+
+    MGMT --> MCE
+
+    MCE --> HO
+    MCE --> CLI
+
+    HO --> CM
+
+    CLI --> HC
+    IMG --> HC
+
+    HO --> HC
+```
+
+### 11.2. Matriz de compatibilidade do MCE 2.17
+
+De acordo com a matriz de suporte de Hosted Control Planes do OpenShift 4.22:
+
+| Management Cluster | MCE 2.17 |
+|---|---|
+| OCP 4.20 | Suportado |
+| OCP 4.21 | Suportado |
+| OCP 4.22 | Suportado |
+
+Para os Hosted Clusters, a matriz apresenta:
+
+| Versão do Hosted Cluster | HyperShift incluído no MCE 2.17 |
+|---|---|
+| OCP 4.19 | Não suportado |
+| OCP 4.20 | Suportado |
+| OCP 4.21 | Suportado |
+| OCP 4.22 | Suportado |
+
+Isso permite, em princípio, utilizar o mesmo Management Cluster para hospedar clusters de diferentes versões suportadas.
+
+```text
+Management Cluster OCP 4.22
+     |
+     +-- MCE 2.17
+     |
+     +-- HyperShift Operator
+            |
+            +-- HC-PROD-01  OCP 4.20
+            |
+            +-- HC-PROD-02  OCP 4.21
+            |
+            +-- HC-LAB-01   OCP 4.22
+```
+
+Ainda precisamos verificar os requisitos específicos da plataforma e as versões aceitas pelo Operator efetivamente instalado.
+
+### 11.3. Consultar as versões suportadas pelo HyperShift Operator
+
+O HyperShift Operator cria um ConfigMap chamado:
+
+```text
+supported-versions
+```
+
+Namespace:
+
+```text
+hypershift
+```
+
+Consultar:
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o yaml
+```
+
+A documentação apresenta a seguinte estrutura:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: supported-versions
+  namespace: hypershift
+  labels:
+    hypershift.openshift.io/supported-versions: "true"
+data:
+  supported-versions: '{"versions":["4.22"]}'
+```
+
+O exemplo acima ilustra a estrutura do recurso. A lista real deverá ser obtida no Management Cluster.
+
+Para visualizar somente as versões:
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o jsonpath='{.data.supported-versions}' \
+  | jq .
+```
+
+Uma saída possível para nosso cenário seria:
+
+```json
+{
+  "versions": [
+    "4.20",
+    "4.21",
+    "4.22"
+  ]
+}
+```
+
+Validar especificamente a presença da versão 4.22:
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o jsonpath='{.data.supported-versions}' \
+  | jq -e '.versions | index("4.22") != null'
+```
+
+Resultado esperado:
+
+```text
+true
+```
+
+> **Ponto de atenção**
+>
+> Não altere manualmente o ConfigMap `supported-versions` para tentar habilitar uma versão ausente.
+>
+> Esse recurso representa as versões declaradas pelo HyperShift Operator instalado.
+
+### 11.4. Consultar a compatibilidade da CLI
+
+```bash
+hcp version
+```
+
+Segundo a documentação, esse comando informa a versão mais recente do OpenShift suportada pela CLI considerando o kubeconfig utilizado.
+
+Devemos confrontar três informações:
+
+1. Matriz oficial de suporte.
+2. ConfigMap `supported-versions`.
+3. Resultado de `hcp version`.
+
+O objetivo é evitar utilizar uma CLI obtida de outro ambiente ou de uma distribuição incompatível.
+
+### 11.5. Por que baixar a CLI do próprio Management Cluster?
+
+Imagine que um administrador possua dois ambientes.
+
+| Ambiente | Management Cluster | MCE |
+|---|---|---|
+| Ambiente A | OCP 4.21 | 2.11 |
+| Ambiente B | OCP 4.22 | 2.17 |
+
+Se ele reutilizar indiscriminadamente o mesmo binário `hcp` nos dois ambientes, poderá encontrar diferenças nos parâmetros disponíveis ou nas APIs esperadas.
+
+Minha recomendação é obter a CLI pelo MCE correspondente e repetir a validação após atualizações relevantes do ambiente.
+
+---
+
+## 12. Preparando o Pull Secret da Red Hat
+
+O Pull Secret é um dos principais pré-requisitos para a criação do Hosted Cluster.
+
+Ele contém credenciais utilizadas para autenticação nos serviços de distribuição de imagens.
+
+A documentação específica de HCP sobre OpenShift Virtualization 4.22 exige um Pull Secret válido para o repositório:
+
+```text
+quay.io/openshift-release-dev
+```
+
+### 12.1. Onde obter o Pull Secret?
+
+A Red Hat disponibiliza o arquivo na Hybrid Cloud Console.
+
+[Red Hat Hybrid Cloud Console — Pull Secret](https://console.redhat.com/openshift/install/pull-secret)
+
+Utilize uma conta autorizada da organização.
+
+Faça o download do arquivo e armazene-o em local protegido.
+
+### 12.2. Armazenar o arquivo
+
+Considerando que o arquivo foi baixado para o diretório `Downloads`:
+
+```bash
+install -m 600 \
+  "$HOME/Downloads/pull-secret.txt" \
+  "$HCP_HOME/credentials/pull-secret.json"
+```
+
+Criar a variável:
+
+```bash
+export PULL_SECRET="$HCP_HOME/credentials/pull-secret.json"
+```
+
+Validar as permissões:
+
+```bash
+ls -l "$PULL_SECRET"
+```
+
+Resultado esperado:
+
+```text
+-rw------- 1 admin admin ... pull-secret.json
+```
+
+### 12.3. Estrutura do Pull Secret
+
+Exemplo sanitizado:
+
+```json
+{
+  "auths": {
+    "quay.io": {
+      "auth": "<credencial-codificada>"
+    },
+    "registry.redhat.io": {
+      "auth": "<credencial-codificada>"
+    },
+    "registry.connect.redhat.com": {
+      "auth": "<credencial-codificada>"
+    },
+    "cloud.openshift.com": {
+      "auth": "<credencial-codificada>"
+    }
+  }
+}
+```
+
+O conteúdo real pode conter outros registros.
+
+Os valores de autenticação devem ser tratados como credenciais confidenciais.
+
+### 12.4. Validar a estrutura JSON
+
+Não precisamos exibir o conteúdo do Pull Secret para verificar sua estrutura.
+
+```bash
+jq empty "$PULL_SECRET"
+```
+
+Se o arquivo possuir JSON válido, o comando finalizará sem apresentar erros.
+
+Validar o objeto `auths`:
+
+```bash
+jq -e '.auths | type == "object"' "$PULL_SECRET"
+```
+
+Resultado esperado:
+
+```text
+true
+```
+
+Listar apenas os nomes dos registries:
+
+```bash
+jq -r '.auths | keys[]' "$PULL_SECRET"
+```
+
+Exemplo:
+
+```text
+cloud.openshift.com
+quay.io
+registry.connect.redhat.com
+registry.redhat.io
+```
+
+Verificar especificamente a existência da entrada do Quay:
+
+```bash
+jq -e '.auths | has("quay.io")' "$PULL_SECRET"
+```
+
+Resultado esperado:
+
+```text
+true
+```
+
+Essa verificação confirma apenas a presença da entrada. Ela não comprova que as credenciais continuam válidas.
+
+### 12.5. Como o Pull Secret participa do provisionamento?
+
+```mermaid
+flowchart TB
+    PS[Pull Secret local]
+
+    CLI[CLI hcp]
+
+    SECRET[Secret no Management Cluster]
+
+    HC[HostedCluster]
+
+    CP[Componentes do Hosted Control Plane]
+
+    VM[Workers RHCOS]
+
+    REG[Registries de imagens]
+
+    PS --> CLI
+    CLI --> SECRET
+
+    HC --> SECRET
+
+    SECRET -. Credenciais .-> CP
+    SECRET -. Distribuição de credenciais .-> VM
+
+    CP --> REG
+    VM --> REG
+```
+
+Durante a criação, informaremos o caminho do arquivo utilizando:
+
+```bash
+--pull-secret "$PULL_SECRET"
+```
+
+O HyperShift utiliza essa informação no processo de configuração do Hosted Cluster.
+
+O arquivo local não precisa ser disponibilizado por um servidor HTTP ou compartilhamento de rede.
+
+### 12.6. Pull Secret do Management Cluster e dos Hosted Clusters
+
+O Management Cluster já possui seu próprio Pull Secret global.
+
+Podemos confirmar a existência do recurso sem exibir as credenciais.
+
+```bash
+oc get secret pull-secret \
+  -n openshift-config
+```
+
+Entretanto, a documentação de criação do Hosted Cluster KubeVirt prevê o fornecimento explícito do arquivo pelo parâmetro `--pull-secret`.
+
+Portanto, devemos preparar esse artefato mesmo que o Management Cluster já consiga realizar downloads de imagens normalmente.
+
+### 12.7. Impacto de um Pull Secret inválido
+
+Problemas de autenticação nos registries podem afetar diferentes etapas.
+
+- Inspeção da Release Image.
+- Obtenção das imagens dos componentes.
+- Inicialização de pods.
+- Provisionamento dos workers.
+- Reconciliação do Hosted Cluster.
+
+Entre os sintomas que devemos investigar estão:
+
+```text
+Unauthorized
+```
+
+```text
+Authentication required
+```
+
+```text
+ErrImagePull
+```
+
+```text
+ImagePullBackOff
+```
+
+Esses sintomas também podem ter outras causas, como DNS, conectividade, certificados ou referências incorretas de imagens.
+
+Por isso, realizaremos um teste adicional da Release Image antes do provisionamento.
+
+---
+
+## 13. Preparando as chaves SSH
+
+Durante a instalação tradicional do OpenShift, podemos fornecer uma chave SSH pública para permitir acesso administrativo aos nodes RHCOS.
+
+Esse acesso é particularmente útil em situações de troubleshooting e recuperação.
+
+No nosso ambiente, os workers serão máquinas virtuais RHCOS executadas pelo OpenShift Virtualization.
+
+### 13.1. Qual é o objetivo da chave SSH?
+
+Permitir acesso administrativo ao sistema operacional dos workers quando essa configuração estiver habilitada e houver conectividade.
+
+Exemplos de situações nas quais esse acesso pode ser útil:
+
+- Worker não consegue concluir o bootstrap.
+- Kubelet não registra o node.
+- Falha de comunicação com a API.
+- Problemas na inicialização do RHCOS.
+- Necessidade de análise direta do sistema operacional.
+
+A preparação da chave é uma medida preventiva.
+
+### 13.2. Gerar uma chave dedicada ao Hosted Cluster
+
+Para nosso laboratório, considerando um ambiente sem FIPS, utilizaremos Ed25519.
+
+```bash
+export HC_NAME="hc-lab-01"
+```
+
+```bash
+export HC_DIR="$HCP_HOME/clusters/$HC_NAME"
+```
+
+```bash
+ssh-keygen \
+  -t ed25519 \
+  -C "admin@hc-lab-01" \
+  -f "$HC_DIR/ssh/id_ed25519"
+```
+
+O comando solicitará uma passphrase.
+
+Para uma chave administrativa persistente, recomendo protegê-la com uma passphrase adequada.
+
+Serão gerados dois arquivos.
+
+```text
+id_ed25519
+id_ed25519.pub
+```
+
+| Arquivo | Finalidade |
+|---|---|
+| `id_ed25519` | Chave privada |
+| `id_ed25519.pub` | Chave pública |
+
+Apenas a chave pública deve ser fornecida ao processo de provisionamento.
+
+### 13.3. Ajustar permissões
+
+```bash
+chmod 700 "$HC_DIR/ssh"
+```
+
+```bash
+chmod 600 "$HC_DIR/ssh/id_ed25519"
+```
+
+```bash
+chmod 644 "$HC_DIR/ssh/id_ed25519.pub"
+```
+
+Definir as variáveis:
+
+```bash
+export SSH_PRIVATE_KEY="$HC_DIR/ssh/id_ed25519"
+```
+
+```bash
+export SSH_PUBLIC_KEY="$HC_DIR/ssh/id_ed25519.pub"
+```
+
+### 13.4. Validar a chave
+
+```bash
+ssh-keygen -lf "$SSH_PUBLIC_KEY"
+```
+
+Exemplo de resultado:
+
+```text
+256 SHA256:xxxxxxxxxxxxxxxx admin@hc-lab-01 (ED25519)
+```
+
+A impressão digital permite identificar a chave sem divulgar a chave privada.
+
+### 13.5. Ambientes com FIPS
+
+A documentação do OpenShift 4.22 orienta utilizar algoritmos compatíveis com FIPS quando esse modo estiver habilitado.
+
+Nesse cenário, utilizar RSA ou ECDSA.
+
+Exemplo com RSA:
+
+```bash
+ssh-keygen \
+  -t rsa \
+  -b 4096 \
+  -C "admin@hc-lab-01" \
+  -f "$HC_DIR/ssh/id_rsa"
+```
+
+Se essa alternativa for adotada, ajuste também as variáveis que apontam para os arquivos.
+
+### 13.6. A chave SSH é obrigatória para o hcp create cluster kubevirt?
+
+Aqui precisamos fazer uma distinção importante.
+
+O procedimento oficial de criação de Hosted Clusters KubeVirt do OpenShift 4.22 apresenta parâmetros como:
+
+```text
+--name
+--node-pool-replicas
+--pull-secret
+--memory
+--cores
+--etcd-storage-class
+--arch
+--release-image
+```
+
+O parâmetro `--ssh-key` não aparece no procedimento específico de KubeVirt consultado.
+
+A documentação de outras plataformas de Hosted Clusters apresenta esse parâmetro, mas isso não é suficiente para presumir que ele possui o mesmo comportamento na plataforma KubeVirt.
+
+Portanto, devemos verificar a CLI efetivamente instalada.
+
+```bash
+hcp create cluster kubevirt --help | grep -i ssh
+```
+
+Também podemos consultar a API disponibilizada pelo Operator.
+
+```bash
+oc explain hostedcluster.spec.sshKey
+```
+
+Se a opção `--ssh-key` estiver disponível e sua descrição confirmar o uso de uma chave pública, poderemos utilizá-la conforme a sintaxe apresentada pela CLI.
+
+```bash
+--ssh-key "$SSH_PUBLIC_KEY"
+```
+
+> **Limitação documental**
+>
+> A preparação da chave SSH está contemplada nesta aula como medida operacional. Não foi possível confirmar, no procedimento oficial específico de KubeVirt 4.22, que o parâmetro `--ssh-key` seja obrigatório ou esteja disponível em todas as distribuições da CLI.
+>
+> Não adicionaremos esse parâmetro automaticamente ao comando de provisionamento sem essa validação.
+
+### 13.7. A chave SSH garante acesso direto às VMs?
+
+Não necessariamente.
+
+Precisamos considerar também a conectividade entre a estação administrativa e a rede das VMs.
+
+Como estudamos na Fase 3, uma máquina virtual conectada à Pod Network pode não possuir um endereço diretamente alcançável pela rede administrativa externa.
+
+Portanto, devemos distinguir dois requisitos.
+
+| Requisito | Finalidade |
+|---|---|
+| Chave SSH autorizada | Autenticar o usuário no sistema operacional |
+| Caminho de rede disponível | Permitir que a conexão alcance o sistema operacional |
+
+Também poderemos utilizar os mecanismos de console do OpenShift Virtualization durante o diagnóstico dos workers.
+
+---
+
+## 14. Entendendo as Release Images do OpenShift
+
+Este é o principal conceito técnico que precisamos dominar antes da criação do Hosted Cluster.
+
+Uma Release Image representa uma determinada versão do OpenShift Container Platform e referencia os componentes que fazem parte daquela distribuição.
+
+Exemplo de referência:
+
+```text
+quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+O valor `<patch>` deverá ser substituído por uma versão efetivamente publicada e validada.
+
+### 14.1. Decomposição da referência
+
+```text
+quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+| Parte | Finalidade |
+|---|---|
+| `quay.io` | Registry |
+| `openshift-release-dev` | Organização |
+| `ocp-release` | Repositório da Release Image |
+| `4.22` | Versão minor |
+| `<patch>` | Atualização de manutenção |
+| `multi` | Referência multi-arquitetura |
+
+A documentação de criação KubeVirt 4.22 utiliza como exemplo uma Release Image `4.20.14-multi`.
+
+Em nosso laboratório, selecionaremos uma Release Image da série 4.22.
+
+Não utilizaremos a versão de exemplo de outra minor como alvo de instalação.
+
+### 14.2. Release Image e imagem de disco RHCOS
+
+É importante não confundir esses dois conceitos.
+
+| Característica | Release Image | Imagem RHCOS |
+|---|---|---|
+| Finalidade | Representar a distribuição do OpenShift | Inicializar o sistema operacional do worker |
+| Tipo de utilização | Provisionamento e gerenciamento da versão | Disco ou imagem de boot da VM |
+| Consumidores | Componentes responsáveis pelo provisionamento | Máquina virtual |
+| Relação com NodePool | Define a versão dos componentes do cluster e dos nodes | Fornece o sistema operacional do worker |
+
+A Release Image informada ao HyperShift não é um arquivo QCOW2 ou ISO que precisamos importar manualmente no OpenShift Virtualization.
+
+O provisionamento das máquinas virtuais e de seus discos integra-se aos mecanismos de infraestrutura estudados na Fase 3.
+
+### 14.3. Relação entre Release Image e Hosted Cluster
+
+```mermaid
+flowchart TB
+    IMG[Release Image OCP 4.22]
+
+    HC[HostedCluster]
+
+    NP[NodePool]
+
+    HO[HyperShift Operator]
+
+    CPO[Control Plane Operator]
+
+    CP[Componentes do Control Plane]
+
+    WORKERS[Workers RHCOS]
+
+    IMG --> HC
+    IMG --> NP
+
+    HC --> HO
+    HO --> CPO
+
+    CPO --> CP
+
+    NP --> WORKERS
+```
+
+Quando criarmos nosso primeiro cluster, selecionaremos explicitamente a versão desejada utilizando:
+
+```bash
+--release-image "$RELEASE_IMAGE"
+```
+
+O objetivo é tornar o provisionamento reproduzível e evitar dependência de uma seleção implícita de versão.
+
+### 14.4. A versão do Hosted Cluster precisa ser igual à do Management Cluster?
+
+Não.
+
+A documentação informa que a versão do Hosted Cluster depende das versões suportadas pelo HyperShift Operator disponibilizado pelo MCE.
+
+Não existe uma relação direta que obrigue os dois clusters a utilizar exatamente a mesma versão.
+
+Em nosso laboratório, adotaremos OCP 4.22 nos dois lados para reduzir variáveis durante o primeiro provisionamento.
+
+---
+
+## 15. Selecionando a Release Image para o hc-lab-01
+
+Inicialmente, queremos uma versão da seguinte série:
+
+```text
+4.22.z
+```
+
+Onde `z` representa uma atualização de manutenção publicada.
+
+### 15.1. Consultar a versão atual do Management Cluster
+
+```bash
+oc get clusterversion version \
+  -o jsonpath='{.status.desired.version}{"\n"}'
+```
+
+Consultar sua imagem:
+
+```bash
+oc get clusterversion version \
+  -o jsonpath='{.status.desired.image}{"\n"}'
+```
+
+Também podemos consultar o histórico.
+
+```bash
+oc get clusterversion version \
+  -o json | jq '.status.history[0:3]'
+```
+
+Essa consulta permite identificar uma versão já utilizada pelo Management Cluster.
+
+Ela pode servir como ponto de partida para nosso laboratório, desde que a versão seja compatível com o Hosted Cluster e sua plataforma.
+
+### 15.2. Definir a versão desejada
+
+Uma possibilidade para o laboratório é selecionar a mesma versão de manutenção do Management Cluster.
+
+```bash
+export OCP_VERSION=$(
+  oc get clusterversion version \
+    -o jsonpath='{.status.desired.version}'
+)
+```
+
+Consultar:
+
+```bash
+echo "$OCP_VERSION"
+```
+
+Antes de prosseguir, confirme que corresponde à série 4.22 e que o Management Cluster está estabilizado.
+
+```bash
+oc get clusterversion
+```
+
+### 15.3. Construir a referência da Release Image
+
+```bash
+export RELEASE_REPOSITORY="quay.io/openshift-release-dev/ocp-release"
+```
+
+```bash
+export RELEASE_IMAGE="${RELEASE_REPOSITORY}:${OCP_VERSION}-multi"
+```
+
+Consultar:
+
+```bash
+echo "$RELEASE_IMAGE"
+```
+
+Formato esperado:
+
+```text
+quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+A existência da tag construída deverá ser validada antes de utilizá-la.
+
+> **Importante**
+>
+> A matriz de suporte confirma a compatibilidade da série 4.22. Ela não confirma, isoladamente, que qualquer tag construída localmente esteja disponível no registry.
+>
+> Por esse motivo, não fixaremos nesta aula um número de patch arbitrário.
+
+### 15.4. Arquitetura amd64 e imagem multi
+
+Nosso ambiente físico utiliza processadores x86_64.
+
+Na CLI `hcp`, a arquitetura correspondente será:
+
+```bash
+--arch amd64
+```
+
+A documentação informa que `amd64` é o valor padrão para a opção `--arch` do NodePool.
+
+Usaremos o parâmetro explicitamente para documentar a escolha.
+
+| Contexto | Identificação |
+|---|---|
+| Arquitetura dos servidores | x86_64 |
+| Arquitetura Kubernetes | amd64 |
+| Parâmetro do NodePool | `--arch amd64` |
+| Release Image planejada | `-multi` |
+
+A escolha de uma Release Image multi-arquitetura não altera a arquitetura física dos servidores nem elimina a necessidade de compatibilidade com a plataforma.
+
+---
+
+## 16. Validando a Release Image antes do provisionamento
+
+A CLI `oc` disponibiliza o comando:
+
+```bash
+oc adm release info
+```
+
+Esse comando permite consultar as informações de uma Release Image.
+
+### 16.1. Verificar as opções disponíveis
+
+```bash
+oc adm release info --help
+```
+
+Consultar os parâmetros de autenticação disponíveis:
+
+```bash
+oc adm release info --help | grep -i registry
+```
+
+### 16.2. Consultar a Release Image
+
+```bash
+oc adm release info "$RELEASE_IMAGE"
+```
+
+Quando a CLI instalada disponibilizar o parâmetro `--registry-config`, utilize o Pull Secret que será fornecido ao Hosted Cluster.
+
+```bash
+oc adm release info \
+  --registry-config="$PULL_SECRET" \
+  "$RELEASE_IMAGE"
+```
+
+O objetivo é validar, a partir do provisioner:
+
+- Resolução DNS do registry.
+- Conectividade HTTPS.
+- Acesso à referência da imagem.
+- Existência da versão selecionada.
+- Capacidade de consultar os metadados da release.
+
+Observe que o sucesso desse teste não comprova, sozinho, que todos os nodes e pods do Management Cluster possuem a mesma conectividade nem que todas as imagens referenciadas poderão ser baixadas.
+
+### 16.3. Identificar a referência por digest
+
+A documentação oficial apresenta o seguinte procedimento para obter o digest de uma Release Image a partir de uma tag.
+
+```bash
+oc adm release info "$RELEASE_IMAGE" \
+  | grep "Pull From"
+```
+
+Exemplo de formato:
+
+```text
+Pull From: quay.io/openshift-release-dev/ocp-release@sha256:<digest>
+```
+
+### 16.4. Diferença entre tag e digest
+
+**Referência por tag**
+
+```text
+quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+**Referência por digest**
+
+```text
+quay.io/openshift-release-dev/ocp-release@sha256:<digest>
+```
+
+| Característica | Tag | Digest |
+|---|---|---|
+| Leitura humana | Mais simples | Mais extensa |
+| Identificação da versão | Direta | Exige consulta dos metadados |
+| Identificação do conteúdo | Indireta | Específica |
+| Reprodutibilidade | Depende da referência | Maior precisão |
+
+Para o laboratório conectado, utilizaremos inicialmente a tag validada, conforme o procedimento documentado de criação KubeVirt.
+
+Recomendo também registrar o digest e os metadados da versão utilizada para fins de auditoria e reprodução.
+
+Em imagens multi-arquitetura, tenha cuidado ao distinguir o digest do índice multi-arquitetura do digest de uma imagem específica de plataforma.
+
+### 16.5. Salvar os metadados para referência
+
+```bash
+oc adm release info "$RELEASE_IMAGE" \
+  > "$HC_DIR/logs/release-info.txt"
+```
+
+Consultar:
+
+```bash
+cat "$HC_DIR/logs/release-info.txt"
+```
+
+Esse arquivo poderá ser útil para comparação em futuras operações de upgrade e troubleshooting.
+
+---
+
+## 17. Planejando o nome e o namespace do Hosted Cluster
+
+Embora ainda não estejamos criando o cluster, precisamos definir onde seus recursos administrativos serão armazenados.
+
+A documentação do OpenShift 4.22 estabelece algumas restrições importantes.
+
+- Cada Hosted Cluster deve possuir um nome único no ambiente.
+- Não utilizar `clusters` como nome de Hosted Cluster.
+- Não criar um Hosted Cluster no namespace de um ManagedCluster do MCE.
+- Evitar armazenar todos os Hosted Clusters em um namespace compartilhado.
+
+A última recomendação possui relação direta com backup e recuperação.
+
+Quando diferentes Hosted Clusters compartilham um namespace, uma restauração pode modificar involuntariamente recursos pertencentes a outros clusters.
+
+### 17.1. Organização proposta
+
+| Hosted Cluster | Namespace administrativo proposto |
+|---|---|
+| `hc-lab-01` | `tenant-hc-lab-01` |
+| `hc-dev-01` | `tenant-hc-dev-01` |
+| `hc-hml-01` | `tenant-hc-hml-01` |
+| `hc-prod-01` | `tenant-hc-prod-01` |
+| `hc-prod-02` | `tenant-hc-prod-02` |
+
+Para o primeiro cluster:
+
+```bash
+export HC_NAME="hc-lab-01"
+```
+
+```bash
+export HC_NAMESPACE="tenant-hc-lab-01"
+```
+
+Essa convenção será utilizada em nosso laboratório.
+
+O namespace administrativo contém a representação do Hosted Cluster e seus recursos relacionados.
+
+O namespace em que o HyperShift executará os componentes do Hosted Control Plane deverá ser identificado após o provisionamento.
+
+### 17.2. Verificar conflitos de nomes
+
+```bash
+oc get hostedclusters -A
+```
+
+```bash
+oc get managedclusters
+```
+
+Verificar especificamente o nome planejado:
+
+```bash
+oc get hostedclusters -A -o json \
+  | jq --arg name "$HC_NAME" \
+    '.items[] | select(.metadata.name == $name) |
+    {name: .metadata.name, namespace: .metadata.namespace}'
+```
+
+Consultar possível ManagedCluster existente:
+
+```bash
+oc get managedcluster "$HC_NAME" \
+  --ignore-not-found
+```
+
+Consultar o namespace planejado:
+
+```bash
+oc get namespace "$HC_NAMESPACE" \
+  --ignore-not-found
+```
+
+Verificar se o nome do namespace coincide com um ManagedCluster existente:
+
+```bash
+oc get managedcluster "$HC_NAMESPACE" \
+  --ignore-not-found
+```
+
+Nesta etapa, ainda não criaremos o namespace.
+
+### 17.3. Verificar o parâmetro de namespace na CLI
+
+```bash
+hcp create cluster kubevirt --help \
+  | grep -i namespace
+```
+
+Na próxima aula, utilizaremos a opção disponibilizada pela CLI instalada para respeitar nossa organização de namespaces.
+
+Essa decisão também exige atenção aos exemplos anteriores que utilizavam namespaces como `clusters-hc-prod-01`, pois esses exemplos pressupunham outra organização administrativa.
+
+---
+
+## 18. Preparando as variáveis de ambiente do primeiro Hosted Cluster
+
+Agora podemos consolidar as informações que utilizaremos na próxima aula.
+
+### 18.1. Arquivo de configuração do laboratório
+
+Crie um arquivo chamado:
+
+```text
+~/hcp-lab/clusters/hc-lab-01/environment.sh
+```
+
+Conteúdo:
+
+```bash
+#!/usr/bin/env bash
+
+# Diretório principal
+export HCP_HOME="$HOME/hcp-lab"
+
+# Ferramentas administrativas
+export PATH="$HCP_HOME/bin:$PATH"
+
+# Management Cluster
+export MGMT_KUBECONFIG="$HCP_HOME/management/kubeconfig"
+export KUBECONFIG="$MGMT_KUBECONFIG"
+
+# Identificação do Hosted Cluster
+export HC_NAME="hc-lab-01"
+export HC_NAMESPACE="tenant-hc-lab-01"
+export HC_DIR="$HCP_HOME/clusters/$HC_NAME"
+
+# Credenciais
+export PULL_SECRET="$HCP_HOME/credentials/pull-secret.json"
+
+export SSH_PRIVATE_KEY="$HC_DIR/ssh/id_ed25519"
+export SSH_PUBLIC_KEY="$HC_DIR/ssh/id_ed25519.pub"
+
+# Plataforma
+export HC_PLATFORM="kubevirt"
+export HC_ARCH="amd64"
+
+# Recursos dos workers
+export HC_REPLICAS="3"
+export HC_CORES="8"
+export HC_MEMORY="32Gi"
+export HC_ROOT_DISK="120Gi"
+
+# Storage
+export HC_ETCD_STORAGE_CLASS="storage-etcd"
+export HC_VM_STORAGE_CLASS="storage-virt"
+
+# Release Image
+export RELEASE_REPOSITORY="quay.io/openshift-release-dev/ocp-release"
+
+# Versão obtida do Management Cluster para avaliação inicial
+export OCP_VERSION=$(
+  oc --kubeconfig="$MGMT_KUBECONFIG" \
+    get clusterversion version \
+    -o jsonpath='{.status.desired.version}'
+)
+
+export RELEASE_IMAGE="${RELEASE_REPOSITORY}:${OCP_VERSION}-multi"
+
+# Futuro kubeconfig do Hosted Cluster
+export HC_KUBECONFIG="$HC_DIR/auth/kubeconfig"
+```
+
+### 18.2. Proteger o arquivo
+
+```bash
+chmod 600 "$HC_DIR/environment.sh"
+```
+
+### 18.3. Carregar as variáveis
+
+```bash
+source "$HOME/hcp-lab/clusters/hc-lab-01/environment.sh"
+```
+
+### 18.4. Conferir os valores
+
+```bash
+printf '%-25s %s\n' \
+  "Hosted Cluster" "$HC_NAME" \
+  "Namespace" "$HC_NAMESPACE" \
+  "Plataforma" "$HC_PLATFORM" \
+  "Arquitetura" "$HC_ARCH" \
+  "Workers" "$HC_REPLICAS" \
+  "vCPU" "$HC_CORES" \
+  "Memória" "$HC_MEMORY" \
+  "Disco" "$HC_ROOT_DISK" \
+  "Storage etcd" "$HC_ETCD_STORAGE_CLASS" \
+  "Storage VMs" "$HC_VM_STORAGE_CLASS" \
+  "Versão" "$OCP_VERSION" \
+  "Release Image" "$RELEASE_IMAGE"
+```
+
+Resultado ilustrativo:
+
+```text
+Hosted Cluster            hc-lab-01
+Namespace                 tenant-hc-lab-01
+Plataforma                kubevirt
+Arquitetura              amd64
+Workers                   3
+vCPU                      8
+Memória                   32Gi
+Disco                     120Gi
+Storage etcd              storage-etcd
+Storage VMs               storage-virt
+Versão                    4.22.<patch>
+Release Image             quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+### 18.5. Cuidado com a seleção dinâmica da versão
+
+O arquivo acima utiliza a versão do Management Cluster como referência inicial do laboratório.
+
+Isso significa que, se o Management Cluster for atualizado, uma nova execução do `source` poderá selecionar outra versão.
+
+Para garantir a reprodução de um provisionamento já homologado, recomendo substituir a consulta dinâmica pelo valor explícito da versão validada antes da criação definitiva.
+
+Em produção, cada Hosted Cluster deverá possuir sua própria versão desejada registrada na configuração declarativa.
+
+---
+
+## 19. Validando os parâmetros disponíveis na CLI hcp
+
+Antes de montarmos o comando definitivo de criação, vamos consultar os parâmetros disponíveis na CLI instalada.
+
+```bash
+hcp create cluster kubevirt --help
+```
+
+Podemos salvar essa saída para referência.
+
+```bash
+hcp create cluster kubevirt --help \
+  > "$HC_DIR/logs/hcp-create-kubevirt-help.txt"
+```
+
+Pesquisar os parâmetros relevantes:
+
+```bash
+grep -E -- \
+  '--name|--namespace|--node-pool-replicas|--pull-secret|--memory|--cores|--arch|--release-image|--etcd-storage-class|--ssh-key|--root-volume' \
+  "$HC_DIR/logs/hcp-create-kubevirt-help.txt"
+```
+
+### 19.1. Parâmetros documentados para KubeVirt 4.22
+
+| Parâmetro | Finalidade |
+|---|---|
+| `--name` | Nome do Hosted Cluster |
+| `--node-pool-replicas` | Quantidade inicial de workers |
+| `--pull-secret` | Caminho do Pull Secret |
+| `--memory` | Memória de cada VM |
+| `--cores` | Quantidade de CPUs virtuais |
+| `--etcd-storage-class` | StorageClass utilizada pelo etcd |
+| `--arch` | Arquitetura do NodePool |
+| `--release-image` | Release Image desejada |
+| `--image-content-sources` | Configuração de fontes de imagens |
+| `--additional-trust-bundle` | Certificados adicionais de confiança |
+| `--disable-cluster-capabilities` | Desabilitação de capacidades opcionais |
+| `--enable-cluster-capabilities` | Habilitação de capacidades opcionais |
+
+Os parâmetros de fontes de imagens e certificados adicionais serão utilizados somente quando necessários ao ambiente.
+
+Como nosso laboratório é conectado e inicialmente não utiliza um registry espelhado, não incluiremos essas configurações sem necessidade.
+
+### 19.2. Parâmetros adicionais a confirmar
+
+Também precisamos confirmar as opções disponíveis para:
+
+- Namespace administrativo.
+- Chave SSH.
+- StorageClass do disco das VMs.
+- Tamanho dos discos dos workers.
+- Configuração de disponibilidade do control plane.
+- Estratégias de publicação.
+- Geração declarativa de manifests.
+
+Essa verificação evita copiar parâmetros pertencentes a versões antigas ou a outras plataformas do HyperShift.
+
+---
+
+## 20. Validação preventiva do ambiente
+
+Podemos consolidar as principais verificações em um pequeno script de diagnóstico.
+
+Esse script é uma adaptação operacional para nosso laboratório. Ele realiza consultas e validações locais, sem criar um Hosted Cluster.
+
+### 20.1. Script de preflight
+
+Arquivo sugerido:
+
+```text
+~/hcp-lab/scripts/preflight-hcp.sh
+```
+
+```bash
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+echo "=== Ferramentas ==="
+
+for tool in oc hcp jq ssh-keygen
+do
+  command -v "$tool" >/dev/null
+  echo "[OK] $tool"
+done
+
+echo
+echo "=== Management Cluster ==="
+
+: "${MGMT_KUBECONFIG:?MGMT_KUBECONFIG ausente}"
+: "${HC_NAME:?HC_NAME ausente}"
+: "${HC_NAMESPACE:?HC_NAMESPACE ausente}"
+: "${PULL_SECRET:?PULL_SECRET ausente}"
+: "${RELEASE_IMAGE:?RELEASE_IMAGE ausente}"
+: "${HC_ETCD_STORAGE_CLASS:?StorageClass etcd ausente}"
+: "${HC_VM_STORAGE_CLASS:?StorageClass VM ausente}"
+
+export KUBECONFIG="$MGMT_KUBECONFIG"
+
+test -r "$KUBECONFIG"
+
+oc whoami
+
+SERVER=$(oc whoami --show-server)
+
+echo "API: $SERVER"
+
+if [[ "$SERVER" != "https://api.mgmt-01.example.com:6443" ]]
+then
+  echo "[ERRO] Management Cluster inesperado."
+  exit 1
+fi
+
+echo
+echo "=== MCE e HyperShift ==="
+
+oc get managedcluster local-cluster
+
+oc get deployment -n hypershift
+
+oc get crd hostedclusters.hypershift.openshift.io
+
+oc get crd nodepools.hypershift.openshift.io
+
+oc get crd hostedcontrolplanes.hypershift.openshift.io
+
+echo
+echo "=== Permissões ==="
+
+oc auth can-i create hostedclusters.hypershift.openshift.io \
+  -n "$HC_NAMESPACE"
+
+oc auth can-i create nodepools.hypershift.openshift.io \
+  -n "$HC_NAMESPACE"
+
+oc auth can-i create secrets \
+  -n "$HC_NAMESPACE"
+
+echo
+echo "=== Versões suportadas ==="
+
+oc get configmap supported-versions \
+  -n hypershift \
+  -o jsonpath='{.data.supported-versions}' \
+  | jq -e '.versions | index("4.22") != null'
+
+hcp version
+
+echo
+echo "=== Pull Secret ==="
+
+test -s "$PULL_SECRET"
+
+jq -e '.auths | has("quay.io")' \
+  "$PULL_SECRET" >/dev/null
+
+echo "[OK] Estrutura do Pull Secret"
+
+echo
+echo "=== Chave SSH ==="
+
+if [[ -n "${SSH_PUBLIC_KEY:-}" && -r "$SSH_PUBLIC_KEY" ]]
+then
+  ssh-keygen -lf "$SSH_PUBLIC_KEY"
+else
+  echo "[AVISO] Chave SSH pública ausente."
+fi
+
+echo
+echo "=== Storage ==="
+
+oc get storageclass "$HC_ETCD_STORAGE_CLASS"
+
+oc get storageclass "$HC_VM_STORAGE_CLASS"
+
+echo
+echo "=== Ingress ==="
+
+WILDCARD_POLICY=$(
+  oc get ingresscontroller default \
+    -n openshift-ingress-operator \
+    -o jsonpath='{.spec.routeAdmission.wildcardPolicy}'
+)
+
+if [[ "$WILDCARD_POLICY" != "WildcardsAllowed" ]]
+then
+  echo "[ERRO] Wildcard Routes não habilitadas."
+  exit 1
+fi
+
+echo "[OK] WildcardsAllowed"
+
+echo
+echo "=== MetalLB ==="
+
+oc get metallb -n metallb-system
+
+oc get ipaddresspool hcp-pool \
+  -n metallb-system
+
+oc get l2advertisement hcp-l2-advertisement \
+  -n metallb-system
+
+echo
+echo "=== Release Image ==="
+
+if [[ "$RELEASE_IMAGE" != *":4.22."* ]]
+then
+  echo "[ERRO] Release Image fora da série 4.22."
+  exit 1
+fi
+
+echo "$RELEASE_IMAGE"
+
+oc adm release info \
+  --registry-config="$PULL_SECRET" \
+  "$RELEASE_IMAGE" >/dev/null
+
+echo "[OK] Release Image consultada com sucesso."
+
+echo
+echo "=== Verificações básicas concluídas ==="
+```
+
+Antes de executar, confirme a disponibilidade de `--registry-config` na CLI `oc`, conforme apresentado anteriormente.
+
+### 20.2. Executar
+
+```bash
+chmod 700 "$HCP_HOME/scripts/preflight-hcp.sh"
+```
+
+```bash
+source "$HCP_HOME/clusters/hc-lab-01/environment.sh"
+```
+
+```bash
+"$HCP_HOME/scripts/preflight-hcp.sh"
+```
+
+### 20.3. O que esse script não valida?
+
+O script verifica pré-requisitos básicos, mas não substitui uma homologação completa.
+
+Ele não comprova:
+
+- Capacidade computacional disponível para todas as VMs.
+- Latência adequada do storage de etcd.
+- Disponibilidade de RWX para Live Migration.
+- Funcionamento de todos os anúncios do MetalLB.
+- Conectividade de todas as redes dos workers.
+- Validade de todas as credenciais presentes no Pull Secret.
+- Sucesso da reconciliação do Hosted Cluster.
+- Disponibilidade da chave SSH no worker após a instalação.
+
+Esses pontos exigem validações adicionais ou dependem do provisionamento real.
+
+---
+
+## 21. Troubleshooting inicial
+
+### 21.1. ConsoleCLIDownload não encontrado
+
+Sintoma:
+
+```text
+Error from server (NotFound):
+consoleclidownloads.console.openshift.io
+"hcp-cli-download" not found
+```
+
+Verificar:
+
+```bash
+oc get consoleclidownload
+```
+
+```bash
+oc get multiclusterengine
+```
+
+```bash
+oc get csv -n multicluster-engine
+```
+
+```bash
+oc get pods -n hypershift
+```
+
+```bash
+oc get managedcluster local-cluster
+```
+
+Investigar:
+
+- Instalação incompleta do MCE.
+- Componente HyperShift indisponível.
+- Reconciliação ainda em andamento.
+- Contexto Kubernetes incorreto.
+
+Evite baixar um binário arbitrário de outra versão para contornar o problema.
+
+---
+
+### 21.2. Download da CLI apresenta erro de certificado
+
+Sintoma:
+
+```text
+certificate verification failed
+```
+
+Verificar:
+
+- Resolução DNS da URL.
+- Certificado apresentado pelo endpoint.
+- Cadeia de confiança do provisioner.
+- Configuração de certificados corporativos.
+- Existência de proxy ou inspeção TLS.
+
+Utilize:
+
+```bash
+curl -vI "$HCP_DOWNLOAD_URL"
+```
+
+A solução preferencial é corrigir a cadeia de confiança necessária no sistema administrativo.
+
+---
+
+### 21.3. hcp retorna erro de autenticação
+
+Sintoma:
+
+```text
+Unauthorized
+```
+
+Verificar:
+
+```bash
+echo "$KUBECONFIG"
+```
+
+```bash
+oc whoami
+```
+
+```bash
+oc whoami --show-server
+```
+
+```bash
+oc config current-context
+```
+
+Se a própria CLI `oc` não consegue autenticar, corrija primeiro o acesso ao Management Cluster.
+
+---
+
+### 21.4. hcp retorna Forbidden
+
+Sintoma ilustrativo:
+
+```text
+User cannot create resource "hostedclusters"
+in API group "hypershift.openshift.io"
+```
+
+Verificar:
+
+```bash
+oc auth can-i create hostedclusters.hypershift.openshift.io \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc auth can-i create nodepools.hypershift.openshift.io \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc auth can-i create secrets \
+  -n "$HC_NAMESPACE"
+```
+
+O erro indica que precisamos investigar a autorização da identidade utilizada.
+
+---
+
+### 21.5. Versão do OpenShift não suportada
+
+Verificar:
+
+```bash
+hcp version
+```
+
+```bash
+oc get csv -n multicluster-engine
+```
+
+```bash
+oc get configmap supported-versions \
+  -n hypershift \
+  -o jsonpath='{.data.supported-versions}' \
+  | jq .
+```
+
+```bash
+echo "$RELEASE_IMAGE"
+```
+
+Investigar:
+
+- MCE instalado.
+- Versão do HyperShift Operator.
+- Origem da CLI `hcp`.
+- Versão solicitada.
+- Estado da reconciliação do Operator.
+- Matriz de compatibilidade.
+
+---
+
+### 21.6. Release Image retorna Unauthorized
+
+Executar:
+
+```bash
+jq -r '.auths | keys[]' "$PULL_SECRET"
+```
+
+```bash
+oc adm release info \
+  --registry-config="$PULL_SECRET" \
+  "$RELEASE_IMAGE"
+```
+
+Investigar:
+
+- Credenciais expiradas ou revogadas.
+- Arquivo incorreto.
+- Ausência de credenciais necessárias.
+- Permissões de leitura.
+- Autorização de acesso ao registry.
+
+Não exponha o conteúdo integral do Pull Secret durante a coleta de evidências.
+
+---
+
+### 21.7. Release Image retorna manifest unknown
+
+Verificar:
+
+```bash
+echo "$OCP_VERSION"
+```
+
+```bash
+echo "$RELEASE_IMAGE"
+```
+
+Investigar:
+
+- Tag inexistente.
+- Erro de digitação.
+- Sufixo de arquitetura incorreto.
+- Repositório incorreto.
+- Referência não publicada.
+
+Esse cenário demonstra por que devemos validar uma tag antes de iniciar a instalação.
+
+---
+
+### 21.8. Parâmetro não reconhecido pela CLI
+
+Exemplo:
+
+```text
+unknown flag
+```
+
+Primeiro, consultar o binário utilizado.
+
+```bash
+command -v hcp
+```
+
+```bash
+type -a hcp
+```
+
+```bash
+hcp version
+```
+
+```bash
+hcp create cluster kubevirt --help
+```
+
+Investigar:
+
+- Existência de mais de um binário `hcp` no PATH.
+- CLI obtida de outro Management Cluster.
+- Parâmetro pertencente a outra plataforma.
+- Diferença entre versões do HyperShift.
+- Documentação de versão diferente da instalada.
+
+Não recomendo remover aleatoriamente parâmetros até o comando funcionar. Precisamos compreender qual configuração estava sendo solicitada e como ela deve ser representada na versão instalada.
+
+---
+
+## 22. Checklist antes do provisionamento
+
+### 22.1. Estação administrativa
+
+- [ ] Provisioner RHEL 9.8 disponível.
+- [ ] CLI `oc` 4.22 instalada.
+- [ ] `jq`, `wget`, `curl` e `tar` disponíveis.
+- [ ] Diretórios administrativos organizados.
+- [ ] Permissões dos arquivos protegidas.
+
+### 22.2. Autenticação e autorização
+
+- [ ] Kubeconfig do Management Cluster disponível.
+- [ ] `oc whoami` retorna a identidade esperada.
+- [ ] API corresponde ao `mgmt-01`.
+- [ ] Permissões administrativas validadas.
+- [ ] Permissões sobre HostedCluster verificadas.
+- [ ] Permissões sobre NodePool verificadas.
+
+### 22.3. MCE e HyperShift
+
+- [ ] MCE 2.17 operacional.
+- [ ] `local-cluster` disponível.
+- [ ] HyperShift Operator operacional.
+- [ ] CRDs presentes.
+- [ ] ConfigMap `supported-versions` disponível.
+- [ ] OCP 4.22 presente nas versões suportadas.
+
+### 22.4. CLI hcp
+
+- [ ] Download realizado pelo Management Cluster.
+- [ ] Binário correspondente à arquitetura da estação.
+- [ ] `hcp version` executado.
+- [ ] Plataforma KubeVirt disponível.
+- [ ] Parâmetros da CLI consultados.
+- [ ] Ausência de binários conflitantes no PATH.
+
+### 22.5. Credenciais
+
+- [ ] Pull Secret obtido.
+- [ ] Estrutura JSON válida.
+- [ ] Entrada do Quay verificada.
+- [ ] Permissões restritas.
+- [ ] Chave SSH preparada, quando desejada.
+- [ ] Método de configuração da chave confirmado na CLI instalada.
+- [ ] Credenciais mantidas fora do GitHub.
+
+### 22.6. Release Image
+
+- [ ] Versão 4.22 selecionada.
+- [ ] Arquitetura `amd64` definida.
+- [ ] Referência da Release Image validada.
+- [ ] Metadados consultados.
+- [ ] Digest registrado para referência.
+- [ ] Versão definitiva registrada explicitamente.
+
+### 22.7. Identificação e infraestrutura
+
+- [ ] Nome `hc-lab-01` disponível.
+- [ ] Namespace administrativo planejado.
+- [ ] Ausência de conflito com ManagedClusters.
+- [ ] StorageClass de etcd disponível.
+- [ ] StorageClass das VMs disponível.
+- [ ] MetalLB operacional.
+- [ ] Wildcard Routes habilitadas.
+- [ ] Variáveis de ambiente carregadas.
+
+---
+
+## 23. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+1. Qual é a diferença entre `openshift-install` e `hcp`?
+
+2. Por que a CLI `hcp` pode ser executada no provisioner sem que ele precise permanecer ligado após a criação?
+
+3. Por que utilizamos o kubeconfig do Management Cluster para criar um Hosted Cluster?
+
+4. Qual é a diferença entre as permissões do administrador e as permissões do HyperShift Operator?
+
+5. Como identificar as versões suportadas pelo HyperShift instalado?
+
+6. Qual é a relação entre MCE, HyperShift Operator, CLI `hcp` e Release Image?
+
+7. Por que precisamos fornecer um Pull Secret mesmo quando o Management Cluster já possui um?
+
+8. Qual é a diferença entre uma Release Image e uma imagem de disco RHCOS?
+
+9. Como validar uma Release Image antes do provisionamento?
+
+10. Por que devemos utilizar namespaces administrativos separados para diferentes Hosted Clusters?
+
+11. Por que a existência de uma chave SSH não garante conectividade direta com uma VM?
+
+12. Como evitar que a atualização do Management Cluster altere inadvertidamente a versão planejada para um novo Hosted Cluster?
+
+---
+
+## 24. Estado atual da nossa infraestrutura
+
+Considerando a conclusão bem-sucedida dos procedimentos apresentados até agora:
+
+```mermaid
+flowchart TB
+    subgraph ADMIN[Estação administrativa RHEL 9.8]
+        OC[oc 4.22]
+        CLI[CLI hcp]
+        KCFG[Kubeconfig Management]
+        PULL[Pull Secret validado]
+        KEY[Chave SSH preparada]
+        ENV[Variáveis de ambiente]
+        RELEASE[Release Image validada]
+    end
+
+    subgraph MGMT[Management Cluster OCP 4.22]
+        API[Kubernetes API]
+
+        MCE[MCE 2.17]
+        HO[HyperShift Operator]
+        VIRT[OpenShift Virtualization]
+        STORAGE[Storage]
+        MLB[MetalLB]
+        ING[Ingress e DNS]
+    end
+
+    OC --> API
+    CLI --> API
+
+    MCE --> HO
+
+    HO -. Próxima aula .-> HC[HostedCluster hc-lab-01]
+
+    HC -. Próxima aula .-> NP[NodePool]
+
+    NP -. Próxima aula .-> VM[3 Workers KubeVirt]
+
+    style HC fill:#fff3cd,stroke:#d39e00,color:#000
+    style NP fill:#fff3cd,stroke:#d39e00,color:#000
+    style VM fill:#fff3cd,stroke:#d39e00,color:#000
+```
+
+| Componente | Estado esperado |
+|---|---|
+| Management Cluster | Preparado |
+| OpenShift Virtualization | Preparado |
+| MCE 2.17 | Preparado |
+| HyperShift Operator | Preparado |
+| MetalLB | Preparado |
+| DNS e Ingress | Preparados |
+| CLI `hcp` | Instalada |
+| Autenticação | Validada |
+| Permissões | Validadas |
+| Pull Secret | Preparado |
+| Chaves SSH | Preparadas |
+| Release Image | Selecionada e validada |
+| HostedCluster | Ainda não criado |
+| NodePool | Ainda não criado |
+| Workers KubeVirt | Ainda não provisionados |
+
+Os comandos apresentados são procedimentos de laboratório. Nenhuma dessas operações foi executada em um cluster real durante a elaboração desta aula.
+
+---
+
+## 25. Próxima aula
+
+Na próxima aula, finalmente executaremos o provisionamento do primeiro Hosted Cluster sobre OpenShift Virtualization.
+
+Vamos estudar:
+
+- Criação do namespace administrativo.
+- Construção do comando `hcp create cluster kubevirt`.
+- Definição dos recursos computacionais das VMs.
+- Seleção do storage para etcd e workers.
+- Configuração da disponibilidade do control plane.
+- Seleção da Release Image.
+- Criação do HostedCluster.
+- Criação do NodePool.
+- Identificação dos recursos gerados.
+- Acompanhamento inicial do provisionamento.
+- Validação dos primeiros estados de reconciliação.
+
+Manteremos o foco no procedimento de criação. A análise detalhada dos manifests e o acompanhamento interno do provisionamento serão aprofundados nas Aulas 06 e 07.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Container Platform 4.22 — Hosted Control Planes
+
+1. [Installing the hosted control planes command-line interface](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-installing_the_hosted_control_planes_command_line_interface_intro)  
+   Finalidade da CLI `hcp`, métodos de instalação e recomendações para operações de Day 2.
+
+2. [Installing the hosted control planes command-line interface from the terminal](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_cli_terminal)  
+   Obtenção da CLI pelo recurso ConsoleCLIDownload, instalação do binário e procedimentos de validação.
+
+3. [Installing the hosted control planes command-line interface by using the web console](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_cli_console)  
+   Download e instalação da CLI pela console do OpenShift.
+
+4. [Versioning for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2)  
+   Versionamento independente dos componentes, HyperShift Operator, CLI `hcp` e ConfigMap `supported-versions`.
+
+5. [Support matrix for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_support_matrix_3)  
+   Compatibilidade entre MCE 2.17, Management Cluster e versões dos Hosted Clusters.
+
+6. [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)  
+   Requisitos administrativos, kubeconfig, Pull Secret, storage, networking e identificação dos Hosted Clusters.
+
+7. [Creating a hosted cluster with the KubeVirt platform by using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli)  
+   Parâmetros de criação do Hosted Cluster KubeVirt, arquitetura, recursos dos workers, Release Image e organização dos namespaces.
+
+### Red Hat OpenShift Container Platform 4.22 — Ferramentas administrativas e credenciais
+
+8. [OpenShift CLI (oc) developer commands](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/reference-oc_by_example_content)  
+   Comandos administrativos da CLI `oc`, autenticação e verificações com `oc auth can-i`.
+
+9. [Obtaining the installation program](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-installation_obtaining_installer_install_a_private_cluster_on_gcp)  
+   Obtenção do Pull Secret pela Hybrid Cloud Console e autenticação nos serviços de distribuição de imagens. Utilizada a orientação geral sobre credenciais.
+
+10. [Generating a key pair for cluster node SSH access](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-ssh_agent_using_install_on_gcp_dedicated)  
+    Procedimento geral de geração de chaves SSH para RHCOS, utilização da conta `core` e considerações sobre FIPS.
+
+11. [Extracting the release image digest](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/disconnected_environments-hcp_dc_extract)  
+    Consulta da Release Image e identificação do digest utilizando `oc adm release info`. Utilizada a técnica de identificação da imagem, embora a seção esteja inserida no procedimento de ambientes desconectados.
+
+12. [Red Hat Hybrid Cloud Console — Pull Secret](https://console.redhat.com/openshift/install/pull-secret)  
+    Portal oficial indicado pela documentação para obtenção das credenciais de acesso aos registries da Red Hat.
+
+---
+
