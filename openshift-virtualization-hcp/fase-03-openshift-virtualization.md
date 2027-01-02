@@ -22290,3 +22290,2527 @@ Após essa etapa, poderemos avançar para a Fase 4, dedicada ao HyperShift, MCE 
 
 ---
 
+<a name="aula-10"></a>
+
+## Aula 10 — Troubleshooting e homologação do OpenShift Virtualization para HCP
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**  
+**Versões de referência — OpenShift Virtualization 4.22 e OpenShift Container Platform 4.22**
+
+---
+
+## 1. Objetivo da aula
+
+Chegamos à última aula da Fase 3.
+
+Até este momento, estudamos a arquitetura do OpenShift Virtualization, sua instalação, o ciclo de vida das máquinas virtuais, armazenamento, networking, scheduling, Live Migration e manutenção dos servidores físicos.
+
+Agora precisamos consolidar esses conhecimentos em uma metodologia operacional que permita responder a três perguntas fundamentais:
+
+1. **Quando uma VM apresenta problemas, como identificar a camada responsável pela falha?**
+2. **Como coletar evidências suficientes para diagnosticar o problema ou abrir um chamado com a Red Hat?**
+3. **Como determinar se o Management Cluster está preparado para hospedar múltiplos Hosted Clusters?**
+
+O objetivo desta aula é construir um procedimento de diagnóstico e homologação que possa ser utilizado tanto durante a implantação quanto na sustentação do ambiente em produção.
+
+Ao final, teremos uma referência para decidir se a infraestrutura está tecnicamente preparada para iniciar a Fase 4.
+
+---
+
+## 2. Metodologia de troubleshooting por camadas
+
+Uma das principais diferenças entre nossa arquitetura e um OpenShift convencional instalado sobre VMware é a quantidade de componentes que administramos diretamente.
+
+Em um ambiente VMware, uma falha de infraestrutura virtual frequentemente exige a participação da equipe responsável pelo vSphere, storage ou networking.
+
+Em nossa arquitetura, conseguimos investigar grande parte dessas dependências pela própria API do Management Cluster.
+
+### 2.1. Visão completa das camadas
+
+```mermaid
+flowchart TB
+    subgraph L8["Camada 8 — Aplicações"]
+        APP["Pods, Deployments e Services"]
+    end
+
+    subgraph L7["Camada 7 — Hosted Cluster"]
+        HC["Nodes RHCOS, kubelet e OVN-Kubernetes"]
+    end
+
+    subgraph L6["Camada 6 — HyperShift"]
+        HCP["HostedCluster, HostedControlPlane e NodePool"]
+    end
+
+    subgraph L5["Camada 5 — Máquina virtual"]
+        VM["VirtualMachine e VirtualMachineInstance"]
+    end
+
+    subgraph L4["Camada 4 — Execução da virtualização"]
+        KVM["virt-launcher, virt-handler, QEMU e KVM"]
+    end
+
+    subgraph L3["Camada 3 — Recursos de infraestrutura"]
+        STORAGE["CSI, PVC, CDI e DataVolume"]
+        NETWORK["OVN, Multus, NAD e NMState"]
+        SCHED["Scheduling, CPU e memória"]
+    end
+
+    subgraph L2["Camada 2 — Management Cluster"]
+        MGMT["API, Operators, Nodes e MachineConfig"]
+    end
+
+    subgraph L1["Camada 1 — Infraestrutura física"]
+        BM["Servidores, interfaces, switches e storage"]
+    end
+
+    APP --> HC
+    HC --> HCP
+    HCP --> VM
+    VM --> KVM
+
+    KVM --> STORAGE
+    KVM --> NETWORK
+    KVM --> SCHED
+
+    STORAGE --> MGMT
+    NETWORK --> MGMT
+    SCHED --> MGMT
+
+    MGMT --> BM
+```
+
+O diagrama representa as dependências operacionais entre as camadas e simplifica os fluxos internos de controle.
+
+Nesta aula, concentraremos a investigação nas camadas 1 a 5.
+
+As camadas relacionadas diretamente ao HyperShift e aos Hosted Clusters serão aprofundadas nas próximas fases.
+
+### 2.2. Estratégia de investigação
+
+Não precisamos começar toda investigação examinando o hardware ou coletando logs de todos os componentes.
+
+Primeiro, devemos determinar a abrangência do problema.
+
+| Sintoma | Hipótese inicial de investigação |
+|---|---|
+| Uma única VM apresenta problemas | Configuração, disco, rede ou execução da VM |
+| Todas as VMs de um servidor falham | Node físico, virt-handler ou infraestrutura local |
+| Todas as VMs de um rack apresentam problemas | Rede física, alimentação ou infraestrutura compartilhada |
+| Todas as novas VMs falham na criação | CDI, storage, scheduling ou controllers |
+| VMs existentes funcionam, mas novas instâncias não iniciam | Capacidade ou provisionamento |
+| VMs não conseguem migrar | Storage, compatibilidade de CPU, rede ou scheduling |
+| Vários Hosted Clusters apresentam problemas simultaneamente | Dependências compartilhadas do Management Cluster |
+| VMs estão Running, mas os workers estão NotReady | Guest RHCOS, conectividade ou componentes do Hosted Cluster |
+
+Essa abordagem reduz o número de componentes que precisam ser investigados inicialmente.
+
+---
+
+## 3. Primeira etapa — Determinar a abrangência da falha
+
+Antes de qualquer intervenção, procure responder às seguintes perguntas:
+
+- Quando o problema começou?
+- Houve alguma alteração imediatamente antes da falha?
+- Quantas VMs estão afetadas?
+- As VMs pertencem ao mesmo namespace?
+- Estão executando no mesmo servidor físico?
+- Utilizam a mesma StorageClass?
+- Utilizam a mesma NAD?
+- Estão distribuídas no mesmo rack?
+- Houve atualização de Operator, firmware ou configuração de rede?
+- O problema ocorre apenas durante provisionamento ou também durante execução?
+
+### 3.1. Inventário inicial
+
+```bash
+oc whoami --show-server
+
+oc get nodes -o wide
+
+oc get co
+
+oc get mcp
+
+oc get vm -A
+
+oc get vmi -A -o wide
+
+oc get dv -A
+
+oc get vmim -A
+```
+
+Esses comandos permitem obter rapidamente uma visão inicial do ambiente.
+
+### 3.2. Inventário consolidado das VMIs
+
+```bash
+oc get vmi -A \
+  -o custom-columns='NAMESPACE:.metadata.namespace,VM:.metadata.name,PHASE:.status.phase,NODE:.status.nodeName,IP:.status.interfaces[0].ipAddress'
+```
+
+Exemplo ilustrativo:
+
+```text
+NAMESPACE    VM              PHASE       NODE       IP
+hc-prod-01   worker-vm-01    Running     worker-0   10.128.0.21
+hc-prod-01   worker-vm-02    Running     worker-2   10.128.4.17
+hc-prod-02   worker-vm-01    Running     worker-4   10.128.8.23
+hc-prod-02   worker-vm-02    Scheduling  <none>     <none>
+virt-lab     vm-rhel-9       Running     worker-1   10.128.2.19
+```
+
+Nesse exemplo, a investigação inicial deve se concentrar na VMI que está aguardando scheduling.
+
+### 3.3. Consultando eventos recentes
+
+```bash
+oc get events -A \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Para restringir a investigação:
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Ou consultar apenas eventos de advertência:
+
+```bash
+oc get events -A \
+  --field-selector type=Warning \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Eventos são particularmente úteis para identificar:
+
+- Falhas de scheduling.
+- Erros de provisionamento.
+- Problemas de montagem de volumes.
+- Falhas de criação das interfaces de rede.
+- Problemas de acesso aos registries.
+- Falhas de inicialização dos containers.
+
+> **Boa prática operacional:** registre o estado atual e os eventos antes de reiniciar componentes ou excluir recursos. Uma intervenção prematura pode eliminar evidências importantes.
+
+---
+
+## 4. Camada 1 e 2 — Saúde do Management Cluster e dos servidores físicos
+
+Antes de investigar o KubeVirt, precisamos confirmar se o cluster que sustenta a virtualização está operacional.
+
+### 4.1. ClusterOperators
+
+```bash
+oc get clusteroperators
+```
+
+Em um ambiente estável, esperamos encontrar:
+
+| Condição | Valor esperado |
+|---|---|
+| Available | True |
+| Progressing | False |
+| Degraded | False |
+
+Preste atenção especial aos Operators relacionados a:
+
+- Network.
+- Storage.
+- Machine Config.
+- Kube API Server.
+- Kube Controller Manager.
+- Kube Scheduler.
+- Authentication.
+- DNS.
+- Ingress.
+- Monitoring.
+
+Uma degradação na infraestrutura principal pode se manifestar como uma falha aparente de virtualização.
+
+### 4.2. MachineConfigPools
+
+```bash
+oc get mcp
+```
+
+Exemplo saudável:
+
+```text
+NAME     UPDATED   UPDATING   DEGRADED
+master   True      False      False
+worker   True      False      False
+```
+
+Verifique se não existem atualizações de sistema operacional concorrentes com a manutenção ou a homologação das VMs.
+
+### 4.3. Condições dos servidores físicos
+
+```bash
+oc get nodes \
+  -L topology.kubernetes.io/zone \
+  -L workload-profile
+```
+
+Para investigar um servidor:
+
+```bash
+oc describe node worker-0
+```
+
+Ou obter somente suas condições:
+
+```bash
+oc get node worker-0 -o json | jq -r '
+  .status.conditions[]
+  | [
+      .type,
+      .status,
+      .reason
+    ]
+  | @tsv
+'
+```
+
+Resultado esperado durante operação normal:
+
+```text
+MemoryPressure    False
+DiskPressure      False
+PIDPressure       False
+Ready             True
+```
+
+### 4.4. Capacidade computacional
+
+```bash
+oc adm top nodes
+```
+
+```bash
+oc get node worker-0 -o json | jq '{
+  capacity: .status.capacity,
+  allocatable: .status.allocatable
+}'
+```
+
+Durante uma investigação, compare também os recursos solicitados pelos Pods na seção `Allocated resources` do comando:
+
+```bash
+oc describe node worker-0
+```
+
+Lembre-se da distinção estudada na Aula 08 entre recursos solicitados e utilização instantânea.
+
+Um node aparentemente ocioso pode não possuir capacidade de scheduling suficiente para receber uma nova VM.
+
+---
+
+## 5. Camada de gerenciamento — HyperConverged Operator
+
+O HyperConverged Operator é o principal ponto de entrada para avaliar a saúde operacional do OpenShift Virtualization.
+
+### 5.1. Validando a instalação pelo OLM
+
+```bash
+oc get subscription -n openshift-cnv
+```
+
+```bash
+oc get csv -n openshift-cnv
+```
+
+O ClusterServiceVersion correspondente ao OpenShift Virtualization deve estar em:
+
+```text
+Succeeded
+```
+
+Entretanto, um CSV em `Succeeded` confirma a instalação do Operator e ainda exige a validação dos componentes administrados por ele.
+
+### 5.2. Consultando o HyperConverged
+
+```bash
+oc get hyperconverged -n openshift-cnv
+```
+
+Verifique as versões reportadas:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '.status.versions'
+```
+
+Exemplo ilustrativo:
+
+```json
+[
+  {
+    "name": "operator",
+    "version": "4.22.19"
+  }
+]
+```
+
+A versão de manutenção instalada pode ser diferente da utilizada no exemplo da documentação.
+
+### 5.3. Validando as condições do HCO
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq -r '
+    .status.conditions[]
+    | [
+        .type,
+        .status,
+        (.reason // "-")
+      ]
+    | @tsv
+  '
+```
+
+A documentação oficial apresenta as seguintes condições esperadas após uma instalação saudável.
+
+| Condição | Valor esperado | Interpretação |
+|---|---|---|
+| `ReconcileComplete` | True | Reconciliação concluída |
+| `Available` | True | Plataforma disponível |
+| `Progressing` | False | Não há reconciliação em andamento naquele momento |
+| `Degraded` | False | Não foi reportada degradação |
+| `Upgradeable` | True | Condições de atualização atendidas |
+
+Exemplo resumido:
+
+```text
+ReconcileComplete   True
+Available           True
+Progressing         False
+Degraded            False
+Upgradeable         True
+```
+
+### 5.4. O que fazer quando o HCO está degradado?
+
+Comece pelo próprio recurso:
+
+```bash
+oc describe hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv
+```
+
+Depois examine os recursos subordinados:
+
+```bash
+oc get kubevirt -A
+
+oc get cdi
+
+oc get deployments -n openshift-cnv
+
+oc get daemonsets -n openshift-cnv
+
+oc get pods -n openshift-cnv -o wide
+```
+
+Por fim:
+
+```bash
+oc get events -n openshift-cnv \
+  --sort-by=.metadata.creationTimestamp
+```
+
+O objetivo é identificar qual componente está impedindo a conclusão da reconciliação.
+
+```mermaid
+flowchart TD
+    HCO["HyperConverged<br/>Degraded=True"]
+
+    KV["KubeVirt"]
+    CDI["CDI"]
+    NET["Componentes de rede"]
+    OTHER["Outros componentes"]
+
+    HCO --> KV
+    HCO --> CDI
+    HCO --> NET
+    HCO --> OTHER
+
+    KV --> KVP["Pods virt-*"]
+    CDI --> CDIP["Pods cdi-*"]
+    NET --> NETP["Pods e Operators de rede"]
+```
+
+---
+
+## 6. Camada de execução — KubeVirt
+
+Depois de validar o HCO, precisamos identificar se os componentes responsáveis pela execução das VMs estão disponíveis.
+
+### 6.1. Verificando os componentes principais
+
+```bash
+oc get pods -n openshift-cnv -o wide | \
+  grep -E 'virt-api|virt-controller|virt-handler|virt-operator'
+```
+
+Exemplo ilustrativo:
+
+```text
+virt-api-xxxxx          1/1   Running   infra-0
+virt-api-yyyyy          1/1   Running   infra-1
+virt-controller-xxxxx   1/1   Running   infra-0
+virt-controller-yyyyy   1/1   Running   infra-2
+virt-handler-aaaaa      1/1   Running   worker-0
+virt-handler-bbbbb      1/1   Running   worker-1
+virt-handler-ccccc      1/1   Running   worker-2
+```
+
+### 6.2. Interpretando as falhas
+
+| Componente | Sintomas que justificam investigação |
+|---|---|
+| `virt-api` | Falhas em operações da API de virtualização ou comandos especializados |
+| `virt-controller` | VMIs sem Pod correspondente ou problemas de reconciliação |
+| `virt-handler` | Problemas de execução concentrados em determinado node |
+| `virt-launcher` | Problemas de inicialização ou execução de uma VM específica |
+| `virt-operator` | Falhas na instalação, atualização ou gerenciamento do KubeVirt |
+| CDI | Problemas na preparação, importação ou clonagem de discos |
+
+Essa tabela orienta a seleção inicial dos componentes. Os sintomas precisam ser confirmados pelas condições, eventos e logs.
+
+### 6.3. Validando o virt-handler em todos os servidores elegíveis
+
+```bash
+oc get daemonset virt-handler \
+  -n openshift-cnv
+```
+
+Exemplo:
+
+```text
+NAME           DESIRED   CURRENT   READY   AVAILABLE
+virt-handler   6         6         6       6
+```
+
+O número esperado depende dos nodes selecionados pela configuração de placement do ambiente.
+
+Para uma análise individual:
+
+```bash
+oc get pods -n openshift-cnv \
+  --field-selector spec.nodeName=worker-2 \
+  -o wide
+```
+
+Se apenas as VMs do `worker-2` apresentarem problemas, o `virt-handler` desse servidor será uma das primeiras fontes de investigação.
+
+---
+
+## 7. Troubleshooting do ciclo de vida de uma VM
+
+A análise de uma VM específica deve acompanhar a cadeia de recursos estudada na Aula 03.
+
+```mermaid
+flowchart TD
+    VM["VirtualMachine"]
+    VMI["VirtualMachineInstance"]
+    POD["virt-launcher"]
+    QEMU["QEMU / KVM"]
+    GUEST["Sistema operacional"]
+    APP["Serviços do guest"]
+
+    VM --> VMI
+    VMI --> POD
+    POD --> QEMU
+    QEMU --> GUEST
+    GUEST --> APP
+```
+
+Para padronizar os exemplos, utilizaremos:
+
+```bash
+NS=virt-lab
+VM=vm-rhel-9
+```
+
+### 7.1. Verificar a configuração da VM
+
+```bash
+oc get vm "$VM" -n "$NS" -o yaml
+```
+
+```bash
+oc describe vm "$VM" -n "$NS"
+```
+
+Examine:
+
+- `spec.runStrategy`.
+- `spec.template.spec`.
+- Recursos computacionais.
+- Referências aos discos.
+- Configuração das interfaces.
+- Placement.
+- Condições.
+- Eventos.
+
+### 7.2. Verificar a existência da VMI
+
+```bash
+oc get vmi "$VM" -n "$NS" -o wide
+```
+
+Se a VM existe, mas a VMI não existe, verifique inicialmente a estratégia de execução.
+
+```bash
+oc get vm "$VM" \
+  -n "$NS" \
+  -o jsonpath='{.spec.runStrategy}{"\n"}'
+```
+
+| RunStrategy | Interpretação |
+|---|---|
+| `Halted` | Ausência de VMI pode ser esperada |
+| `Manual` | Verificar se houve solicitação de inicialização |
+| `Always` | Investigar reconciliação e dependências se a ausência persistir |
+| `RerunOnFailure` | Investigar o motivo do encerramento anterior |
+
+### 7.3. Consultar as condições da VMI
+
+```bash
+oc get vmi "$VM" \
+  -n "$NS" \
+  -o json | jq -r '
+    .status.conditions[]?
+    | [
+        .type,
+        .status,
+        (.reason // "-"),
+        (.message // "-")
+      ]
+    | @tsv
+  '
+```
+
+Exemplo saudável:
+
+```text
+Ready            True
+LiveMigratable   True
+```
+
+### 7.4. Verificar o virt-launcher
+
+```bash
+oc get pods -n "$NS" \
+  -l kubevirt.io=virt-launcher \
+  -o wide
+```
+
+Depois de identificar o Pod correspondente:
+
+```bash
+oc describe pod <virt-launcher> -n "$NS"
+```
+
+### 7.5. Acessar o console do guest
+
+```bash
+virtctl console "$VM" -n "$NS"
+```
+
+O console será particularmente útil quando a infraestrutura da VM apresentar estados saudáveis, mas o sistema operacional estiver inacessível.
+
+### 7.6. Matriz de interpretação
+
+| VM | VMI | virt-launcher | Investigação prioritária |
+|---|---|---|---|
+| Inexistente | Inexistente | Inexistente | Criação do recurso ou controller responsável |
+| Stopped | Inexistente | Inexistente | RunStrategy ou ação administrativa |
+| Starting | Inexistente | Inexistente | Reconciliação e preparação dos discos |
+| Starting | Scheduling | Pending | Scheduling e capacidade |
+| Starting | Existente | ContainerCreating | Storage, imagens ou networking |
+| Running | Running | Running | Guest, conectividade e serviços |
+| Running | Running | Running, com migração bloqueada | Requisitos de Live Migration |
+
+Essa é uma matriz operacional simplificada. Nem todas as combinações possíveis aparecem na tabela.
+
+---
+
+## 8. Troubleshooting de storage e CDI
+
+O armazenamento possui dois processos diferentes que precisam ser diagnosticados separadamente.
+
+1. Provisionamento do volume.
+2. Preparação dos dados armazenados nesse volume.
+
+### 8.1. Fluxo de investigação
+
+```mermaid
+flowchart TD
+    DV["DataVolume solicitado"]
+
+    PVC{"PVC criado?"}
+
+    BOUND{"PVC Bound?"}
+
+    IMPORT{"Importação ou clonagem concluída?"}
+
+    READY{"DataVolume Ready?"}
+
+    DISK["Disco preparado para utilização"]
+
+    A["Investigar CDI e StorageProfile"]
+    B["Investigar CSI e StorageClass"]
+    C["Investigar importer, imagem e snapshots"]
+    D["Investigar condições e eventos do DV"]
+
+    DV --> PVC
+
+    PVC -->|Não| A
+    PVC -->|Sim| BOUND
+
+    BOUND -->|Não| B
+    BOUND -->|Sim| IMPORT
+
+    IMPORT -->|Não| C
+    IMPORT -->|Sim| READY
+
+    READY -->|Não| D
+    READY -->|Sim| DISK
+```
+
+### 8.2. Comandos iniciais
+
+```bash
+oc get dv,pvc,pods -n "$NS"
+```
+
+```bash
+oc get sc
+```
+
+```bash
+oc get storageprofile
+```
+
+```bash
+oc get volumesnapshotclass
+```
+
+### 8.3. Consultando as condições dos DataVolumes
+
+```bash
+oc get dv -n "$NS" -o json | jq -r '
+  .items[]
+  | .metadata.name as $name
+  | .status.conditions[]?
+  | [
+      $name,
+      .type,
+      .status,
+      (.reason // "-")
+    ]
+  | @tsv
+'
+```
+
+Condições principais:
+
+| Condição | O que verificar |
+|---|---|
+| `Bound` | Volume associado ao armazenamento |
+| `Running` | Operação atualmente em execução |
+| `Ready` | Dados preparados para utilização |
+
+### 8.4. Diagnóstico de problemas comuns
+
+| Sintoma | Investigação |
+|---|---|
+| DataVolume sem PVC | StorageProfile e parâmetros ausentes |
+| PVC Pending | CSI, disponibilidade, capacidade ou binding |
+| ImportScheduled por tempo excessivo | Recursos de armazenamento disponíveis |
+| Importer em ImagePullBackOff | Registry e autenticação |
+| Importer em CrashLoopBackOff | Imagem inválida ou corrompida |
+| Erro HTTP 401/403 | Secret e autorização |
+| Erro TLS | Certificados e ConfigMap de CA |
+| Scratch space required | Storage temporário para preparação dos dados |
+| Clonagem lenta | Estratégia de cloning e capacidade do backend |
+| Disco funcional, mas VM não migrável | AccessMode e compartilhamento do volume |
+
+### 8.5. Validando a combinação RWX Block
+
+```bash
+oc get pvc -A \
+  -o custom-columns='NAMESPACE:.metadata.namespace,PVC:.metadata.name,CLASS:.spec.storageClassName,ACCESS:.spec.accessModes,MODE:.spec.volumeMode,STATUS:.status.phase'
+```
+
+Para os discos de workers HCP que devem ser migráveis, a combinação preferencial será:
+
+```yaml
+accessModes:
+  - ReadWriteMany
+
+volumeMode: Block
+```
+
+Um PVC `Bound` utilizando RWO pode permitir a execução normal de uma VM e ainda comprometer uma manutenção futura.
+
+Por esse motivo, a homologação deve incluir uma migração real.
+
+### 8.6. Validação específica para cache de imagens RHCOS
+
+Caso pretendamos utilizar:
+
+```bash
+--root-volume-cache-strategy=PVC
+```
+
+Também precisamos homologar:
+
+- Smart cloning.
+- Compatibilidade do driver CSI.
+- Snapshots, quando utilizados pela estratégia de clonagem.
+- Correspondência entre StorageClass e VolumeSnapshotClass.
+- Clonagem entre PVCs RWX.
+- Tempo de preparação dos novos volumes.
+
+Esse teste pode ser realizado inicialmente com imagens de laboratório antes do provisionamento dos workers RHCOS.
+
+---
+
+## 9. Troubleshooting de scheduling, CPU e memória
+
+### 9.1. Cenário típico
+
+```text
+VirtualMachine          Starting
+VirtualMachineInstance  Scheduling
+virt-launcher           Pending
+```
+
+Nesse cenário, o servidor de execução ainda não foi definido.
+
+O primeiro recurso a ser examinado é o Pod `virt-launcher`.
+
+```bash
+oc describe pod <virt-launcher> -n "$NS"
+```
+
+Exemplo ilustrativo:
+
+```text
+Warning  FailedScheduling
+
+0/6 nodes are available:
+2 Insufficient memory,
+2 Insufficient cpu,
+2 node(s) didn't match Pod's node affinity/selector.
+```
+
+O evento indica que nenhum servidor atende simultaneamente aos requisitos necessários.
+
+### 9.2. Verificando as restrições efetivas
+
+```bash
+oc get pod <virt-launcher> \
+  -n "$NS" \
+  -o json | jq '{
+    nodeSelector: .spec.nodeSelector,
+    affinity: .spec.affinity,
+    tolerations: .spec.tolerations,
+    topologySpreadConstraints: .spec.topologySpreadConstraints
+  }'
+```
+
+### 9.3. Verificando os recursos solicitados
+
+```bash
+oc get pod <virt-launcher> \
+  -n "$NS" \
+  -o json | jq '
+    .spec.containers[]
+    | {
+        name: .name,
+        requests: .resources.requests,
+        limits: .resources.limits
+      }
+  '
+```
+
+### 9.4. Possíveis causas de scheduling bloqueado
+
+| Mensagem ou condição | Investigação |
+|---|---|
+| Insufficient memory | Memória solicitada e overhead da VM |
+| Insufficient cpu | CPU requests, proporção de alocação e QoS |
+| Node affinity/selector | Labels e seleção dos servidores |
+| Untolerated taint | Taints e tolerations |
+| Volume node affinity conflict | Restrições de topologia do storage |
+| Recurso de bridge indisponível | Infraestrutura de rede e NAD |
+| CPU dedicada indisponível | CPU Manager e recursos compatíveis |
+| Nenhum destino para migração | Interseção de capacidade, topologia e dispositivos |
+
+### 9.5. Verificando capacidade para contingência
+
+Para fins de homologação, precisamos comprovar que o Management Cluster consegue executar sua carga principal mesmo durante a retirada planejada de um servidor.
+
+Utilize o cálculo estudado anteriormente.
+
+```text
+Reserva aproximada de memória =
+Quantidade máxima de nodes em drain simultâneo
+×
+Maior soma de requests de memória de VMs por node
+```
+
+Além da memória agregada, confirme que pelo menos um destino consegue acomodar individualmente cada VM que precisará ser migrada.
+
+---
+
+## 10. Troubleshooting de networking
+
+A investigação de rede deve separar os componentes envolvidos em cada caminho de comunicação.
+
+```mermaid
+flowchart LR
+    GUEST["Sistema operacional convidado"]
+    NIC["Interface virtual"]
+    BIND["Masquerade ou Bridge"]
+    POD["virt-launcher"]
+    CNI["OVN ou Multus"]
+    HOST["Rede do servidor físico"]
+    EXT["Rede externa"]
+
+    GUEST --> NIC
+    NIC --> BIND
+    BIND --> POD
+    POD --> CNI
+    CNI --> HOST
+    HOST --> EXT
+```
+
+### 10.1. Verificar a configuração de rede do Management Cluster
+
+```bash
+oc get network.config.openshift.io cluster -o json | jq '{
+  networkType: .status.networkType,
+  clusterNetwork: .status.clusterNetwork,
+  serviceNetwork: .status.serviceNetwork,
+  clusterNetworkMTU: .status.clusterNetworkMTU
+}'
+```
+
+Para nosso projeto HCP, a documentação exige `OVNKubernetes` como CNI padrão do Management Cluster.
+
+```bash
+oc get pods -n openshift-ovn-kubernetes -o wide
+```
+
+```bash
+oc get pods -n openshift-multus -o wide
+```
+
+### 10.2. Verificar as interfaces da VM
+
+```bash
+oc get vmi "$VM" \
+  -n "$NS" \
+  -o json | jq '{
+    networks: .spec.networks,
+    interfaces: .spec.domain.devices.interfaces,
+    statusInterfaces: .status.interfaces
+  }'
+```
+
+### 10.3. Verificar redes adicionais
+
+```bash
+oc get net-attach-def -A
+```
+
+```bash
+oc get net-attach-def vlan120 \
+  -n "$NS" \
+  -o json | jq -r '.spec.config' | jq
+```
+
+### 10.4. Validar a configuração física
+
+```bash
+oc get nns
+
+oc get nncp
+
+oc get nnce
+```
+
+Para um servidor específico:
+
+```bash
+oc get nns worker-2 -o json | jq '
+  .status.currentState.interfaces[]
+  | select(
+      .name == "bond0"
+      or .name == "bond1"
+      or .name == "br1"
+    )
+'
+```
+
+Se necessário:
+
+```bash
+oc debug node/worker-2 -- \
+  chroot /host cat /proc/net/bonding/bond1
+```
+
+```bash
+oc debug node/worker-2 -- \
+  chroot /host bridge vlan show
+```
+
+### 10.5. Validar o sistema operacional convidado
+
+```bash
+virtctl console "$VM" -n "$NS"
+```
+
+Dentro da VM:
+
+```bash
+ip -br address
+
+ip route
+
+ip link show
+
+cat /etc/resolv.conf
+```
+
+### 10.6. Matriz de diagnóstico de rede
+
+| Sintoma | Camada prioritária |
+|---|---|
+| Interface adicional não aparece | NAD, Multus, configuração da VM |
+| Interface aparece sem endereço IP | DHCP ou configuração interna do guest |
+| Uma VLAN falha em determinado servidor | Bridge, bond ou switch físico |
+| Comunicação funciona somente em um rack | Infraestrutura de rede daquele rack |
+| Pod Network funciona, mas VLAN adicional não | Rede secundária |
+| Conectividade falha após Live Migration | Configuração do servidor de destino |
+| Transferências grandes apresentam falhas | MTU, caminho de rede e encapsulamento |
+| Worker RHCOS não alcança API | Publicação dos endpoints, firewall, DNS e rotas |
+
+---
+
+## 11. Revisão importante do planejamento de MTU para HCP
+
+Durante a preparação desta aula, a documentação específica dos pré-requisitos de Hosted Control Planes sobre OpenShift Virtualization 4.22 apresentou uma orientação que merece revisão no nosso projeto.
+
+Nas aulas anteriores, utilizamos MTU 1500 como premissa didática para a rede física.
+
+Entretanto, a documentação de HCP estabelece as seguintes orientações.
+
+| Configuração | Orientação oficial |
+|---|---|
+| MTU de 9000 ou superior | Recomendado para obter desempenho ideal |
+| MTU inferior a 9000 | Pode afetar a latência e o throughput dos Pods hospedados |
+| Multiqueue nos NodePools | Habilitar somente com MTU de 9000 ou superior |
+
+A documentação específica também alerta que o MTU do cluster não pode ser alterado como tarefa de pós-instalação no cenário descrito.
+
+### 11.1. Impacto sobre nossa arquitetura
+
+Temos uma infraestrutura com diferentes camadas de encapsulamento.
+
+```mermaid
+flowchart TB
+    PHYSICAL["Infraestrutura física"]
+    MGMT["Overlay do Management Cluster"]
+    VM["Interface do worker KubeVirt"]
+    HOSTED["Overlay do Hosted Cluster"]
+    POD["Pod da aplicação"]
+
+    PHYSICAL --> MGMT
+    MGMT --> VM
+    VM --> HOSTED
+    HOSTED --> POD
+```
+
+A utilização de uma infraestrutura preparada para jumbo frames permite acomodar melhor as necessidades dessas camadas.
+
+### 11.2. Decisão de arquitetura para o projeto
+
+Minha recomendação é revisar a premissa de MTU 1500 antes de consolidar o projeto físico definitivo para produção.
+
+A revisão deve envolver:
+
+- Interfaces físicas.
+- Bonds.
+- Switches de acesso.
+- Uplinks entre switches e racks.
+- Caminhos utilizados pela infraestrutura de virtualização.
+- Configuração de rede adotada na instalação do OpenShift.
+- MTU efetivamente disponível nas redes sobrepostas.
+
+Não devemos simplesmente configurar o mesmo valor de 9000 em todas as interfaces virtuais e overlays. Os valores efetivos precisam considerar os mecanismos de encapsulamento.
+
+> **Ponto de atenção para o material das fases anteriores:** MTU 1500 permanece como exemplo funcional de planejamento, mas não corresponde à recomendação de desempenho ideal apresentada pela documentação HCP 4.22. A documentação consultada não classifica todo ambiente com MTU inferior a 9000 como automaticamente não suportado.
+
+Se o Management Cluster já estiver instalado com MTU 1500, registre essa condição como uma decisão de arquitetura pendente de avaliação. Não execute alterações diretas no MTU das interfaces principais utilizando uma NNCP como tentativa de corrigir o desenho do cluster.
+
+---
+
+## 12. Troubleshooting de Live Migration
+
+A Live Migration é uma das melhores formas de testar conjuntamente a infraestrutura de virtualização.
+
+Uma única operação exige que diferentes componentes funcionem corretamente.
+
+```mermaid
+flowchart TD
+    MIG["Live Migration"]
+
+    MIG --> CPU["Compatibilidade de CPU"]
+    MIG --> MEM["Memória disponível"]
+    MIG --> STG["Storage compartilhado"]
+    MIG --> NET["Rede de migração"]
+    MIG --> SCH["Scheduling"]
+    MIG --> VM["KubeVirt operacional"]
+    MIG --> NAD["Redes adicionais no destino"]
+```
+
+### 12.1. Verificar a migrabilidade das VMIs
+
+```bash
+oc get vmi -A -o json | jq -r '
+  .items[]
+  | . as $vmi
+  | (
+      [
+        .status.conditions[]?
+        | select(.type == "LiveMigratable")
+      ][0]
+    ) as $condition
+  | [
+      $vmi.metadata.namespace,
+      $vmi.metadata.name,
+      ($vmi.status.nodeName // "-"),
+      ($condition.status // "Unknown"),
+      ($condition.reason // "-")
+    ]
+  | @tsv
+'
+```
+
+Exemplo ilustrativo:
+
+```text
+virt-lab   vm-rhel-9     worker-0   True    -
+projeto-a  vm-app-01     worker-2   True    -
+projeto-b  vm-db-01      worker-4   False   DisksNotLiveMigratable
+```
+
+### 12.2. Consultar operações de migração
+
+```bash
+oc get vmim -A
+```
+
+```bash
+oc describe vmim <migration> -n <namespace>
+```
+
+```bash
+oc get vmi "$VM" \
+  -n "$NS" \
+  -o json | jq '.status.migrationState'
+```
+
+### 12.3. Interpretando o estágio da falha
+
+| Situação | Investigação |
+|---|---|
+| VM não migrável | AccessModes, dispositivos ou restrições da VM |
+| Migração não inicia | Permissões, VMIM e controllers |
+| Destino permanece em Scheduling | Capacidade, labels e afinidade |
+| Pod de destino não inicializa | Storage, rede e componentes locais |
+| Transferência sem progresso | Banda, dirty pages e progressTimeout |
+| Migração excede o tempo de conclusão | Carga da VM e completionTimeoutPerGiB |
+| Migração concluída com perda persistente de rede | Bridge, VLAN, MTU e servidor de destino |
+
+### 12.4. Critério de homologação
+
+Uma migração deve ser considerada operacionalmente bem-sucedida quando:
+
+- O VMIM apresenta conclusão bem-sucedida.
+- A VMI executa no servidor de destino.
+- O sistema operacional convidado continua executando.
+- Os discos permanecem acessíveis.
+- As interfaces adicionais continuam funcionais.
+- A aplicação volta a responder dentro do limite de interrupção aceito pelo projeto.
+- Os componentes de virtualização permanecem saudáveis.
+
+A documentação alerta sobre interrupção de tráfego na Pod Network durante a migração. Por isso, registre o impacto observado sobre as aplicações.
+
+---
+
+## 13. Coleta de logs dos componentes de virtualização
+
+Uma das principais fontes de diagnóstico são os logs dos Pods responsáveis pela operação da plataforma.
+
+### 13.1. Quais logs consultar?
+
+| Problema | Logs prioritários |
+|---|---|
+| HCO degradado | HyperConverged Operator |
+| Falha de instalação do KubeVirt | virt-operator |
+| Problema ao criar VMI ou virt-launcher | virt-controller |
+| Problema de execução em determinado servidor | virt-handler |
+| Falha de inicialização de uma VM | virt-launcher |
+| Importação de imagem | Importer Pod |
+| Falha de preparação de volumes | CDI Controller |
+| Problema na associação de redes | Multus e componentes relacionados |
+| Política de rede física com falha | NMState e NNCE |
+| Migração malsucedida | virt-handler de origem e destino, virt-launcher e VMIM |
+
+### 13.2. Logs do virt-controller
+
+Primeiro, identifique os Pods.
+
+```bash
+oc get pods -n openshift-cnv | grep virt-controller
+```
+
+Depois:
+
+```bash
+oc logs <virt-controller-pod> \
+  -n openshift-cnv \
+  --since=30m \
+  --timestamps
+```
+
+### 13.3. Logs do virt-handler
+
+Identifique o componente que executa no servidor afetado.
+
+```bash
+oc get pods -n openshift-cnv \
+  --field-selector spec.nodeName=worker-2 \
+  -o wide
+```
+
+Consulte os logs:
+
+```bash
+oc logs <virt-handler-pod> \
+  -n openshift-cnv \
+  --since=30m \
+  --timestamps
+```
+
+### 13.4. Logs do virt-launcher
+
+```bash
+oc logs <virt-launcher-pod> \
+  -n "$NS" \
+  -c compute \
+  --since=30m \
+  --timestamps
+```
+
+Quando houver reinicialização do container:
+
+```bash
+oc logs <virt-launcher-pod> \
+  -n "$NS" \
+  -c compute \
+  --previous \
+  --timestamps
+```
+
+### 13.5. Logs de todos os containers
+
+Para um Pod com múltiplos containers:
+
+```bash
+oc logs <nome-do-pod> \
+  -n <namespace> \
+  --all-containers=true \
+  --since=30m \
+  --timestamps
+```
+
+### 13.6. Retenção dos logs
+
+A documentação do OpenShift Virtualization 4.22 apresenta uma limitação importante.
+
+Os logs locais do Pod existem enquanto o próprio Pod existe.
+
+Se um container reiniciar dentro do mesmo Pod, ainda pode ser possível recuperar os logs anteriores utilizando `--previous`.
+
+Entretanto, quando o Pod é substituído, esses logs locais deixam de estar disponíveis pelo mesmo mecanismo.
+
+Isso é particularmente relevante durante:
+
+- Live Migration.
+- Reinicialização de VMs.
+- Substituição de Pods.
+- Atualizações de Operators.
+- Recuperação de falhas físicas.
+
+> **Recomendação para produção:** utilize uma infraestrutura de logs agregados com retenção adequada. Ela será essencial para correlacionar incidentes envolvendo diversos servidores físicos, migrações e Hosted Clusters.
+
+---
+
+## 14. Coleta de evidências com must-gather
+
+O `must-gather` é uma das ferramentas fundamentais para investigação de problemas complexos e abertura de chamados de suporte com a Red Hat.
+
+O OpenShift Virtualization possui uma imagem específica de coleta.
+
+### 14.1. Must-gather convencional do OpenShift
+
+```bash
+oc adm must-gather
+```
+
+Essa coleta utiliza a imagem padrão do OpenShift e reúne informações do cluster, incluindo definições de recursos e logs dos serviços.
+
+Por padrão, o resultado é gravado em um diretório local com nome iniciado por:
+
+```text
+must-gather.local
+```
+
+### 14.2. Must-gather específico do OpenShift Virtualization 4.22
+
+A documentação específica do OpenShift Virtualization 4.22 apresenta o seguinte comando.
+
+```bash
+oc adm must-gather \
+  --image=registry.redhat.io/container-native-virtualization/cnv-must-gather-rhel9:v4.22.19 \
+  -- /usr/bin/gather
+```
+
+A coleta padrão dessa imagem inclui informações relacionadas a:
+
+- Namespaces dos Operators de virtualização.
+- Objetos subordinados aos componentes da plataforma.
+- CRDs do OpenShift Virtualization.
+- Namespaces contendo máquinas virtuais.
+- Definições básicas das VMs.
+
+A tag `v4.22.19` corresponde ao exemplo disponível na documentação específica consultada. A documentação geral do OpenShift 4.22 apresenta também um exemplo com uma revisão anterior, `v4.22.9`.
+
+Em ambiente real, confirme a revisão aplicável à instalação e a disponibilidade da imagem no registry ou mirror utilizado.
+
+### 14.3. Coleta detalhada de uma VM específica
+
+Considere um incidente relacionado à VM:
+
+```text
+Namespace: virt-lab
+VM: vm-rhel-9
+```
+
+A documentação disponibiliza uma opção para coleta detalhada.
+
+```bash
+oc adm must-gather \
+  --image=registry.redhat.io/container-native-virtualization/cnv-must-gather-rhel9:v4.22.19 \
+  -- NS=virt-lab VM=vm-rhel-9 \
+  /usr/bin/gather --vms_details
+```
+
+| Parâmetro | Finalidade |
+|---|---|
+| `NS` | Namespace da VM |
+| `VM` | Nome da máquina virtual |
+| `--vms_details` | Informações detalhadas sobre a VM |
+
+O namespace é obrigatório quando a variável `VM` é utilizada.
+
+Esse procedimento é particularmente interessante quando uma VM apresenta problemas e precisamos obter informações mais detalhadas sobre sua configuração.
+
+### 14.4. Coleta para problemas de imagens
+
+```bash
+oc adm must-gather \
+  --image=registry.redhat.io/container-native-virtualization/cnv-must-gather-rhel9:v4.22.19 \
+  -- /usr/bin/gather --images
+```
+
+Essa opção inclui informações sobre imagens, ImageStreams e ImageStreamTags.
+
+Pode ser útil durante a investigação de problemas relacionados às imagens disponibilizadas para criação de VMs.
+
+### 14.5. Coleta de InstanceTypes
+
+```bash
+oc adm must-gather \
+  --image=registry.redhat.io/container-native-virtualization/cnv-must-gather-rhel9:v4.22.19 \
+  -- /usr/bin/gather --instancetypes
+```
+
+### 14.6. Coleta combinada do OpenShift e da virtualização
+
+A documentação geral do OpenShift Container Platform permite combinar a coleta padrão do cluster com imagens específicas de produtos.
+
+Exemplo utilizando a revisão apresentada na documentação específica de virtualização:
+
+```bash
+oc adm must-gather \
+  --image-stream=openshift/must-gather \
+  --image=registry.redhat.io/container-native-virtualization/cnv-must-gather-rhel9:v4.22.19
+```
+
+Essa combinação é interessante quando a investigação envolve simultaneamente a virtualização e a infraestrutura do Management Cluster.
+
+### 14.7. Coleta abrangente dos Operators
+
+A documentação também apresenta:
+
+```bash
+oc adm must-gather --all-images
+```
+
+Essa opção solicita a coleta utilizando as imagens disponibilizadas pelos Operators e produtos do cluster.
+
+Em ambientes extensos, avalie previamente o impacto da coleta e a quantidade de dados produzidos.
+
+A documentação da imagem específica do OpenShift Virtualization informa que o número padrão de processos paralelos de coleta é cinco e desaconselha aumentar esse valor devido ao consumo adicional de recursos.
+
+### 14.8. Qual coleta utilizar?
+
+| Cenário | Coleta recomendada inicialmente |
+|---|---|
+| Falha geral do OpenShift | Must-gather padrão |
+| HCO degradado | Must-gather de virtualização |
+| VM específica não inicializa | Coleta detalhada da VM |
+| Problema de importação | Virtualização e informações de imagens |
+| Problema de Live Migration | Virtualização e infraestrutura do cluster |
+| Problema envolvendo vários Operators | Coleta combinada ou abrangente conforme necessidade |
+| Incidente envolvendo HCP e virtualização | Evidências do Management Cluster e da camada HCP correspondente |
+
+A coleta específica dos componentes do HyperShift será estudada nas fases dedicadas à operação dos Hosted Clusters.
+
+---
+
+## 15. Construindo um pacote de evidências para suporte
+
+Além do must-gather, é muito útil apresentar uma descrição objetiva do incidente.
+
+### 15.1. Informações mínimas
+
+| Informação | Exemplo ilustrativo |
+|---|---|
+| Management Cluster | mgmt-01 |
+| OpenShift | 4.22.z |
+| OpenShift Virtualization | 4.22.z |
+| Hosted Cluster afetado | hc-prod-01 |
+| NodePool | hc-prod-01-workers |
+| VM afetada | worker-vm-02 |
+| Namespace | Namespace efetivo da VM |
+| Node físico | worker-2 |
+| Rack | rack-b |
+| StorageClass | storage-virt |
+| AccessMode | RWX |
+| VolumeMode | Block |
+| Horário da ocorrência | Data e horário com timezone |
+| Última alteração | Atualização de firmware |
+| Sintoma | Live Migration não conclui |
+| Impacto | Manutenção do servidor bloqueada |
+
+### 15.2. Exemplo de coleta complementar
+
+Os comandos abaixo representam um procedimento administrativo de exemplo para registrar as evidências de uma VM específica no terminal de administração.
+
+```bash
+NS=virt-lab
+VM=vm-rhel-9
+
+DIR="evidencias-${VM}-$(date -u +%Y%m%dT%H%M%SZ)"
+
+mkdir -p "$DIR"
+```
+
+Registrar a versão:
+
+```bash
+oc version > "$DIR/oc-version.txt"
+
+oc get clusterversion -o yaml \
+  > "$DIR/clusterversion.yaml"
+```
+
+Registrar a saúde do cluster:
+
+```bash
+oc get co -o wide \
+  > "$DIR/clusteroperators.txt"
+
+oc get nodes -o wide \
+  > "$DIR/nodes.txt"
+
+oc get mcp \
+  > "$DIR/machineconfigpools.txt"
+```
+
+Registrar os recursos de virtualização:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv -o yaml \
+  > "$DIR/hyperconverged.yaml"
+
+oc get pods -n openshift-cnv -o wide \
+  > "$DIR/virtualization-pods.txt"
+```
+
+Registrar a VM e sua instância:
+
+```bash
+oc get vm "$VM" -n "$NS" -o yaml \
+  > "$DIR/vm.yaml"
+
+oc get vmi "$VM" -n "$NS" -o yaml \
+  > "$DIR/vmi.yaml"
+
+oc describe vmi "$VM" -n "$NS" \
+  > "$DIR/vmi-describe.txt"
+```
+
+Registrar as dependências:
+
+```bash
+oc get dv,pvc,pods -n "$NS" -o wide \
+  > "$DIR/resources.txt"
+
+oc get vmim -n "$NS" -o yaml \
+  > "$DIR/migrations.yaml"
+
+oc get events -n "$NS" \
+  --sort-by=.metadata.creationTimestamp \
+  > "$DIR/events.txt"
+```
+
+Essa coleta complementar facilita a análise inicial, mas não substitui o must-gather solicitado pelo suporte.
+
+> **Segurança das evidências:** manifests e logs podem conter informações internas, endereços IP, identificadores e dados sensíveis, inclusive configurações de inicialização de VMs. Revise o conteúdo antes de compartilhá-lo e preserve as evidências em armazenamento de acesso controlado. Não inclua pull secrets, kubeconfigs ou credenciais em repositórios públicos de documentação.
+
+---
+
+## 16. Cenários integrados de troubleshooting
+
+Vamos consolidar os conhecimentos adquiridos na Fase 3 utilizando situações semelhantes às que poderemos encontrar em produção.
+
+### 16.1. Cenário A — Nenhuma nova máquina virtual inicia
+
+Sintomas:
+
+```text
+VMs existentes                     Running
+Novas VMs                          Starting
+Novos DataVolumes                  Pending
+PVCs de novas VMs                  Inexistentes
+```
+
+#### Investigação
+
+```bash
+oc get dv -A
+
+oc get storageprofile
+
+oc get sc
+
+oc get pods -n openshift-cnv | grep cdi
+```
+
+Verifique os eventos de um DataVolume afetado.
+
+```bash
+oc describe dv <datavolume> -n <namespace>
+```
+
+#### Hipótese inicial
+
+Problema compartilhado relacionado ao CDI ou à determinação das características de armazenamento.
+
+O funcionamento das VMs existentes sugere que o problema pode estar concentrado no processo de provisionamento.
+
+---
+
+### 16.2. Cenário B — Todas as VMs de um servidor apresentam problemas
+
+Sintomas:
+
+```text
+worker-0   VMs operacionais
+worker-1   VMs operacionais
+worker-2   VMs com problemas
+worker-3   VMs operacionais
+worker-4   VMs operacionais
+worker-5   VMs operacionais
+```
+
+#### Investigação
+
+```bash
+oc describe node worker-2
+```
+
+```bash
+oc get pods -n openshift-cnv \
+  --field-selector spec.nodeName=worker-2
+```
+
+```bash
+oc get nns worker-2 -o yaml
+```
+
+```bash
+oc adm top node worker-2
+```
+
+Analise:
+
+- Estado do virt-handler.
+- Condições do servidor.
+- Configuração física de rede.
+- Acesso ao backend de armazenamento.
+- Consumo de CPU e memória.
+- Eventos associados aos Pods do servidor.
+- Saúde do hardware pelo BMC.
+
+#### Hipótese inicial
+
+Dependência compartilhada do servidor físico.
+
+Antes de reiniciar individualmente as VMs, precisamos investigar o componente comum a todas elas.
+
+---
+
+### 16.3. Cenário C — As VMs funcionam, mas o upgrade do Management Cluster não avança
+
+Sintomas:
+
+```text
+MachineConfigPool worker     Updating
+Servidor físico              SchedulingDisabled
+Live Migration               Pending
+VM                           Running
+```
+
+#### Investigação
+
+```bash
+oc get mcp
+
+oc get vmim -A
+
+oc get vmi -A -o wide
+
+oc get pdb -A
+```
+
+Consulte a condição de migrabilidade de cada VM envolvida.
+
+```bash
+oc get vmi <vm> \
+  -n <namespace> \
+  -o json | jq '
+    .status.conditions[]
+    | select(.type == "LiveMigratable")
+  '
+```
+
+#### Possíveis causas
+
+- PVC RWO.
+- VM com dispositivo passthrough.
+- EvictionStrategy incompatível com a capacidade de migração.
+- Memória insuficiente nos destinos.
+- Restrições de afinidade.
+- PDB impedindo a retirada de outro workload.
+- Rede adicional indisponível no destino.
+
+O fato de a VM estar executando normalmente pode coexistir com a incapacidade de realizar sua manutenção.
+
+---
+
+### 16.4. Cenário D — Worker virtual está Running, mas o Hosted Cluster apresenta NotReady
+
+Sintomas no Management Cluster:
+
+```text
+VirtualMachine          Running
+VirtualMachineInstance  Running
+virt-launcher           Running
+```
+
+Sintomas no Hosted Cluster:
+
+```text
+Node RHCOS              NotReady
+```
+
+#### Investigação
+
+Primeiro, examine a infraestrutura virtual:
+
+```bash
+oc get vmi <vm> -n <namespace> -o yaml
+```
+
+```bash
+oc describe pod <virt-launcher> -n <namespace>
+```
+
+Depois, acesse o console:
+
+```bash
+virtctl console <vm> -n <namespace>
+```
+
+As próximas verificações deverão considerar:
+
+- Boot do sistema operacional.
+- Configuração de rede do RHCOS.
+- Endereçamento IP.
+- Resolução de nomes.
+- Acesso ao endpoint da API.
+- Ignition.
+- Kubelet.
+- Comunicação com o Hosted Control Plane.
+
+Esse cenário demonstra o limite entre o diagnóstico da plataforma de virtualização e o diagnóstico do Hosted Cluster.
+
+Durante a Fase 4, aprofundaremos o acompanhamento do processo de criação e registro desses workers.
+
+---
+
+## 17. Homologação prática da infraestrutura de virtualização
+
+Uma instalação saudável do OpenShift Virtualization não é suficiente, isoladamente, para homologar o ambiente para HCP.
+
+Precisamos comprovar que as operações necessárias à sustentação dos Hosted Clusters funcionam de ponta a ponta.
+
+Recomendo estruturar a homologação em oito testes.
+
+### Teste 01 — Saúde da plataforma
+
+**Objetivo:** confirmar que os componentes estão instalados e reconciliados.
+
+Execução:
+
+```bash
+oc get co
+
+oc get mcp
+
+oc get csv -n openshift-cnv
+
+oc get hyperconverged -n openshift-cnv
+
+oc get pods -n openshift-cnv -o wide
+```
+
+Critérios de aprovação:
+
+- HCO disponível e reconciliado.
+- Ausência de degradações relevantes.
+- Componentes nos servidores previstos.
+- Virt-handler operacional em todos os servidores elegíveis.
+
+---
+
+### Teste 02 — Provisionamento de disco persistente
+
+**Objetivo:** validar a integração entre CDI, StorageProfile, PVC e CSI.
+
+Utilize um DataVolume de laboratório com imagem autorizada e a StorageClass planejada para virtualização.
+
+Critérios de aprovação:
+
+- PVC criado.
+- Volume provisionado.
+- DataVolume em `Succeeded`.
+- Disco preparado corretamente.
+- Combinação RWX Block atendida quando prevista pelo projeto.
+
+---
+
+### Teste 03 — Clonagem de disco
+
+**Objetivo:** validar a capacidade necessária para acelerar o provisionamento de workers virtuais.
+
+Utilize um PVC de referência desligado e preparado conforme o procedimento da Aula 05.
+
+Critérios de aprovação:
+
+- Clone criado com sucesso.
+- Volume de destino independente.
+- Inicialização da VM a partir do clone.
+- Estratégia de clonagem identificada.
+- Tempo de provisionamento registrado.
+- Compatibilidade com smart cloning confirmada quando o cache HCP estiver previsto.
+
+---
+
+### Teste 04 — Ciclo de vida da VM
+
+**Objetivo:** validar as operações administrativas básicas.
+
+```bash
+virtctl start vm-rhel-9 -n virt-lab
+
+virtctl console vm-rhel-9 -n virt-lab
+
+virtctl stop vm-rhel-9 -n virt-lab
+
+virtctl start vm-rhel-9 -n virt-lab
+
+virtctl restart vm-rhel-9 -n virt-lab
+```
+
+Execute os comandos individualmente, aguardando a conclusão de cada operação.
+
+Critérios de aprovação:
+
+- Inicialização bem-sucedida.
+- Acesso ao console.
+- Encerramento controlado.
+- Reinicialização.
+- Persistência dos dados de teste no disco.
+- Comportamento compatível com a RunStrategy configurada.
+
+---
+
+### Teste 05 — Conectividade de rede
+
+**Objetivo:** validar os caminhos de comunicação necessários.
+
+Testar:
+
+- Comunicação da VM com a Pod Network.
+- Resolução DNS.
+- Comunicação com serviços internos.
+- Acesso aos destinos externos autorizados.
+- VLANs adicionais, quando utilizadas.
+- Endereçamento e rotas.
+- Comportamento do MTU.
+
+Repita os testes nos diferentes servidores e racks destinados à virtualização.
+
+---
+
+### Teste 06 — Live Migration entre servidores e racks
+
+**Objetivo:** validar a mobilidade das VMs.
+
+Utilize a VM de laboratório com disco persistente compartilhado.
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachineInstanceMigration
+metadata:
+  name: homologacao-migracao-01
+  namespace: virt-lab
+spec:
+  vmiName: vm-rhel-9
+```
+
+```bash
+oc create -f homologacao-migracao-01.yaml
+```
+
+Acompanhe:
+
+```bash
+oc get vmim -n virt-lab -w
+```
+
+```bash
+oc get vmi vm-rhel-9 -n virt-lab -o wide
+```
+
+Critérios de aprovação:
+
+- Migração concluída com sucesso.
+- Origem e destino identificados.
+- Continuidade da execução do guest.
+- Persistência dos dados.
+- Conectividade após a migração.
+- Impacto de rede dentro dos limites definidos pelo projeto.
+
+No laboratório com três racks, procure obter evidências reais para os diferentes caminhos.
+
+| Origem | Destino | Resultado |
+|---|---|---|
+| Rack A | Rack B | A validar |
+| Rack A | Rack C | A validar |
+| Rack B | Rack C | A validar |
+| Rack C | Rack A | A validar |
+
+A criação de um VMIM simples não determina por si só o servidor de destino. Registre os destinos efetivamente selecionados e planeje os testes adicionais de placement quando necessário.
+
+---
+
+### Teste 07 — Manutenção planejada de servidor
+
+**Objetivo:** comprovar que a infraestrutura consegue ser mantida sem interromper indevidamente os workloads.
+
+Em um servidor piloto, após executar as verificações da Aula 09:
+
+```bash
+oc adm cordon worker-0
+```
+
+```bash
+oc adm drain worker-0 \
+  --ignore-daemonsets \
+  --dry-run=true
+```
+
+Depois de analisar os recursos e impedimentos:
+
+```bash
+oc adm drain worker-0 \
+  --ignore-daemonsets \
+  --timeout=45m
+```
+
+O timeout de 45 minutos permanece como valor ilustrativo do laboratório.
+
+Valide as VMs nos destinos e o estado do servidor.
+
+Após a conclusão da manutenção e das verificações de retorno:
+
+```bash
+oc adm uncordon worker-0
+```
+
+Critérios de aprovação:
+
+- Drain concluído sem intervenções destrutivas.
+- VMs migráveis realocadas.
+- Workloads não migráveis tratados conforme planejamento.
+- Capacidade dos destinos suficiente.
+- Retorno saudável do servidor.
+- Rede e storage funcionais após o retorno.
+
+---
+
+### Teste 08 — Coleta de evidências
+
+**Objetivo:** garantir que a equipe consegue obter informações para suporte antes da entrada em produção.
+
+Validar:
+
+- Permissões para consultar VMs e VMIs.
+- Acesso aos logs do virt-handler.
+- Acesso aos logs do virt-launcher.
+- Acesso ao console das VMs.
+- Execução do must-gather convencional.
+- Execução do must-gather de virtualização.
+- Disponibilidade das imagens de coleta em ambientes disconnected.
+- Espaço em disco no servidor administrativo.
+- Retenção centralizada de logs.
+
+---
+
+## 18. Pré-requisitos específicos para iniciar a implantação de HCP
+
+Esta seção utiliza os requisitos apresentados pela documentação oficial do OpenShift Container Platform 4.22 para Hosted Control Planes sobre OpenShift Virtualization.
+
+Precisamos distinguir a homologação da plataforma de virtualização dos pré-requisitos adicionais para criação do primeiro Hosted Cluster.
+
+### 18.1. Matriz de requisitos
+
+| Requisito | Condição para nosso projeto |
+|---|---|
+| Management Cluster OpenShift | 4.22 |
+| OpenShift Virtualization | 4.22 |
+| Infraestrutura | Bare metal on-premises |
+| CNI padrão | OVN-Kubernetes |
+| StorageClass padrão | Configurada |
+| Storage compartilhado | RWX para Live Migration |
+| Armazenamento do etcd hospedado | Dispositivos rápidos e adequados aos requisitos de latência |
+| Wildcard routes | Habilitadas |
+| Load Balancer | Configurado |
+| MetalLB | Preparado para o cenário KubeVirt |
+| Pull secret | Válido para o repositório de releases |
+| CLI `hcp` | Instalada |
+| Multicluster Engine | Instalado e com cluster gerenciado |
+| Firewall | Comunicação necessária permitida |
+| MTU | Recomendação de 9000 ou superior para desempenho ideal |
+| Nome do Hosted Cluster | Único no cluster de gerenciamento |
+
+A documentação estabelece como requisito mínimo genérico OpenShift e OpenShift Virtualization 4.14 ou posteriores. Nosso projeto continua utilizando exclusivamente a versão de referência 4.22.
+
+A combinação exata de versões compatíveis de MCE, HyperShift e demais componentes será validada na Fase 4.
+
+---
+
+## 19. Validações adicionais do Management Cluster para HCP
+
+### 19.1. Validar a StorageClass padrão do cluster
+
+Na Aula 04, estudamos a diferença entre a StorageClass padrão do OpenShift e a `virt-default`.
+
+O documento específico de pré-requisitos para HCP exige uma StorageClass padrão do Management Cluster.
+
+Portanto, verifique explicitamente a annotation padrão do Kubernetes.
+
+```bash
+oc get sc -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.annotations[
+        "storageclass.kubernetes.io/is-default-class"
+      ] == "true"
+    )
+  | .metadata.name
+'
+```
+
+Verifique separadamente a classe padrão de virtualização:
+
+```bash
+oc get sc -o json | jq -r '
+  .items[]
+  | select(
+      .metadata.annotations[
+        "storageclass.kubevirt.io/is-default-virt-class"
+      ] == "true"
+    )
+  | .metadata.name
+'
+```
+
+A existência da `virt-default` não deve ser utilizada como única evidência do atendimento ao requisito específico de StorageClass padrão do HCP.
+
+### 19.2. Validar o planejamento de storage do etcd
+
+A documentação orienta disponibilizar dispositivos rápidos e dedicados para atender às necessidades de latência das instâncias de etcd dos Hosted Control Planes.
+
+Também apresenta a possibilidade de utilizar uma StorageClass local baseada em LVM para os Pods de etcd hospedados.
+
+Durante a homologação, confirme:
+
+- Onde os Pods de etcd serão executados.
+- Qual StorageClass será utilizada.
+- Que caminhos físicos atendem aos volumes.
+- Se existe competição com discos das VMs.
+- Como os domínios de falha serão tratados.
+- Se há capacidade para múltiplas instâncias de etcd.
+
+O detalhamento da arquitetura de persistência do control plane será retomado na Fase 4.
+
+### 19.3. Validar wildcard routes
+
+A documentação de HCP exige que o Management Cluster permita wildcard routes.
+
+Consulte:
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o json | jq '.spec.routeAdmission'
+```
+
+A configuração esperada inclui:
+
+```yaml
+routeAdmission:
+  wildcardPolicy: WildcardsAllowed
+```
+
+Essa configuração influencia o comportamento de admissão de Routes pelo IngressController.
+
+Ela deve ser avaliada antes da criação dos Hosted Clusters, especialmente quando o Management Cluster também hospeda aplicações de outras equipes.
+
+Neste momento, a recomendação é registrar o estado encontrado. A aplicação da configuração necessária será incorporada ao procedimento de preparação da Fase 4.
+
+### 19.4. Validar o planejamento de MetalLB
+
+A documentação de implantação de Hosted Control Planes sobre KubeVirt inclui a preparação de MetalLB entre os requisitos da arquitetura.
+
+Precisaremos planejar:
+
+- Endereços disponíveis para serviços LoadBalancer.
+- Separação entre VIPs do Management Cluster e endereços dos Hosted Clusters.
+- Roteamento ou anúncio desses endereços.
+- Resolução DNS.
+- Regras de firewall.
+- Capacidade para expansão de múltiplos Hosted Clusters.
+
+A configuração mínima necessária para provisionamento será estudada na Fase 4.
+
+O aprofundamento dos fluxos de networking, publicação de Services e Ingress ocorrerá na Fase 5.
+
+### 19.5. Validar firewall e conectividade
+
+A documentação específica de HCP sobre OpenShift Virtualization destaca os seguintes pontos.
+
+| Comunicação | Requisito |
+|---|---|
+| API Kubernetes | Porta padrão TCP 6443, quando não alterada |
+| API publicada por NodePort | Porta efetivamente atribuída ao Service |
+| API publicada por MetalLB | Acesso à faixa de IPs utilizada pelos LoadBalancers |
+| Ignition publicado por NodePort | Liberação da porta correspondente |
+| OAuth publicado por NodePort | Liberação da porta correspondente |
+| Konnectivity Agent | Saída para o endereço da API na porta configurada |
+| Aplicações | Portas exigidas pelos workloads |
+
+Os endpoints e portas definitivos dependerão da estratégia de publicação selecionada para cada Hosted Cluster.
+
+Não devemos simplesmente replicar todas as regras de firewall do Management Cluster para os Hosted Clusters.
+
+### 19.6. Validar o registro do cluster no MCE
+
+Após a instalação e preparação do Multicluster Engine, a documentação orienta verificar o cluster local.
+
+```bash
+oc get managedclusters local-cluster
+```
+
+O `local-cluster` é importado automaticamente conforme o modelo descrito pela documentação.
+
+Essa validação pertence à preparação da Fase 4 e ainda não precisa estar concluída para considerar a camada de virtualização homologada.
+
+### 19.7. Convenções de nomes e namespaces
+
+A documentação também estabelece algumas restrições relevantes para nosso planejamento.
+
+- Cada Hosted Cluster deve possuir um nome único no cluster de gerenciamento.
+- Não utilizar `clusters` como nome de um Hosted Cluster.
+- Não criar o Hosted Cluster no namespace correspondente a um cluster gerenciado pelo MCE.
+
+Essas restrições devem ser incorporadas ao futuro padrão de provisionamento e GitOps.
+
+---
+
+## 20. Checklist final de homologação da Fase 3
+
+Este será nosso checklist consolidado para avaliar a infraestrutura antes de iniciar o provisionamento dos Hosted Clusters.
+
+### 20.1. Management Cluster
+
+- [ ] OpenShift Container Platform 4.22 instalado.
+- [ ] Infraestrutura bare metal validada.
+- [ ] Todos os nodes necessários em estado Ready.
+- [ ] ClusterOperators saudáveis.
+- [ ] MachineConfigPools atualizados.
+- [ ] DNS e NTP operacionais.
+- [ ] Acesso ao BMC de todos os servidores.
+- [ ] Failure domains identificados.
+- [ ] Labels de topologia verificadas.
+- [ ] Capacidade física documentada.
+
+### 20.2. OpenShift Virtualization
+
+- [ ] OpenShift Virtualization 4.22 instalado.
+- [ ] Subscription operacional.
+- [ ] CSV em Succeeded.
+- [ ] HyperConverged disponível.
+- [ ] ReconcileComplete=True.
+- [ ] Degraded=False.
+- [ ] Progressing=False em operação estável.
+- [ ] Upgradeable=True.
+- [ ] Placement de infraestrutura validado.
+- [ ] Placement dos workloads validado.
+- [ ] Virt-handler disponível em todos os servidores elegíveis.
+- [ ] Acesso administrativo por `oc` e `virtctl`.
+
+### 20.3. Máquinas virtuais
+
+- [ ] Criação de VM funcional.
+- [ ] Criação de VMI funcional.
+- [ ] Inicialização do virt-launcher validada.
+- [ ] Console serial acessível.
+- [ ] Inicialização, desligamento e reinicialização testados.
+- [ ] Persistência dos discos validada.
+- [ ] Estratégias de execução conhecidas.
+- [ ] Relações entre recursos identificadas.
+
+### 20.4. Storage e CDI
+
+- [ ] Driver CSI compatível com a solução.
+- [ ] StorageClass padrão do Management Cluster configurada.
+- [ ] Virt-default configurada quando necessária.
+- [ ] StorageProfiles verificados.
+- [ ] RWX homologado.
+- [ ] Block homologado.
+- [ ] RWX e Block homologados simultaneamente, quando adotados.
+- [ ] Importação de imagens funcional.
+- [ ] Clonagem de PVCs funcional.
+- [ ] VolumeSnapshotClass compatível quando aplicável.
+- [ ] Smart cloning validado quando o cache HCP estiver previsto.
+- [ ] Capacidade de armazenamento dimensionada.
+- [ ] Latência e desempenho avaliados.
+- [ ] Armazenamento do etcd planejado.
+
+### 20.5. Networking
+
+- [ ] OVN-Kubernetes como CNI padrão.
+- [ ] Pod Network funcional nas VMs.
+- [ ] Resolução DNS funcional dentro do guest.
+- [ ] Conectividade com destinos necessários.
+- [ ] MTU revisado conforme recomendações de HCP.
+- [ ] Avaliação da restrição de multiqueue concluída.
+- [ ] NMState operacional quando utilizado.
+- [ ] Bonds e bridges validados nos servidores selecionados.
+- [ ] NNCPs e NNCEs saudáveis.
+- [ ] NADs funcionais quando utilizadas.
+- [ ] VLANs disponíveis em todos os destinos previstos.
+- [ ] Redundância dos links físicos homologada.
+
+### 20.6. Scheduling e capacidade
+
+- [ ] CPU física e lógica inventariadas.
+- [ ] Requests efetivos do virt-launcher conhecidos.
+- [ ] Overhead de memória considerado.
+- [ ] Configuração de CPU overcommit identificada.
+- [ ] Política de memory overcommit definida.
+- [ ] CPU Manager validado quando necessário.
+- [ ] Seletores de nodes configurados.
+- [ ] Restrições de afinidade conhecidas.
+- [ ] Capacidade de contingência N+1 avaliada.
+- [ ] Impacto da perda de rack calculado.
+- [ ] Capacidade individual de destinos verificada.
+
+### 20.7. Live Migration e manutenção
+
+- [ ] Condição LiveMigratable validada nas VMs de teste.
+- [ ] Migrações manuais realizadas.
+- [ ] Migrações entre racks homologadas.
+- [ ] Persistência dos discos após migração comprovada.
+- [ ] Conectividade após migração validada.
+- [ ] Impacto transitório de rede registrado.
+- [ ] Estratégias de eviction revisadas.
+- [ ] Capacidade de migrações simultâneas avaliada.
+- [ ] Procedimento de cordon e drain homologado.
+- [ ] Retorno do servidor após manutenção validado.
+- [ ] Estratégia para futuras VMs não migráveis definida.
+
+### 20.8. Operação e suporte
+
+- [ ] Monitoramento da infraestrutura disponível.
+- [ ] Logs dos componentes acessíveis.
+- [ ] Retenção centralizada de logs planejada.
+- [ ] Must-gather convencional testado.
+- [ ] Must-gather de virtualização testado.
+- [ ] Procedimento de coleta de evidências documentado.
+- [ ] Procedimentos de manutenção documentados.
+- [ ] Configurações relevantes versionadas.
+- [ ] Responsabilidades operacionais definidas.
+
+---
+
+## 21. Critérios de decisão para avançar à Fase 4
+
+Nem todos os itens do checklist possuem a mesma criticidade.
+
+Para evitar que a homologação se transforme em um processo interminável, recomendo classificar os resultados em três grupos.
+
+### 21.1. Bloqueadores para a implantação inicial
+
+| Condição | Motivo |
+|---|---|
+| Management Cluster degradado | A infraestrutura principal ainda não está estável |
+| HCO ou KubeVirt indisponível | Provisionamento e execução de VMs comprometidos |
+| CDI incapaz de preparar os discos necessários | Workers podem não ser provisionados |
+| Ausência de StorageClass padrão | Pré-requisito documentado do HCP |
+| Rede padrão das VMs sem conectividade | Workers podem não alcançar seus serviços |
+| CNI diferente do requisito documentado | Incompatibilidade com a arquitetura planejada |
+| Ausência de capacidade para criar os workers | Provisionamento bloqueado |
+| Falta de recursos de hardware necessários à virtualização | Execução das VMs comprometida |
+
+### 21.2. Bloqueadores para nossa proposta de produção com alta disponibilidade
+
+| Condição | Impacto |
+|---|---|
+| Storage sem RWX para os workers migráveis | Manutenções e upgrades comprometidos |
+| Live Migration não homologada | Ausência de comprovação da mobilidade das VMs |
+| Servidores com configurações inconsistentes de rede | Risco de falha após migração |
+| Ausência de capacidade de contingência | Dificuldade de manutenção e recuperação |
+| Distribuição física inadequada | Risco de indisponibilidade simultânea |
+| Storage de etcd sem avaliação de desempenho | Risco para os control planes |
+| Estratégia indefinida para VMs não migráveis | Risco de interrupção não coordenada |
+
+### 21.3. Recursos que podem ser aprofundados posteriormente
+
+| Recurso | Momento recomendado |
+|---|---|
+| CPU pinning avançado | Conforme necessidade de desempenho |
+| NUMA tuning | Workloads especializados |
+| Huge Pages | Quando houver demanda técnica |
+| Memory overcommit | Após estabelecer baseline de utilização |
+| Post-copy | Após identificar problemas específicos de convergência |
+| Rede dedicada de Live Migration | Avaliar conforme volume de migrações e capacidade |
+| Descheduler avançado | Após observar a distribuição real dos NodePools |
+| Boot sources personalizadas | Conforme necessidade de VMs convencionais |
+| Node Maintenance Operator | Conforme estratégia de automação operacional |
+| SR-IOV e GPU passthrough | Projetos com requisitos específicos |
+
+Essa classificação é uma recomendação de projeto para nosso ambiente. Ela diferencia os pré-requisitos oficiais dos critérios adicionais de aceitação que escolhemos para produção.
+
+---
+
+## 22. Arquitetura consolidada ao final da Fase 3
+
+Neste momento, já possuímos o conhecimento necessário para compreender a seguinte infraestrutura.
+
+```mermaid
+flowchart TB
+    subgraph PHYSICAL["Infraestrutura física"]
+        R1["Rack A<br/>2 workers"]
+        R2["Rack B<br/>2 workers"]
+        R3["Rack C<br/>2 workers"]
+
+        NET["Switches e VLANs"]
+        STORAGE["Storage compartilhado"]
+    end
+
+    subgraph MGMT["Management Cluster — OCP 4.22"]
+
+        subgraph INFRA["Infraestrutura e gerenciamento"]
+            HCO["HyperConverged Operator"]
+            KV["KubeVirt"]
+            CDI["CDI"]
+            NM["NMState"]
+            OVN["OVN-Kubernetes"]
+            MULTUS["Multus"]
+        end
+
+        subgraph VIRT["Camada de virtualização"]
+            VM1["VirtualMachine"]
+            VMI1["VirtualMachineInstance"]
+            POD1["virt-launcher"]
+
+            VM1 --> VMI1
+            VMI1 --> POD1
+        end
+
+        subgraph DISKS["Armazenamento virtual"]
+            DV["DataVolume"]
+            PVC["PVC RWX Block"]
+            CSI["CSI"]
+
+            DV --> PVC
+            PVC --> CSI
+        end
+
+        subgraph NETWORK["Rede virtual"]
+            MASQ["Masquerade"]
+            NAD["NAD"]
+            BR["Linux bridge"]
+
+            NAD --> BR
+        end
+
+        HCO --> KV
+        HCO --> CDI
+
+        KV --> VM1
+        CDI --> DV
+
+        POD1 --> PVC
+        POD1 --> MASQ
+        POD1 --> NAD
+
+        OVN --> MASQ
+        MULTUS --> NAD
+        NM --> BR
+    end
+
+    MGMT --- R1
+    MGMT --- R2
+    MGMT --- R3
+
+    CSI --> STORAGE
+    BR --> NET
+
+    subgraph NEXT["Próxima fase"]
+        MCE["Multicluster Engine"]
+        HS["HyperShift"]
+        NODEPOOL["NodePools"]
+        HC["Hosted Clusters"]
+
+        MCE --> HS
+        HS --> HC
+        HS --> NODEPOOL
+    end
+
+    NODEPOOL -.->|"Provisionamento futuro"| VM1
+
+    style NEXT fill:#dbeafe,stroke:#2563eb,color:#000
+```
+
+O próximo passo será compreender como o HyperShift utiliza toda essa infraestrutura para criar, configurar e administrar os workers dos Hosted Clusters.
+
+Ainda não podemos declarar um ambiente real homologado. Os comandos e testes apresentados são procedimentos de referência e precisam ser executados na infraestrutura efetiva.
+
+---
+
+## 23. Encerramento da Fase 3
+
+Concluímos o roteiro revisado de dez aulas sobre OpenShift Virtualization.
+
+| Aula | Assunto | Conteúdo |
+|---|---|---|
+| [01](#aula-01) | Arquitetura do OpenShift Virtualization, KubeVirt e HCO | ✅ Apresentado |
+| [02](#aula-02) | Instalação e configuração do OpenShift Virtualization | ✅ Apresentado |
+| [03](#aula-03) | Ciclo de vida e administração de máquinas virtuais | ✅ Apresentado |
+| [04](#aula-04) | Arquitetura de armazenamento para Virtualization e HCP | ✅ Apresentado |
+| [05](#aula-05) | CDI, DataVolumes e provisionamento de discos | ✅ Apresentado |
+| [06](#aula-06) | Rede das VMs, OVN-Kubernetes e Multus | ✅ Apresentado |
+| [07](#aula-07) | NMState, bridges, bonds, VLANs e NADs | ✅ Apresentado |
+| [08](#aula-08) | Scheduling, CPU, memória e distribuição das VMs | ✅ Apresentado |
+| [09](#aula-09) | Live Migration, eviction e manutenção dos servidores | ✅ Apresentado |
+| [10](#aula-10) | Troubleshooting e homologação para HCP | ✅ Apresentado |
+
+### 23.1. Avaliação do conhecimento adquirido
+
+Considerando o objetivo original do nosso treinamento, acredito que atingimos uma profundidade adequada para avançar.
+
+Você possui agora uma base conceitual e operacional para:
+
+- Instalar OpenShift Virtualization.
+- Administrar seus principais componentes.
+- Compreender o ciclo de vida das VMs.
+- Avaliar soluções de armazenamento.
+- Preparar redes físicas e virtuais.
+- Planejar capacidade computacional.
+- Administrar migrações e manutenções.
+- Identificar problemas nas diferentes camadas de virtualização.
+- Coletar evidências para investigação e suporte.
+- Avaliar a preparação da infraestrutura para HCP.
+
+A consolidação prática desses conhecimentos dependerá da execução dos laboratórios e dos testes de homologação.
+
+Não considero necessário ampliar a Fase 3 com novas aulas sobre detalhes internos de QEMU, libvirt, personalização avançada de VMs ou otimizações especializadas neste momento.
+
+Podemos aprofundar esses assuntos futuramente quando um cenário real justificar a investigação.
+
+---
+
+## 24. Próxima fase — HyperShift e provisionamento de Hosted Clusters
+
+**Podemos avançar para a Fase 4.**
+
+Essa será a fase central do treinamento, pois passaremos a utilizar diretamente a infraestrutura construída nas fases anteriores.
+
+Minha recomendação é manter a abordagem objetiva adotada na Fase 3, concentrando a profundidade técnica nos procedimentos necessários para implantação e sustentação de Hosted Clusters.
+
+Os principais objetivos serão:
+
+- Validar os pré-requisitos de HCP.
+- Identificar as versões compatíveis de MCE e OpenShift.
+- Instalar e configurar o Multicluster Engine.
+- Habilitar e validar o HyperShift.
+- Preparar a infraestrutura mínima de Load Balancing.
+- Instalar e utilizar a CLI `hcp`.
+- Provisionar o primeiro Hosted Cluster.
+- Compreender os manifests de HostedCluster e NodePool.
+- Acompanhar a criação dos workers KubeVirt.
+- Administrar múltiplos NodePools.
+- Validar o funcionamento do Hosted Cluster.
+- Diagnosticar falhas de provisionamento.
+
+A arquitetura completa de publicação de serviços, DNS, Ingress e Load Balancing continuará reservada para a Fase 5.
+
+**Pergunta sugerida para continuidade:**
+
+> Vamos iniciar a Fase 4 — HyperShift e provisionamento de Hosted Clusters. Primeiro, proponha um roteiro objetivo de aulas e gere o índice em Markdown para o GitHub, mantendo o equilíbrio entre profundidade técnica e custo de produção adotado na Fase 3. Na Aula 01, explique os pré-requisitos e a arquitetura de implantação de Hosted Control Planes sobre OpenShift Virtualization 4.22, incluindo compatibilidade entre versões do OpenShift, OpenShift Virtualization, MCE e HyperShift, requisitos de DNS, wildcard routes, storage, MTU, firewall, Load Balancing e preparação do Management Cluster. Utilize exclusivamente o MCP da Red Hat.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Virtualization 4.22 — Instalação e diagnóstico
+
+1. [Subscribe to the OpenShift Virtualization catalog with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/install-conditional_virt_subscribing_cli)  
+   Validação do CSV, versões instaladas e condições esperadas do recurso HyperConverged.
+
+2. [OpenShift Virtualization pod logs](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/troubleshoot-virt_troubleshooting_pod_logs)  
+   Diagnóstico dos componentes de virtualização, retenção dos logs e importância da agregação centralizada.
+
+3. [View OpenShift Virtualization pod logs with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/troubleshoot-virt_viewing_logs_cli)  
+   Identificação e consulta dos logs dos Pods de virtualização.
+
+4. [Use the must-gather tool for OpenShift Virtualization](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/troubleshoot-shared_virt_using_virt_must_gather)  
+   Imagem específica de coleta, informações de VMs, imagens, InstanceTypes e parâmetros adicionais.
+
+5. [Troubleshoot data volume imports](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-ref_troubleshooting_datavolume_imports)  
+   Condições de DataVolumes, diagnóstico de importação, autenticação, certificados e scratch space.
+
+### Red Hat OpenShift Virtualization 4.22 — Infraestrutura e manutenção
+
+6. [Volume and access modes for VM disks](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_about_storage_volumes_for_vm_disks)  
+   Requisitos de armazenamento compartilhado, RWX, Block e limitações de Live Migration.
+
+7. [Customize the storage profile](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_customizing_storage_profile)  
+   Reconhecimento dos provisionadores e parâmetros necessários para criação de PVCs pelo CDI.
+
+8. [Physical resource overhead requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-virt_cluster_resource_requirements)  
+   Estimativas de recursos adicionais para virtualização e dimensionamento da plataforma.
+
+9. [Overcommit CPUs to raise VM density](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_setting_cpu_allocation_ratio)  
+   Cálculo de CPU requests e configuração de compartilhamento de CPU.
+
+10. [Live migration requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-conditional_virt_live_migration_requirements_2)  
+    Requisitos de memória, CPU, armazenamento, rede e capacidade de contingência.
+
+11. [Start live migration with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-virt_initiating_vm_migration_cli)  
+    Criação de solicitações de migração e validação do resultado.
+
+12. [Run and eviction strategies](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_run_eviction_strategies)  
+    Comportamento das VMs durante manutenção e possíveis bloqueios de upgrade.
+
+13. [Connect a VM to the default pod network](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-conditional_virt_connect_vm_to_default_pod_network)  
+    Conectividade das VMs e comportamento do tráfego durante migrações.
+
+### Red Hat OpenShift Container Platform 4.22 — Suporte e infraestrutura
+
+14. [About the must-gather tool](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-about_must_gather)  
+    Coleta padrão de informações para diagnóstico do OpenShift.
+
+15. [Gathering data about specific features](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/troubleshoot-gathering_data_specific_features_troubleshoot)  
+    Utilização de imagens específicas de must-gather e coleta combinada com OpenShift Virtualization.
+
+16. [Troubleshoot an incorrect node network configuration policy configuration](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-virt_troubleshooting_incorrect_policy_config)  
+    Diagnóstico de NNCPs, configurações físicas e falhas individuais de aplicação.
+
+17. [Evacuate pods on nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-nodes_nodes_working_evacuating)  
+    Procedimentos de cordon, drain, simulação e retorno dos servidores ao scheduling.
+
+### Red Hat OpenShift Container Platform 4.22 — Hosted Control Planes
+
+18. [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)  
+    Requisitos oficiais de plataforma, storage, OVN-Kubernetes, wildcard routes, MTU, multiqueue, MCE e preparação do Management Cluster.
+
+19. [OpenShift Virtualization firewall and port requirements](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_virt_firewall_port_4)  
+    Requisitos de comunicação entre Management Cluster, Hosted Control Plane e Hosted Clusters.
+
+20. [Storage for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2)  
+    Configuração dos discos dos workers, armazenamento de etcd e mapeamento do KubeVirt CSI.
+
+21. [Enabling KubeVirt VM image caching](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_image_caching_2)  
+    Requisitos de smart cloning, cache de imagens e otimização do provisionamento dos workers.
+
+22. [Live migration for compute nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_live_migration)  
+    Validação de migrabilidade dos NodePools, requisitos de armazenamento e impacto de falhas de infraestrutura nos Hosted Clusters.
