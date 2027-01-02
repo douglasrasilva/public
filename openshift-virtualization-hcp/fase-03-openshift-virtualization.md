@@ -9813,4 +9813,2600 @@ O foco será compreender:
 
 ---
 
+<a name="aula-05"></a>
+
+## Aula 05 — CDI, DataVolumes e provisionamento dos discos das VMs
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**  
+**Versões de referência — OpenShift Virtualization 4.22 e OpenShift Container Platform 4.22**
+
+---
+
+## 1. Objetivo da aula
+
+Na aula anterior, estudamos como o armazenamento é disponibilizado para as máquinas virtuais por meio de StorageClasses, StorageProfiles, PersistentVolumes e PersistentVolumeClaims.
+
+Também entendemos por que a combinação de RWX e Block é particularmente importante para a arquitetura de Hosted Control Planes sobre OpenShift Virtualization.
+
+Entretanto, ainda existe uma questão fundamental.
+
+**Como um volume de armazenamento vazio se transforma em um disco inicializável contendo um sistema operacional?**
+
+Essa é uma das principais responsabilidades do **Containerized Data Importer (CDI)**.
+
+Ao final desta aula, você deverá compreender:
+
+- A arquitetura e as responsabilidades do CDI.
+- A diferença entre um DataVolume e um PVC.
+- Como imagens de sistemas operacionais são importadas.
+- Como funciona a clonagem de discos.
+- A integração entre CDI e StorageProfiles.
+- O funcionamento das boot sources.
+- Como o HyperShift pode otimizar o provisionamento dos discos dos workers RHCOS.
+- Como diagnosticar falhas de importação e clonagem.
+
+Nosso objetivo será adquirir conhecimento suficiente para administrar e sustentar o provisionamento das VMs utilizadas pelos Hosted Clusters.
+
+---
+
+## 2. Qual problema o CDI resolve?
+
+Considere que precisamos criar uma VM executando RHEL 9 com um disco de 120 GiB.
+
+Na aula anterior, aprendemos a solicitar esse armazenamento utilizando um PVC.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vm-rhel-9-rootdisk
+  namespace: virt-lab
+spec:
+  storageClassName: storage-virt
+  accessModes:
+    - ReadWriteMany
+  volumeMode: Block
+  resources:
+    requests:
+      storage: 120Gi
+```
+
+Depois do provisionamento, teremos um volume disponível.
+
+```text
+NAME                 STATUS   CAPACITY   ACCESS MODES
+vm-rhel-9-rootdisk   Bound    120Gi      RWX
+```
+
+Entretanto, esse volume ainda não contém necessariamente:
+
+- Sistema operacional.
+- Tabela de partições.
+- Bootloader.
+- Kernel.
+- Sistema de arquivos do sistema operacional convidado.
+- Arquivos necessários para inicialização.
+
+Ainda precisamos preparar o conteúdo desse disco.
+
+```mermaid
+flowchart LR
+    PVC["PVC provisionado<br/>120 GiB"]
+    EMPTY["Volume vazio"]
+    CDI["CDI"]
+    IMAGE["Imagem RHEL 9"]
+    DISK["Disco inicializável"]
+    VM["VirtualMachine"]
+
+    PVC --> EMPTY
+    EMPTY --> CDI
+    IMAGE --> CDI
+    CDI --> DISK
+    DISK --> VM
+
+    style EMPTY fill:#fef3c7,stroke:#d97706,color:#000
+    style DISK fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+O CDI automatiza o preenchimento de volumes com imagens ou dados provenientes de diferentes origens.
+
+Entre as operações que estudaremos estão:
+
+- Importação de imagens disponíveis em servidores HTTP ou HTTPS.
+- Importação de imagens disponibilizadas em registries.
+- Upload de imagens locais.
+- Clonagem de PVCs existentes.
+- Preparação de discos utilizando snapshots.
+- Gerenciamento de imagens utilizadas como fontes de inicialização.
+
+---
+
+## 3. Comparação com o VMware vSphere
+
+Para compreender o papel do CDI, considere um processo tradicional de provisionamento de VMs no VMware.
+
+Você possui um template contendo RHEL ou RHCOS e utiliza esse template para criar diversas máquinas virtuais.
+
+Durante o provisionamento, o VMware administra a criação ou clonagem dos discos virtuais correspondentes.
+
+No OpenShift Virtualization, essas responsabilidades são distribuídas entre diferentes recursos e componentes.
+
+| VMware vSphere | OpenShift Virtualization |
+|---|---|
+| Biblioteca de imagens ou templates | Boot sources e DataSources |
+| Disco de uma imagem de referência | PVC ou snapshot de origem |
+| Clonagem de VMDK | Clonagem de volumes pelo CDI e CSI |
+| Novo disco virtual | PVC de destino |
+| Solicitação de preparação do disco | DataVolume |
+| Provisionamento físico do armazenamento | CSI |
+| Gerenciamento da importação de imagens | CDI |
+| Configuração da máquina virtual | VirtualMachine |
+
+A correspondência é conceitual. No OpenShift Virtualization, a configuração de hardware da VM e a preparação do conteúdo do disco são responsabilidades separadas.
+
+```mermaid
+flowchart TB
+    subgraph VMWARE["VMware"]
+        TEMPLATE["VM Template"]
+        CLONE["Clone VM"]
+        VMDK["Novo VMDK"]
+        VM1["Nova VM"]
+
+        TEMPLATE --> CLONE
+        CLONE --> VMDK
+        VMDK --> VM1
+    end
+
+    subgraph OCP["OpenShift Virtualization"]
+        SOURCE["Imagem / PVC / Snapshot"]
+        DV["DataVolume"]
+        CDI["CDI"]
+        PVC["Novo PVC"]
+        VM2["VirtualMachine"]
+
+        SOURCE --> DV
+        DV --> CDI
+        CDI --> PVC
+        PVC --> VM2
+    end
+```
+
+Essa separação permite identificar com maior precisão em qual etapa ocorre uma falha de provisionamento.
+
+---
+
+## 4. Arquitetura do Containerized Data Importer
+
+O CDI é um componente do ecossistema de virtualização responsável pela preparação dos dados armazenados nos volumes utilizados pelas máquinas virtuais.
+
+Sua instalação e gerenciamento fazem parte da arquitetura administrada pelo HyperConverged Operator.
+
+### 4.1. Componentes principais
+
+```mermaid
+flowchart TB
+    HCO["HyperConverged Operator"]
+    CDIOP["CDI Operator"]
+
+    HCO --> CDIOP
+
+    subgraph CDI["Containerized Data Importer"]
+        CTRL["CDI Controller"]
+        API["cdi-apiserver"]
+        PROXY["cdi-uploadproxy"]
+    end
+
+    CDIOP --> CTRL
+    CDIOP --> API
+    CDIOP --> PROXY
+
+    DV["DataVolume"]
+    PROFILE["StorageProfile"]
+
+    DV --> CTRL
+    PROFILE --> CTRL
+
+    CTRL --> IMPORTER["Importer Pod"]
+    CTRL --> CLONE["Operação de clonagem"]
+
+    IMPORTER --> PVC["PVC de destino"]
+    CLONE --> PVC
+
+    PROXY --> UPLOAD["Upload Server Pod"]
+    UPLOAD --> PVC
+
+    PVC --> CSI["CSI Driver"]
+    CSI --> STORAGE["Storage Backend"]
+```
+
+O diagrama apresenta os fluxos lógicos principais. Os Pods auxiliares necessários variam conforme o método de preparação do disco.
+
+### 4.2. Responsabilidade de cada componente
+
+| Componente | Responsabilidade |
+|---|---|
+| `cdi-operator` | Gerenciar a instalação e os recursos do CDI |
+| CDI Controller | Reconciliar os recursos e coordenar a preparação dos volumes |
+| `cdi-apiserver` | Emitir tokens de autorização para upload de discos |
+| `cdi-uploadproxy` | Direcionar uploads externos ao servidor de upload correspondente |
+| Importer Pod | Importar uma imagem para o volume de destino |
+| Upload Server Pod | Receber os dados enviados para um determinado PVC |
+| DataVolume | Declarar como um volume deve ser preparado |
+| StorageProfile | Informar ao CDI características e estratégias de armazenamento |
+| DataSource | Representar uma fonte reutilizável para provisionamento |
+| DataImportCron | Administrar importações periódicas de imagens |
+
+### 4.3. Localizando os componentes do CDI
+
+No Management Cluster:
+
+```bash
+oc get pods -n openshift-cnv | grep cdi
+```
+
+Exemplo ilustrativo:
+
+```text
+cdi-apiserver-xxxxxxxxxx-xxxxx     1/1   Running
+cdi-deployment-xxxxxxxxxx-xxxxx    1/1   Running
+cdi-operator-xxxxxxxxxx-xxxxx      1/1   Running
+cdi-uploadproxy-xxxxxxxxxx-xxxxx   1/1   Running
+```
+
+Também podemos consultar os Deployments:
+
+```bash
+oc get deployments -n openshift-cnv | grep cdi
+```
+
+E os recursos disponibilizados pelo API Group do CDI:
+
+```bash
+oc api-resources --api-group=cdi.kubevirt.io
+```
+
+Entre os recursos relevantes para nosso estudo estão:
+
+```text
+datavolumes
+datasources
+dataimportcrons
+storageprofiles
+cdis
+cdiconfigs
+```
+
+### 4.4. CDI versus CSI
+
+Essa distinção é particularmente importante para troubleshooting.
+
+| Característica | CDI | CSI |
+|---|---|---|
+| Nome | Containerized Data Importer | Container Storage Interface |
+| Finalidade principal | Preparar o conteúdo dos volumes | Providenciar acesso ao armazenamento |
+| Importa imagens de sistemas operacionais | Sim | Não diretamente |
+| Coordena clonagem de discos de VMs | Sim | Pode executar operações de clonagem do backend |
+| Provisiona recursos físicos no storage | Por meio da integração com PVC e CSI | Sim, conforme o driver |
+| Gerencia DataVolumes | Sim | Não |
+| Gerencia StorageProfiles | Sim | Não |
+| Integra diretamente com o backend | Por meio dos mecanismos de storage | Sim |
+
+Podemos resumir o fluxo da seguinte maneira.
+
+```mermaid
+flowchart LR
+    A["DataVolume"]
+    B["CDI<br/>Preparação dos dados"]
+    C["PVC"]
+    D["CSI<br/>Provisionamento do volume"]
+    E["Storage"]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+```
+
+Um ambiente pode possuir um CSI perfeitamente funcional e, mesmo assim, apresentar falhas na importação de imagens pelo CDI.
+
+Da mesma forma, o CDI pode estar saudável enquanto um problema no backend impede a criação dos PVCs necessários.
+
+---
+
+## 5. DataVolume — DV
+
+O `DataVolume` é o recurso declarativo utilizado para solicitar a preparação de um volume contendo determinados dados.
+
+Pertence ao seguinte API Group:
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+```
+
+Um DataVolume permite declarar conjuntamente:
+
+- Origem dos dados.
+- StorageClass de destino.
+- Capacidade solicitada.
+- Modo de acesso.
+- Modo de volume.
+
+### 5.1. Diferença entre PVC e DataVolume
+
+| Característica | PVC | DataVolume |
+|---|---|---|
+| Solicita capacidade de armazenamento | Sim | Sim, por meio do PVC associado |
+| Define StorageClass | Sim | Pode definir |
+| Define AccessMode | Sim | Pode definir |
+| Define VolumeMode | Sim | Pode definir |
+| Define uma URL para importação | Não diretamente | Sim |
+| Permite solicitar clonagem de outro PVC pelo CDI | Não diretamente | Sim |
+| Acompanha o progresso da importação | Não | Sim |
+| Indica se o conteúdo foi preparado | Não | Sim |
+| Pode impedir a inicialização prematura da VM | Não possui essa função isoladamente | Sim |
+
+### 5.2. Exemplo de DataVolume
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata:
+  name: rhel9-rootdisk
+  namespace: virt-lab
+
+spec:
+  source:
+    http:
+      url: https://images.example.com/rhel9.qcow2
+
+  storage:
+    storageClassName: storage-virt
+
+    accessModes:
+      - ReadWriteMany
+
+    volumeMode: Block
+
+    resources:
+      requests:
+        storage: 30Gi
+```
+
+O exemplo foi adaptado para o nosso laboratório. A URL representa um servidor hipotético de imagens e precisa ser substituída por uma origem válida e autorizada.
+
+### 5.3. Entendendo os campos
+
+#### `spec.source`
+
+```yaml
+source:
+  http:
+    url: https://images.example.com/rhel9.qcow2
+```
+
+Define a origem dos dados que serão importados.
+
+Neste caso, estamos solicitando uma imagem disponível por HTTPS.
+
+#### `spec.storage`
+
+```yaml
+storage:
+  storageClassName: storage-virt
+```
+
+Determina o armazenamento de destino.
+
+#### `spec.storage.accessModes`
+
+```yaml
+accessModes:
+  - ReadWriteMany
+```
+
+Solicita um volume compartilhado compatível com os requisitos de mobilidade estudados na aula anterior.
+
+#### `spec.storage.volumeMode`
+
+```yaml
+volumeMode: Block
+```
+
+Solicita que o volume seja disponibilizado em formato de bloco.
+
+#### `spec.storage.resources.requests.storage`
+
+```yaml
+resources:
+  requests:
+    storage: 30Gi
+```
+
+Determina a capacidade solicitada para o disco de destino.
+
+A capacidade deve comportar a imagem preparada, considerando seu tamanho de disco virtual. O tamanho do arquivo transferido pode ser diferente da capacidade necessária após a preparação.
+
+---
+
+## 6. Ciclo de vida de um DataVolume
+
+Vamos acompanhar o que acontece após a criação de um DataVolume cuja origem é uma imagem HTTP ou HTTPS.
+
+### 6.1. Fluxo de provisionamento
+
+```mermaid
+sequenceDiagram
+    participant ADM as Administrador
+    participant API as OpenShift API
+    participant CDI as CDI Controller
+    participant SP as StorageProfile
+    participant CSI as CSI Driver
+    participant IMP as Importer Pod
+    participant IMG as Servidor de imagens
+    participant PVC as PVC de destino
+
+    ADM->>API: Cria DataVolume
+    API->>CDI: DataVolume disponível
+
+    CDI->>SP: Consulta parâmetros de armazenamento
+    CDI->>API: Solicita PVC
+
+    API->>CSI: Provisiona armazenamento
+    CSI-->>API: Volume disponível
+
+    CDI->>IMP: Inicia importação
+    IMP->>IMG: Solicita imagem
+    IMG-->>IMP: Transfere conteúdo
+
+    IMP->>PVC: Prepara e grava o disco
+
+    IMP-->>CDI: Importação concluída
+    CDI->>API: Atualiza DataVolume
+
+    API-->>ADM: Succeeded / Ready
+```
+
+Esse é o fluxo lógico de uma importação convencional. O mecanismo de provisionamento e os recursos intermediários podem variar conforme a StorageClass e o método utilizado.
+
+### 6.2. Etapa 1 — Criação do DataVolume
+
+```bash
+oc apply -f rhel9-rootdisk.yaml
+```
+
+O objeto é armazenado na API do OpenShift.
+
+O CDI identifica a solicitação e inicia sua reconciliação.
+
+### 6.3. Etapa 2 — Determinação das características de armazenamento
+
+O CDI avalia as configurações explícitas do DataVolume e os parâmetros disponíveis no StorageProfile.
+
+Ele precisa determinar características como:
+
+- StorageClass.
+- AccessModes.
+- VolumeMode.
+- Capacidade de armazenamento.
+
+### 6.4. Etapa 3 — Provisionamento do PVC
+
+O armazenamento é solicitado por meio dos mecanismos de provisionamento do OpenShift.
+
+```bash
+oc get pvc -n virt-lab
+```
+
+Exemplo:
+
+```text
+NAME             STATUS   CAPACITY   ACCESS MODES
+rhel9-rootdisk   Bound    30Gi       RWX
+```
+
+Nesse ponto, o volume já pode estar provisionado, enquanto sua imagem ainda está sendo importada.
+
+### 6.5. Etapa 4 — Importação
+
+O CDI coordena a execução de um Pod auxiliar responsável por recuperar a imagem e preparar o volume.
+
+Podemos acompanhar os Pods:
+
+```bash
+oc get pods -n virt-lab -w
+```
+
+Exemplo ilustrativo:
+
+```text
+NAME                       READY   STATUS
+importer-rhel9-rootdisk    1/1     Running
+```
+
+A existência desse Pod depende do método de importação e da etapa em andamento.
+
+### 6.6. Etapa 5 — Conclusão
+
+Após o processamento bem-sucedido dos dados, o DataVolume alcança a fase `Succeeded`.
+
+```bash
+oc get dv -n virt-lab
+```
+
+Exemplo:
+
+```text
+NAME             PHASE       PROGRESS
+rhel9-rootdisk   Succeeded   100.0%
+```
+
+A partir desse momento, o disco está preparado para ser utilizado pela VM, desde que o conteúdo importado seja apropriado para inicialização.
+
+---
+
+## 7. Estados e condições de um DataVolume
+
+Um dos principais benefícios do DataVolume é permitir acompanhar o processo de preparação do disco.
+
+### 7.1. Fases observadas durante uma importação
+
+Uma sequência típica pode apresentar estados semelhantes aos seguintes.
+
+| Fase | Interpretação operacional |
+|---|---|
+| `Pending` | Aguardando o início ou algum pré-requisito |
+| `PVCBound` | PVC associado ao armazenamento |
+| `ImportScheduled` | Importação agendada ou aguardando execução |
+| `ImportInProgress` | Importação em andamento |
+| `Succeeded` | Preparação concluída |
+| `Failed` | Falha no processamento |
+
+Essa tabela representa uma seleção de fases relevantes para o diagnóstico. Outros métodos de provisionamento, como clonagem e upload, podem apresentar fases diferentes.
+
+### 7.2. Condições principais
+
+A documentação oficial destaca três condições fundamentais para o diagnóstico.
+
+| Condição | Significado quando `True` |
+|---|---|
+| `Bound` | PVC criado e associado a um PV |
+| `Running` | Operação de importação em execução |
+| `Ready` | DataVolume preparado para utilização |
+
+Para consultar essas condições:
+
+```bash
+oc describe dv rhel9-rootdisk -n virt-lab
+```
+
+Ou:
+
+```bash
+oc get dv rhel9-rootdisk \
+  -n virt-lab \
+  -o json | jq '.status.conditions'
+```
+
+Exemplo ilustrativo de uma importação em andamento:
+
+```yaml
+conditions:
+  - type: Bound
+    status: "True"
+
+  - type: Running
+    status: "True"
+
+  - type: Ready
+    status: "False"
+```
+
+Após a conclusão, podemos encontrar:
+
+```yaml
+conditions:
+  - type: Bound
+    status: "True"
+
+  - type: Running
+    status: "False"
+
+  - type: Ready
+    status: "True"
+```
+
+Observe que `Running=False` não representa necessariamente uma falha. A operação pode simplesmente ter sido concluída.
+
+### 7.3. PVC Bound versus DataVolume Ready
+
+Essa distinção precisa ficar bem consolidada.
+
+| PVC | DataVolume | Interpretação |
+|---|---|---|
+| Pending | Não preparado | Aguardando armazenamento ou consumidor |
+| Bound | ImportInProgress | Armazenamento disponível, imagem em preparação |
+| Bound | Succeeded | Conteúdo preparado |
+| Bound | Failed | Volume disponível, mas preparação malsucedida |
+
+```mermaid
+flowchart LR
+    A["PVC Bound"]
+    B["Importação da imagem"]
+    C["DataVolume Ready"]
+    D["VM inicializável"]
+
+    A --> B
+    B --> C
+    C --> D
+
+    style A fill:#fef3c7,stroke:#d97706,color:#000
+    style C fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+> **Regra de troubleshooting:** quando uma VM estiver aguardando a preparação do disco, consulte simultaneamente o PVC e o DataVolume. O estado `Bound` do PVC comprova a associação ao armazenamento, mas não comprova que a imagem foi importada com sucesso.
+
+---
+
+## 8. Integração entre DataVolume e VirtualMachine
+
+Existem duas formas importantes de relacionar uma VM com um DataVolume.
+
+### 8.1. DataVolume criado separadamente
+
+Nesse modelo, criamos primeiro o DataVolume.
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata:
+  name: rhel9-rootdisk
+  namespace: virt-lab
+spec:
+  source:
+    http:
+      url: https://images.example.com/rhel9.qcow2
+  storage:
+    storageClassName: storage-virt
+    accessModes:
+      - ReadWriteMany
+    volumeMode: Block
+    resources:
+      requests:
+        storage: 30Gi
+```
+
+Depois, a VM referencia esse DataVolume.
+
+Trecho simplificado da configuração:
+
+```yaml
+spec:
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+            - name: rootdisk
+              disk:
+                bus: virtio
+
+      volumes:
+        - name: rootdisk
+          dataVolume:
+            name: rhel9-rootdisk
+```
+
+Arquitetura:
+
+```mermaid
+flowchart TB
+    VM["VirtualMachine"]
+    DV["DataVolume<br/>rhel9-rootdisk"]
+    PVC["PVC<br/>rhel9-rootdisk"]
+    PV["PersistentVolume"]
+
+    VM -->|"Referencia"| DV
+    DV -->|"Prepara"| PVC
+    PVC --> PV
+```
+
+A documentação explica que os DataVolumes impedem a inicialização da VM antes que o PVC esteja preparado.
+
+Isso permite solicitar a criação de uma VM enquanto o disco ainda está sendo importado ou clonado.
+
+### 8.2. DataVolumeTemplate definido dentro da VM
+
+Também podemos declarar a preparação do disco dentro da própria definição da máquina virtual por meio de `spec.dataVolumeTemplates`.
+
+Exemplo didático:
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-rhel9-dv
+  namespace: virt-lab
+
+spec:
+  runStrategy: Manual
+
+  instancetype:
+    name: u1.small
+
+  preference:
+    name: rhel.9
+
+  dataVolumeTemplates:
+    - metadata:
+        name: vm-rhel9-dv-rootdisk
+      spec:
+        source:
+          http:
+            url: https://images.example.com/rhel9.qcow2
+
+        storage:
+          storageClassName: storage-virt
+
+          accessModes:
+            - ReadWriteMany
+
+          volumeMode: Block
+
+          resources:
+            requests:
+              storage: 30Gi
+
+  template:
+    spec:
+      domain:
+        devices:
+          disks:
+            - name: rootdisk
+              disk:
+                bus: virtio
+
+      volumes:
+        - name: rootdisk
+          dataVolume:
+            name: vm-rhel9-dv-rootdisk
+```
+
+O campo:
+
+```yaml
+dataVolumeTemplates:
+```
+
+contém a solicitação de criação e preparação do disco associado à VM.
+
+O campo:
+
+```yaml
+volumes:
+  - name: rootdisk
+    dataVolume:
+      name: vm-rhel9-dv-rootdisk
+```
+
+associa o resultado ao hardware virtual.
+
+### 8.3. Comparação entre os modelos
+
+| Característica | DataVolume independente | DataVolumeTemplate |
+|---|---|---|
+| Definição do disco | Recurso separado | Dentro da VM |
+| Preparação antecipada | Conveniente | Vinculada ao provisionamento da VM |
+| Gerenciamento declarativo | Sim | Sim |
+| Associação entre VM e disco | Referência a recurso existente | Declaração integrada |
+| Análise do ciclo de vida | Verificar propriedade do DV | Verificar relação de propriedade com a VM |
+
+> **Cuidado em produção:** antes de excluir uma VM, examine quem administra os DataVolumes e os PVCs associados. A independência ou dependência do ciclo de vida desses recursos influencia o que será removido.
+
+---
+
+## 9. Integração entre CDI e StorageProfiles
+
+Na aula anterior, estudamos que o StorageProfile representa o conhecimento que o CDI possui sobre determinada StorageClass.
+
+Agora podemos entender melhor como isso influencia o provisionamento do disco.
+
+### 9.1. DataVolume com todos os parâmetros definidos
+
+```yaml
+spec:
+  storage:
+    storageClassName: storage-virt
+
+    accessModes:
+      - ReadWriteMany
+
+    volumeMode: Block
+
+    resources:
+      requests:
+        storage: 30Gi
+```
+
+Nesse caso, os modos de acesso e volume são especificados diretamente na solicitação.
+
+### 9.2. DataVolume utilizando parâmetros do StorageProfile
+
+```yaml
+spec:
+  storage:
+    storageClassName: storage-virt
+
+    resources:
+      requests:
+        storage: 30Gi
+```
+
+Observe que os campos `accessModes` e `volumeMode` foram omitidos.
+
+Considere que o StorageProfile correspondente possua:
+
+```yaml
+spec:
+  claimPropertySets:
+    - accessModes:
+        - ReadWriteMany
+      volumeMode: Block
+```
+
+O CDI pode utilizar esses parâmetros padrão para completar a solicitação.
+
+```mermaid
+flowchart TD
+    DV["DataVolume<br/>storage-virt<br/>30 GiB"]
+
+    Q{"Modos de acesso e volume<br/>foram especificados?"}
+
+    PROFILE["Consultar StorageProfile"]
+
+    P{"Existem parâmetros<br/>compatíveis?"}
+
+    PVC["Criar PVC"]
+    FAIL["Provisionamento impedido"]
+
+    DV --> Q
+
+    Q -->|Sim| PVC
+    Q -->|Não| PROFILE
+
+    PROFILE --> P
+
+    P -->|Sim| PVC
+    P -->|Não| FAIL
+
+    style PVC fill:#dcfce7,stroke:#16a34a,color:#000
+    style FAIL fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+### 9.3. Impacto em ambientes com CSI de terceiros
+
+Imagine que a empresa adquiriu uma solução de storage corporativo e instalou seu CSI no Management Cluster.
+
+As seguintes operações funcionam:
+
+```bash
+oc get sc
+```
+
+```bash
+oc get pvc -A
+```
+
+Os PVCs das aplicações convencionais são provisionados normalmente.
+
+Entretanto, ao tentar criar uma VM, o DataVolume permanece aguardando a preparação do disco.
+
+Uma das primeiras verificações deve ser:
+
+```bash
+oc get storageprofile storage-virt -o yaml
+```
+
+Se os parâmetros necessários estiverem ausentes, o CDI poderá não conseguir determinar como provisionar o PVC.
+
+A documentação alerta explicitamente que a omissão desses parâmetros tanto no DataVolume quanto no StorageProfile pode impedir a criação do volume.
+
+Esse é um exemplo de problema específico da camada de virtualização que pode existir mesmo em um ambiente CSI operacional.
+
+---
+
+## 10. Clonagem de discos
+
+A importação individual de uma imagem para cada nova VM pode se tornar uma operação custosa em ambientes com muitos workers.
+
+Considere que queremos provisionar 30 máquinas virtuais utilizando a mesma imagem de sistema operacional.
+
+Uma possibilidade seria realizar 30 importações independentes.
+
+Outra possibilidade seria importar a imagem uma única vez e utilizar o armazenamento para criar clones dos discos.
+
+Essa segunda abordagem pode reduzir significativamente o tempo de provisionamento e o consumo de recursos.
+
+### 10.1. Provisionamento por importações independentes
+
+```mermaid
+flowchart TB
+    IMG["Servidor de imagens"]
+
+    IMG --> I1["Importação 01"]
+    IMG --> I2["Importação 02"]
+    IMG --> I3["Importação 03"]
+    IMG --> I4["Importação 04"]
+
+    I1 --> P1["PVC 01"]
+    I2 --> P2["PVC 02"]
+    I3 --> P3["PVC 03"]
+    I4 --> P4["PVC 04"]
+
+    P1 --> V1["VM 01"]
+    P2 --> V2["VM 02"]
+    P3 --> V3["VM 03"]
+    P4 --> V4["VM 04"]
+```
+
+### 10.2. Provisionamento por clonagem
+
+```mermaid
+flowchart TB
+    IMG["Servidor de imagens"]
+
+    IMG --> IMPORT["Importação inicial"]
+
+    IMPORT --> BASE["PVC de referência"]
+
+    BASE --> C1["Clone 01"]
+    BASE --> C2["Clone 02"]
+    BASE --> C3["Clone 03"]
+    BASE --> C4["Clone 04"]
+
+    C1 --> V1["VM 01"]
+    C2 --> V2["VM 02"]
+    C3 --> V3["VM 03"]
+    C4 --> V4["VM 04"]
+
+    style BASE fill:#dbeafe,stroke:#2563eb,color:#000
+```
+
+Cada VM recebe seu próprio volume de destino.
+
+O método utilizado para produzir esse volume depende das capacidades do storage e da estratégia configurada no CDI.
+
+---
+
+## 11. Estratégias de clonagem do CDI
+
+A documentação do OpenShift Virtualization 4.22 apresenta três estratégias principais configuráveis por meio do StorageProfile.
+
+| Estratégia | Valor de `cloneStrategy` | Mecanismo |
+|---|---|---|
+| Host-assisted cloning | `copy` | Cópia de dados utilizando Pods auxiliares |
+| Smart cloning por snapshot | `snapshot` | Criação de snapshot temporário e provisionamento do destino |
+| CSI volume cloning | `csi-clone` | API de clonagem do driver CSI |
+
+### 11.1. Host-assisted cloning
+
+```yaml
+spec:
+  cloneStrategy: copy
+```
+
+Nesse modelo, o CDI utiliza Pods auxiliares para copiar os dados entre o volume de origem e o volume de destino.
+
+```mermaid
+flowchart LR
+    PVC1["PVC origem"]
+    POD1["Source Pod"]
+    POD2["Target Pod"]
+    PVC2["PVC destino"]
+
+    PVC1 --> POD1
+    POD1 -->|"Transferência dos dados"| POD2
+    POD2 --> PVC2
+```
+
+Características:
+
+- Utiliza recursos computacionais do cluster.
+- Pode gerar tráfego de rede entre origem e destino.
+- Realiza operações de leitura e escrita dos dados.
+- Apresenta menor eficiência entre as estratégias documentadas.
+- Permite determinados cenários de clonagem entre volume modes diferentes.
+
+A documentação permite clonagem host-assisted entre Block e Filesystem quando os volumes utilizam o tipo de conteúdo `kubevirt`.
+
+É uma alternativa relevante quando o backend não oferece mecanismos mais eficientes de clonagem.
+
+### 11.2. Smart cloning utilizando snapshots
+
+```yaml
+spec:
+  cloneStrategy: snapshot
+```
+
+Nesse modelo, o CDI utiliza um snapshot temporário do volume de origem para provisionar o novo volume.
+
+```mermaid
+flowchart LR
+    PVC1["PVC origem"]
+    SNAP["VolumeSnapshot temporário"]
+    PVC2["PVC destino"]
+
+    PVC1 --> SNAP
+    SNAP --> PVC2
+
+    style SNAP fill:#dbeafe,stroke:#2563eb,color:#000
+```
+
+A operação utiliza os mecanismos de snapshot disponibilizados pelo backend e pelo driver CSI.
+
+A documentação estabelece os seguintes pré-requisitos para esse método:
+
+- O provedor de armazenamento deve suportar snapshots.
+- Os PVCs de origem e destino devem utilizar o mesmo provedor de armazenamento.
+- Origem e destino devem utilizar o mesmo volume mode.
+- O driver da `VolumeSnapshotClass` deve corresponder ao provisioner da `StorageClass`.
+
+A clonagem entre diferentes modos de volume não é suportada por esse método de smart cloning.
+
+### 11.3. CSI volume cloning
+
+```yaml
+spec:
+  cloneStrategy: csi-clone
+```
+
+Essa estratégia utiliza diretamente a API de clonagem disponibilizada pelo CSI.
+
+```mermaid
+flowchart LR
+    PVC1["PVC origem"]
+    DRIVER["CSI Driver<br/>Clone API"]
+    PVC2["PVC destino"]
+
+    PVC1 --> DRIVER
+    DRIVER --> PVC2
+```
+
+A clonagem acontece sem a necessidade de criar um snapshot intermediário pelo fluxo de snapshot do CDI.
+
+A documentação informa que essa estratégia precisa ser selecionada explicitamente no StorageProfile.
+
+### 11.4. Comparação das estratégias
+
+| Característica | `copy` | `snapshot` | `csi-clone` |
+|---|---|---|---|
+| Utiliza Pods auxiliares para copiar o conteúdo | Sim | Não depende dessa cópia | Não depende dessa cópia |
+| Utiliza snapshot temporário | Não | Sim | Não |
+| Depende da API CSI de clonagem nativa | Não | Não diretamente | Sim |
+| Suporta diferentes volume modes | Em cenários documentados | Não | Depende da capacidade suportada |
+| Eficiência | Menor | Alta | Alta |
+| Seleção automática pelo CDI | Pode ser utilizada | Padrão quando snapshots estão configurados e são reconhecidos | Exige configuração explícita |
+
+A documentação informa que a estratégia `snapshot` é utilizada por padrão quando os snapshots estão configurados e o CDI reconhece o provedor com suporte a CSI snapshots.
+
+O ganho real de tempo e capacidade dependerá da implementação do backend.
+
+---
+
+## 12. Validando o suporte à clonagem
+
+Antes de habilitar estratégias de clonagem avançadas, precisamos validar os recursos existentes.
+
+### 12.1. Consultando as VolumeSnapshotClasses
+
+```bash
+oc get volumesnapshotclass
+```
+
+Exemplo ilustrativo com OpenShift Data Foundation:
+
+```text
+NAME                                    DRIVER
+ocs-storagecluster-rbdplugin-snapclass  openshift-storage.rbd.csi.ceph.com
+```
+
+Consulte a StorageClass:
+
+```bash
+oc get sc ocs-storagecluster-ceph-rbd \
+  -o jsonpath='{.provisioner}{"\n"}'
+```
+
+Resultado esperado no exemplo:
+
+```text
+openshift-storage.rbd.csi.ceph.com
+```
+
+Agora consulte a VolumeSnapshotClass:
+
+```bash
+oc get volumesnapshotclass \
+  ocs-storagecluster-rbdplugin-snapclass \
+  -o jsonpath='{.driver}{"\n"}'
+```
+
+Resultado:
+
+```text
+openshift-storage.rbd.csi.ceph.com
+```
+
+Observe que os dois valores correspondem.
+
+| Recurso | Campo |
+|---|---|
+| StorageClass | `provisioner` |
+| VolumeSnapshotClass | `driver` |
+
+Essa correspondência é um dos pré-requisitos documentados para smart cloning por snapshot.
+
+### 12.2. Consultando a estratégia do StorageProfile
+
+```bash
+oc get storageprofile storage-virt \
+  -o json | jq '{
+    configuredCloneStrategy: .spec.cloneStrategy,
+    detectedCloneStrategy: .status.cloneStrategy,
+    claimPropertySets: .status.claimPropertySets
+  }'
+```
+
+A ausência de uma estratégia explicitamente configurada em `spec` não significa automaticamente que a clonagem está desabilitada.
+
+O CDI pode aplicar sua estratégia padrão conforme o provedor reconhecido e suas capacidades.
+
+### 12.3. Configurando uma estratégia de clonagem
+
+Exemplo para um backend previamente homologado com suporte a snapshots:
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: StorageProfile
+metadata:
+  name: storage-virt
+
+spec:
+  cloneStrategy: snapshot
+```
+
+A configuração pode ser aplicada sem substituir os `claimPropertySets` já existentes.
+
+```bash
+oc patch storageprofile storage-virt \
+  --type=merge \
+  -p '{"spec":{"cloneStrategy":"snapshot"}}'
+```
+
+> **Atenção:** esse comando altera uma configuração compartilhada pelo CDI para a StorageClass. Avalie o impacto sobre outros workloads antes de executá-lo em produção. No laboratório, primeiro confirme a compatibilidade do backend.
+
+Uma customização desnecessária pode substituir uma estratégia automática que já funciona adequadamente.
+
+---
+
+## 13. Laboratório prático — Importando e clonando uma imagem
+
+Neste laboratório, vamos utilizar o namespace `virt-lab` criado nas aulas anteriores.
+
+O objetivo é observar a diferença entre:
+
+1. Provisionar um PVC.
+2. Importar uma imagem para esse PVC.
+3. Criar outro volume utilizando o disco preparado.
+
+Os exemplos utilizam uma StorageClass hipotética chamada `storage-virt` e uma imagem QCOW2 disponível em um servidor interno.
+
+### 13.1. Pré-requisitos
+
+- OpenShift Virtualization instalado.
+- CDI operacional.
+- StorageClass previamente validada.
+- Acesso à imagem de sistema operacional.
+- Capacidade suficiente para os volumes.
+- Certificados e credenciais apropriados, quando necessários.
+
+### 13.2. Criar o DataVolume de referência
+
+Exemplo de manifesto:
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata:
+  name: rhel9-base
+  namespace: virt-lab
+
+spec:
+  source:
+    http:
+      url: https://images.example.com/rhel9.qcow2
+
+  storage:
+    storageClassName: storage-virt
+
+    accessModes:
+      - ReadWriteMany
+
+    volumeMode: Block
+
+    resources:
+      requests:
+        storage: 30Gi
+```
+
+Após substituir a URL pela origem adequada do laboratório, aplique o manifesto:
+
+```bash
+oc apply -f rhel9-base.yaml
+```
+
+### 13.3. Importação utilizando autenticação e CA privada
+
+Se o servidor de imagens exigir autenticação HTTP Basic e utilizar uma autoridade certificadora privada, a configuração pode incluir:
+
+```yaml
+spec:
+  source:
+    http:
+      url: https://images.example.com/rhel9.qcow2
+      secretRef: image-server-credentials
+      certConfigMap: image-server-ca
+```
+
+O `secretRef` referencia um Secret contendo as chaves:
+
+```text
+username
+password
+```
+
+O `certConfigMap` referencia o ConfigMap contendo o certificado da CA necessária para estabelecer a conexão HTTPS.
+
+Esses recursos precisam estar disponíveis para a operação de importação.
+
+### 13.4. Acompanhar a importação
+
+Em um terminal:
+
+```bash
+oc get dv -n virt-lab -w
+```
+
+Em outro:
+
+```bash
+oc get pvc -n virt-lab -w
+```
+
+Em um terceiro:
+
+```bash
+oc get pods -n virt-lab -w
+```
+
+Exemplo ilustrativo da evolução do DataVolume:
+
+```text
+NAME         PHASE               PROGRESS
+rhel9-base   Pending             N/A
+rhel9-base   ImportScheduled     N/A
+rhel9-base   ImportInProgress    12.5%
+rhel9-base   ImportInProgress    68.4%
+rhel9-base   Succeeded           100.0%
+```
+
+Confirme o resultado:
+
+```bash
+oc describe dv rhel9-base -n virt-lab
+```
+
+```bash
+oc get pvc rhel9-base -n virt-lab
+```
+
+A expectativa é encontrar o DataVolume em `Succeeded` e o PVC correspondente em `Bound`.
+
+### 13.5. Clonar o volume de referência
+
+Criaremos agora um novo DataVolume cuja origem é o PVC preparado anteriormente.
+
+```yaml
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata:
+  name: vm-rhel9-01-rootdisk
+  namespace: virt-lab
+
+spec:
+  source:
+    pvc:
+      namespace: virt-lab
+      name: rhel9-base
+
+  storage:
+    storageClassName: storage-virt
+
+    accessModes:
+      - ReadWriteMany
+
+    volumeMode: Block
+
+    resources:
+      requests:
+        storage: 30Gi
+```
+
+A origem deixou de ser um servidor HTTP.
+
+Agora utilizamos:
+
+```yaml
+source:
+  pvc:
+    namespace: virt-lab
+    name: rhel9-base
+```
+
+Aplique:
+
+```bash
+oc apply -f vm-rhel9-01-rootdisk.yaml
+```
+
+Acompanhe:
+
+```bash
+oc get dv -n virt-lab -w
+```
+
+```bash
+oc get pvc -n virt-lab
+```
+
+Resultado esperado:
+
+```text
+NAME                     STATUS   CAPACITY   ACCESS MODES
+rhel9-base               Bound    30Gi       RWX
+vm-rhel9-01-rootdisk     Bound    30Gi       RWX
+```
+
+Temos agora dois volumes distintos.
+
+```mermaid
+flowchart TD
+    IMG["Imagem RHEL 9"]
+    DV1["DataVolume rhel9-base"]
+    PVC1["PVC rhel9-base"]
+
+    DV2["DataVolume vm-rhel9-01-rootdisk"]
+    PVC2["PVC vm-rhel9-01-rootdisk"]
+
+    VM["VM vm-rhel9-01"]
+
+    IMG --> DV1
+    DV1 --> PVC1
+
+    PVC1 -->|"Origem da clonagem"| DV2
+
+    DV2 --> PVC2
+    PVC2 --> VM
+
+    style PVC1 fill:#dbeafe,stroke:#2563eb,color:#000
+    style PVC2 fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+### 13.6. Cuidados ao clonar discos existentes
+
+O procedimento oficial de clonagem de um PVC de uma VM existente exige que a VM de origem esteja desligada.
+
+Se a clonagem ocorrer entre namespaces, também serão necessárias permissões adequadas para criar os recursos de destino.
+
+No nosso exercício, utilizamos diretamente um PVC de referência que ainda não foi associado a uma VM em execução.
+
+A documentação também estabelece que o novo DataVolume criado pelo procedimento de clonagem possui ciclo de vida independente da VM original.
+
+### 13.7. Identificando o método utilizado
+
+Durante a operação de clonagem, consulte:
+
+```bash
+oc describe dv vm-rhel9-01-rootdisk \
+  -n virt-lab
+```
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+```bash
+oc get pods -n virt-lab
+```
+
+```bash
+oc get volumesnapshot -n virt-lab
+```
+
+Procure evidências de:
+
+- Criação de Pods auxiliares para cópia.
+- Utilização de snapshots temporários.
+- Mensagens relacionadas ao provisionador CSI.
+- Estratégia selecionada para o volume.
+
+Snapshots temporários e Pods auxiliares podem já ter sido removidos quando a consulta for realizada. Por isso, é interessante acompanhar a operação em tempo real.
+
+---
+
+## 14. Boot sources — Imagens de referência para criação de VMs
+
+Até aqui importamos uma imagem manualmente e criamos um PVC de referência.
+
+Imagine agora que precisemos disponibilizar imagens padronizadas para diferentes equipes.
+
+Por exemplo:
+
+- RHEL 9.
+- RHEL 10.
+- CentOS Stream.
+- Imagens corporativas personalizadas.
+
+Seria pouco eficiente exigir que cada administrador configurasse uma URL de importação e gerenciasse manualmente as atualizações dessas imagens.
+
+As boot sources permitem organizar esse processo.
+
+### 14.1. O que é uma boot source?
+
+Uma boot source representa uma fonte de imagem de sistema operacional utilizada para a criação de novas máquinas virtuais.
+
+Ela pode ser disponibilizada utilizando recursos de armazenamento, como PVCs e VolumeSnapshots, e referenciada pelos mecanismos de provisionamento da virtualização.
+
+Uma boot source permite reutilizar uma imagem de referência em diversas solicitações de criação de VMs.
+
+### 14.2. Recursos relacionados
+
+| Recurso | Responsabilidade |
+|---|---|
+| `DataImportCron` | Coordenar verificações e importações periódicas de imagens |
+| `DataSource` | Referenciar a fonte de dados utilizada pelo provisionamento |
+| `DataVolume` | Coordenar a preparação de um determinado volume |
+| `PVC` | Armazenar o conteúdo do disco |
+| `VolumeSnapshot` | Representar uma imagem reproduzível do volume, quando habilitado |
+| `HyperConverged` | Administrar configurações das boot sources e suas atualizações |
+
+### 14.3. Fluxo de atualização de uma boot source
+
+```mermaid
+flowchart TB
+    HCO["HyperConverged Operator"]
+    CRON["DataImportCron"]
+    REG["Registry de imagens"]
+
+    DV["DataVolume de importação"]
+    BASE["PVC ou Snapshot de referência"]
+
+    DS["DataSource"]
+
+    VM1["Nova VM 01"]
+    VM2["Nova VM 02"]
+    VM3["Nova VM 03"]
+
+    HCO --> CRON
+
+    CRON -->|"Verifica a origem"| REG
+    REG --> DV
+    DV --> BASE
+    BASE --> DS
+
+    DS --> VM1
+    DS --> VM2
+    DS --> VM3
+
+    style DS fill:#dbeafe,stroke:#2563eb,color:#000
+```
+
+O DataSource permite que o processo de provisionamento utilize uma referência conhecida para uma imagem que pode ser atualizada ao longo do tempo.
+
+### 14.4. Consultando as boot sources
+
+Comece identificando os recursos disponíveis:
+
+```bash
+oc get datasource -A
+```
+
+Depois consulte as importações periódicas:
+
+```bash
+oc get dataimportcron -A
+```
+
+Exemplo ilustrativo:
+
+```text
+NAMESPACE                            NAME
+openshift-virtualization-os-images   centos-9-image-cron
+openshift-virtualization-os-images   rhel9-image-cron
+```
+
+Os nomes e as imagens disponíveis dependem da configuração do ambiente.
+
+Para investigar determinado recurso:
+
+```bash
+oc get dataimportcron <nome> \
+  -n <namespace> \
+  -o yaml
+```
+
+Para consultar um DataSource:
+
+```bash
+oc get datasource <nome> \
+  -n <namespace> \
+  -o yaml
+```
+
+Observe principalmente:
+
+- Nome da fonte.
+- Origem da imagem.
+- Referência ao PVC ou snapshot.
+- Estado da atualização.
+- Condições reportadas.
+
+### 14.5. Exemplo de configuração observada no HyperConverged
+
+A documentação apresenta uma estrutura semelhante à seguinte para as definições de importação.
+
+```yaml
+status:
+  dataImportCronTemplates:
+    - metadata:
+        name: centos-9-image-cron
+
+      spec:
+        garbageCollect: Outdated
+
+        managedDataSource: centos-stream9
+
+        schedule: "55 8/12 * * *"
+
+        template:
+          spec:
+            source:
+              registry:
+                url: docker://quay.io/containerdisks/centos-stream:9
+
+            storage:
+              resources:
+                requests:
+                  storage: 30Gi
+
+      status:
+        commonTemplate: true
+```
+
+Essa estrutura representa um exemplo de status observado, e não um manifesto para aplicação direta.
+
+Campos importantes:
+
+| Campo | Finalidade |
+|---|---|
+| `managedDataSource` | DataSource administrado pela importação |
+| `schedule` | Periodicidade de execução |
+| `source.registry.url` | Origem da imagem |
+| `storage` | Solicitação de armazenamento |
+| `commonTemplate` | Identificação de uma definição comum do sistema |
+
+Para analisar o ambiente:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '.status.dataImportCronTemplates'
+```
+
+---
+
+## 15. Atualizações automáticas das boot sources
+
+Por padrão, o OpenShift Virtualization administra automaticamente as atualizações das boot sources definidas pelo sistema.
+
+As boot sources personalizadas precisam de configuração específica para receber atualizações automáticas.
+
+A documentação permite administrar:
+
+- Atualizações de todas as boot sources do sistema.
+- Atualizações de uma boot source específica.
+- Atualizações de boot sources personalizadas.
+- StorageClass utilizada pelas imagens.
+- Utilização de snapshots como fontes.
+- Retenção de versões anteriores.
+
+### 15.1. Impacto sobre o armazenamento
+
+Considere que tenhamos quatro imagens de referência de 30 GiB cada.
+
+| Imagem | Capacidade lógica |
+|---|---:|
+| RHEL 9 | 30 GiB |
+| RHEL 10 | 30 GiB |
+| CentOS Stream | 30 GiB |
+| Imagem corporativa | 30 GiB |
+| **Total** | **120 GiB** |
+
+Dependendo da política de retenção, do método utilizado para atualização e das características do backend, versões anteriores e recursos temporários podem aumentar a capacidade necessária.
+
+Esses volumes devem ser considerados no planejamento de storage.
+
+### 15.2. Ambientes disconnected
+
+Esse assunto é particularmente relevante para ambientes corporativos bare metal.
+
+A documentação explica que desabilitar as importações e atualizações automáticas pode:
+
+- Reduzir o consumo de recursos.
+- Evitar tentativas recorrentes de atualização em ambientes desconectados.
+- Evitar alertas `CDIDataImportCronOutdated` decorrentes desse cenário.
+
+O parâmetro associado é:
+
+```yaml
+enableCommonBootImageImport: false
+```
+
+A documentação também informa que a desativação das atualizações automáticas remove os objetos `DataImportCron` associados às boot sources comuns.
+
+As boot sources personalizadas não são afetadas por essa configuração global.
+
+> **Recomendação para o projeto:** se o Management Cluster for dedicado principalmente a HCP, avalie quais imagens comuns realmente precisam permanecer atualizadas. A decisão deve considerar também a eventual utilização do ambiente para VMs convencionais.
+
+### 15.3. Atualizar a boot source atualiza as VMs existentes?
+
+Para nosso planejamento, é importante separar o gerenciamento das imagens de referência do ciclo de vida das máquinas virtuais já provisionadas.
+
+A atualização de uma fonte utilizada na criação de novos discos não deve ser tratada como mecanismo de atualização do sistema operacional de VMs existentes.
+
+Da mesma forma, a atualização dos workers RHCOS de um Hosted Cluster deve seguir o ciclo de vida administrado pelo HyperShift e pelos NodePools, que estudaremos posteriormente.
+
+---
+
+## 16. Aplicação do CDI e da clonagem aos workers RHCOS de HCP
+
+Chegamos à parte mais importante desta aula para nossa arquitetura.
+
+Quando criarmos um Hosted Cluster sobre OpenShift Virtualization, o HyperShift precisará provisionar máquinas virtuais que executarão o Red Hat Enterprise Linux CoreOS.
+
+Cada worker precisa receber um disco de sistema operacional apropriado para a versão do OpenShift utilizada pelo Hosted Cluster.
+
+A infraestrutura de virtualização precisa disponibilizar esse conteúdo e os respectivos volumes.
+
+### 16.1. Fluxo lógico de provisionamento
+
+```mermaid
+flowchart TB
+    HC["HostedCluster"]
+    NP["NodePool<br/>3 replicas"]
+
+    CONTROLLERS["Controllers de provisionamento<br/>da infraestrutura KubeVirt"]
+
+    IMAGE["Imagem RHCOS"]
+
+    STORAGE["Preparação dos discos<br/>Importação ou clonagem"]
+
+    PVC1["PVC Root Disk 01"]
+    PVC2["PVC Root Disk 02"]
+    PVC3["PVC Root Disk 03"]
+
+    VM1["Worker VM 01"]
+    VM2["Worker VM 02"]
+    VM3["Worker VM 03"]
+
+    NODE1["Node 01"]
+    NODE2["Node 02"]
+    NODE3["Node 03"]
+
+    HC --> NP
+    NP --> CONTROLLERS
+
+    CONTROLLERS --> STORAGE
+    IMAGE --> STORAGE
+
+    STORAGE --> PVC1
+    STORAGE --> PVC2
+    STORAGE --> PVC3
+
+    PVC1 --> VM1
+    PVC2 --> VM2
+    PVC3 --> VM3
+
+    VM1 --> NODE1
+    VM2 --> NODE2
+    VM3 --> NODE3
+```
+
+O fluxo apresenta as dependências lógicas do provisionamento. A documentação específica de cache do HCP 4.22 descreve a importação e clonagem dos PVCs, mas não detalha, nesse procedimento, toda a sequência interna de criação dos DataVolumes pelos controllers do HyperShift.
+
+Por isso, não devemos presumir uma relação fixa de um DataVolume visível para cada recurso intermediário sem verificar os objetos efetivamente criados no ambiente.
+
+### 16.2. Boot source convencional versus imagem do worker HCP
+
+Precisamos separar os dois mecanismos.
+
+| Característica | Boot source convencional | Imagem dos workers HCP |
+|---|---|---|
+| Finalidade | Criação de VMs convencionais | Provisionamento de workers OpenShift |
+| Sistema operacional | RHEL, CentOS e outros | RHCOS |
+| Gerenciamento principal | OpenShift Virtualization e CDI | HyperShift e infraestrutura de provisionamento |
+| Seleção da imagem | Fonte escolhida para a VM | Associada ao ciclo de provisionamento do Hosted Cluster |
+| Atualizações | Gerenciamento de boot sources | Ciclo de vida do Hosted Cluster e NodePool |
+| Otimização por clonagem | Disponível conforme configuração | Disponível por meio do cache de imagens KubeVirt |
+
+O HyperShift possui um mecanismo específico de cache para otimizar o provisionamento das imagens de seus workers.
+
+Não precisamos transformar manualmente uma boot source convencional de RHEL ou CentOS em imagem de worker OpenShift.
+
+---
+
+## 17. KubeVirt VM Image Caching no HyperShift
+
+O OpenShift Container Platform 4.22 disponibiliza um mecanismo de cache de imagens de VMs KubeVirt para Hosted Clusters.
+
+Esse recurso possui dois objetivos principais:
+
+- Reduzir o tempo de inicialização e provisionamento dos workers.
+- Otimizar o consumo de armazenamento quando o backend oferece recursos adequados de clonagem.
+
+A configuração é realizada durante a criação do Hosted Cluster utilizando:
+
+```bash
+--root-volume-cache-strategy=PVC
+```
+
+### 17.1. Funcionamento do cache
+
+A documentação oficial descreve o seguinte processo:
+
+1. A imagem da máquina virtual é importada para um PVC associado ao Hosted Cluster.
+2. Para cada nova VM adicionada como worker, um clone individual desse PVC é criado.
+3. Cada worker utiliza seu próprio disco de sistema operacional.
+4. A imagem de referência pode ser reutilizada durante o provisionamento.
+
+```mermaid
+flowchart TB
+    IMG["Imagem RHCOS"]
+
+    IMPORT["Importação inicial"]
+
+    CACHE["PVC de cache<br/>Associado ao Hosted Cluster"]
+
+    CLONE1["Clone do root disk 01"]
+    CLONE2["Clone do root disk 02"]
+    CLONE3["Clone do root disk 03"]
+    CLONE4["Clone do root disk 04"]
+
+    VM1["Worker VM 01"]
+    VM2["Worker VM 02"]
+    VM3["Worker VM 03"]
+    VM4["Worker VM 04"]
+
+    IMG --> IMPORT
+    IMPORT --> CACHE
+
+    CACHE --> CLONE1
+    CACHE --> CLONE2
+    CACHE --> CLONE3
+    CACHE --> CLONE4
+
+    CLONE1 --> VM1
+    CLONE2 --> VM2
+    CLONE3 --> VM3
+    CLONE4 --> VM4
+
+    style CACHE fill:#dbeafe,stroke:#2563eb,color:#000
+```
+
+Observe que os workers recebem clones individuais.
+
+Eles não executam utilizando simultaneamente o mesmo disco de sistema operacional.
+
+### 17.2. Pré-requisitos de armazenamento
+
+A documentação do HCP 4.22 estabelece que a utilização do cache de imagens requer uma StorageClass capaz de oferecer:
+
+- Smart cloning.
+- Acesso `ReadWriteMany` (RWX).
+
+Para nossa arquitetura, combinaremos esses requisitos com as recomendações de desempenho estudadas anteriormente.
+
+| Capacidade | Finalidade |
+|---|---|
+| RWX | Mobilidade dos workers |
+| Block | Desempenho dos discos virtuais |
+| Smart cloning | Cache e clonagem eficiente das imagens |
+| Snapshots compatíveis | Atendimento à estratégia de smart cloning por snapshot |
+| Copy-on-write | Possível economia adicional de capacidade física |
+
+A recomendação de Block vem dos requisitos gerais de armazenamento para virtualização. O procedimento específico de cache destaca smart cloning e RWX.
+
+### 17.3. Configuração durante a criação do Hosted Cluster
+
+A documentação apresenta um comando semelhante ao seguinte.
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-prod-01 \
+  --node-pool-replicas 3 \
+  --pull-secret /caminho/pull-secret.json \
+  --memory 8Gi \
+  --cores 2 \
+  --root-volume-cache-strategy=PVC
+```
+
+Podemos relacioná-lo aos parâmetros de armazenamento estudados na aula anterior.
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-prod-01 \
+  --node-pool-replicas 3 \
+  --pull-secret /caminho/pull-secret.json \
+  --memory 8Gi \
+  --cores 2 \
+  --root-volume-storage-class=storage-virt \
+  --root-volume-cache-strategy=PVC \
+  --etcd-storage-class=storage-etcd \
+  --infra-storage-class-mapping=storage-hcp-apps/storage-prod
+```
+
+O segundo exemplo combina os parâmetros documentados de armazenamento para fins didáticos. Os nomes das classes são fictícios, e os valores de CPU e memória não representam o dimensionamento recomendado para produção.
+
+O procedimento completo de criação e os demais pré-requisitos do Hosted Cluster serão estudados na Fase 4.
+
+### 17.4. Benefício durante a expansão de um NodePool
+
+Considere o seguinte cenário.
+
+Inicialmente, o Hosted Cluster possui três workers.
+
+```text
+NodePool hc-prod-01-workers
+
+Replicas: 3
+```
+
+Posteriormente, precisamos expandi-lo para oito workers.
+
+```text
+NodePool hc-prod-01-workers
+
+Replicas: 8
+```
+
+Com o cache disponível e adequado à imagem necessária, os novos discos podem ser produzidos a partir do PVC de referência.
+
+```mermaid
+flowchart TB
+    CACHE["PVC de cache RHCOS"]
+
+    subgraph INITIAL["Workers existentes"]
+        W1["Worker 01"]
+        W2["Worker 02"]
+        W3["Worker 03"]
+    end
+
+    subgraph NEW["Expansão do NodePool"]
+        W4["Worker 04"]
+        W5["Worker 05"]
+        W6["Worker 06"]
+        W7["Worker 07"]
+        W8["Worker 08"]
+    end
+
+    CACHE --> W1
+    CACHE --> W2
+    CACHE --> W3
+
+    CACHE -->|"Novos clones"| W4
+    CACHE --> W5
+    CACHE --> W6
+    CACHE --> W7
+    CACHE --> W8
+
+    style CACHE fill:#dbeafe,stroke:#2563eb,color:#000
+    style NEW fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+O benefício se torna especialmente relevante em ambientes com:
+
+- Expansões frequentes de NodePools.
+- Provisionamento simultâneo de diversos Hosted Clusters.
+- Substituição de workers.
+- Necessidade de reduzir o tempo de criação de VMs.
+- Limitação de banda para transferência das imagens.
+
+A documentação descreve o PVC de cache como associado ao Hosted Cluster. Não devemos assumir a existência de um cache global compartilhado automaticamente entre todos os Hosted Clusters.
+
+---
+
+## 18. Copy-on-write e impacto no dimensionamento
+
+A documentação informa que o cache pode reduzir ainda mais o consumo físico de armazenamento quando a StorageClass suporta clonagem copy-on-write.
+
+### 18.1. Clonagem com cópia integral
+
+Considere uma imagem de referência contendo 8 GiB de dados.
+
+Se criarmos dez cópias integrais desse conteúdo, teremos aproximadamente 80 GiB de dados copiados, além da imagem de referência e das demais sobrecargas do backend.
+
+```mermaid
+flowchart TB
+    BASE["Imagem base<br/>8 GiB"]
+
+    BASE --> C1["Clone 01<br/>8 GiB"]
+    BASE --> C2["Clone 02<br/>8 GiB"]
+    BASE --> C3["Clone 03<br/>8 GiB"]
+    BASE --> C4["Clone 04<br/>8 GiB"]
+```
+
+### 18.2. Clonagem copy-on-write
+
+Em uma implementação copy-on-write, os clones podem compartilhar inicialmente os dados de referência e consumir armazenamento adicional conforme seus conteúdos são modificados.
+
+```mermaid
+flowchart TB
+    BASE["Dados compartilhados<br/>da imagem de referência"]
+
+    C1["Worker 01"]
+    C2["Worker 02"]
+    C3["Worker 03"]
+
+    D1["Alterações individuais 01"]
+    D2["Alterações individuais 02"]
+    D3["Alterações individuais 03"]
+
+    C1 --> BASE
+    C2 --> BASE
+    C3 --> BASE
+
+    C1 --> D1
+    C2 --> D2
+    C3 --> D3
+
+    style BASE fill:#dbeafe,stroke:#2563eb,color:#000
+```
+
+O ganho de capacidade depende da implementação do backend, das políticas de proteção dos dados e do volume de alterações realizadas nos clones.
+
+### 18.3. Capacidade lógica versus utilização física
+
+Considere que cada worker solicite um disco de 120 GiB.
+
+| Quantidade de workers | Capacidade lógica solicitada |
+|---|---:|
+| 3 | 360 GiB |
+| 5 | 600 GiB |
+| 10 | 1.200 GiB |
+| 20 | 2.400 GiB |
+| 50 | 6.000 GiB |
+
+Mesmo utilizando copy-on-write, a capacidade lógica solicitada pelos PVCs continua sendo um elemento importante do planejamento.
+
+A economia física inicial não garante que todos os volumes permanecerão pequenos ao longo do tempo.
+
+> **Recomendação para produção:** considere o crescimento potencial dos discos individuais e monitore separadamente capacidade lógica provisionada, capacidade física consumida e espaço disponível no backend.
+
+---
+
+## 19. Troubleshooting de importação e clonagem
+
+Agora temos elementos suficientes para construir uma metodologia de diagnóstico.
+
+### 19.1. Comandos iniciais
+
+No namespace onde o provisionamento está ocorrendo:
+
+```bash
+oc get dv,pvc,pods -n virt-lab
+```
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Para um determinado DataVolume:
+
+```bash
+oc describe dv rhel9-base -n virt-lab
+```
+
+```bash
+oc get dv rhel9-base -n virt-lab -o yaml
+```
+
+Para filtrar os eventos relacionados ao recurso:
+
+```bash
+oc get events -n virt-lab \
+  --field-selector involvedObject.name=rhel9-base
+```
+
+Para examinar as condições:
+
+```bash
+oc get dv rhel9-base \
+  -n virt-lab \
+  -o json | jq -r '
+    .status.conditions[]
+    | [
+        .type,
+        .status,
+        .reason,
+        .message
+      ]
+    | @tsv
+  '
+```
+
+### 19.2. Cenário 1 — DataVolume existe, mas o PVC não foi criado
+
+```text
+DataVolume: existente
+PVC: inexistente
+```
+
+Investigue inicialmente:
+
+```bash
+oc describe dv rhel9-base -n virt-lab
+```
+
+```bash
+oc get storageprofile storage-virt -o yaml
+```
+
+```bash
+oc get sc storage-virt -o yaml
+```
+
+Verifique:
+
+- Existência da StorageClass.
+- Parâmetros informados no DataVolume.
+- Reconhecimento do provisionador pelo CDI.
+- `claimPropertySets` do StorageProfile.
+- Eventos relacionados à solicitação.
+
+Uma causa documentada é a ausência simultânea dos parâmetros necessários no DataVolume e no StorageProfile.
+
+### 19.3. Cenário 2 — ImportScheduled por tempo excessivo
+
+```text
+NAME         PHASE             PROGRESS
+rhel9-base   ImportScheduled   N/A
+```
+
+A documentação indica como possível causa a indisponibilidade de um volume persistente correspondente à solicitação.
+
+Consulte:
+
+```bash
+oc get pvc -n virt-lab
+```
+
+```bash
+oc describe pvc rhel9-base -n virt-lab
+```
+
+```bash
+oc get sc storage-virt -o yaml
+```
+
+Avalie também o `volumeBindingMode` da classe e os eventos dos consumidores.
+
+### 19.4. Cenário 3 — Erros HTTP 401 ou 403
+
+Exemplo ilustrativo:
+
+```text
+HTTP 401 Unauthorized
+```
+
+ou:
+
+```text
+HTTP 403 Forbidden
+```
+
+Nesse caso, investigue a autenticação configurada para a origem.
+
+```bash
+oc get dv rhel9-base \
+  -n virt-lab \
+  -o jsonpath='{.spec.source.http.secretRef}{"\n"}'
+```
+
+Verifique a existência do Secret:
+
+```bash
+oc get secret image-server-credentials \
+  -n virt-lab
+```
+
+Confirme que as chaves necessárias existem, sem exibir seus valores:
+
+```bash
+oc get secret image-server-credentials \
+  -n virt-lab \
+  -o json | jq '.data | keys'
+```
+
+Resultado esperado:
+
+```json
+[
+  "password",
+  "username"
+]
+```
+
+### 19.5. Cenário 4 — Erros de certificado TLS
+
+Uma importação HTTPS pode falhar quando o CDI não possui a autoridade certificadora necessária para confiar no servidor.
+
+Exemplo ilustrativo:
+
+```text
+x509: certificate signed by unknown authority
+```
+
+Verifique a referência à CA:
+
+```bash
+oc get dv rhel9-base \
+  -n virt-lab \
+  -o jsonpath='{.spec.source.http.certConfigMap}{"\n"}'
+```
+
+Depois consulte o ConfigMap:
+
+```bash
+oc get configmap image-server-ca \
+  -n virt-lab
+```
+
+O procedimento documentado consiste em disponibilizar o certificado da CA por meio de um ConfigMap e referenciá-lo no campo `certConfigMap`.
+
+### 19.6. Cenário 5 — Importer Pod em CrashLoopBackOff
+
+```bash
+oc get pods -n virt-lab
+```
+
+Exemplo:
+
+```text
+NAME                    READY   STATUS
+importer-rhel9-base     0/1     CrashLoopBackOff
+```
+
+Consulte os logs:
+
+```bash
+oc logs importer-rhel9-base \
+  -n virt-lab \
+  --tail=100
+```
+
+Para examinar a execução anterior do container, quando disponível:
+
+```bash
+oc logs importer-rhel9-base \
+  -n virt-lab \
+  --previous
+```
+
+A documentação relaciona esse cenário a possíveis problemas de formato ou corrupção da imagem.
+
+Verifique:
+
+- Integridade da imagem.
+- Formato disponibilizado.
+- Origem correta dos dados.
+- Mensagens do processo de conversão.
+
+### 19.7. Cenário 6 — Scratch space required
+
+Durante determinadas operações de importação ou conversão, o CDI pode precisar de armazenamento temporário adicional.
+
+Esse armazenamento é chamado de **scratch space**.
+
+```mermaid
+flowchart LR
+    SOURCE["Imagem de origem"]
+    IMPORTER["Importer Pod"]
+    SCRATCH["Volume temporário<br/>Scratch space"]
+    TARGET["PVC de destino"]
+
+    SOURCE --> IMPORTER
+    IMPORTER <--> SCRATCH
+    IMPORTER --> TARGET
+```
+
+Caso a operação apresente uma mensagem semelhante a:
+
+```text
+Scratch space required
+```
+
+Verifique:
+
+```bash
+oc get pvc -n virt-lab
+```
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+```bash
+oc get cdi -o yaml
+```
+
+A documentação orienta verificar a disponibilidade de storage temporário e a configuração da StorageClass utilizada para scratch space.
+
+Esse detalhe é importante porque uma operação pode exigir capacidade adicional além daquela solicitada para o disco definitivo.
+
+### 19.8. Cenário 7 — Clonagem mais lenta que o esperado
+
+Considere que uma imagem de referência esteja disponível, mas a criação de novos discos ainda demore vários minutos e gere tráfego elevado.
+
+Verifique:
+
+```bash
+oc get storageprofile storage-virt -o yaml
+```
+
+```bash
+oc get volumesnapshotclass
+```
+
+```bash
+oc get pods -n virt-lab
+```
+
+```bash
+oc describe dv vm-rhel9-01-rootdisk \
+  -n virt-lab
+```
+
+Investigue se:
+
+- A estratégia selecionada é `copy`.
+- A classe oferece snapshots compatíveis.
+- Os volume modes de origem e destino são iguais.
+- O CSI suporta o método desejado.
+- O provisionador foi reconhecido pelo CDI.
+
+A clonagem host-assisted pode estar funcionando corretamente e, mesmo assim, apresentar um custo operacional superior ao de uma clonagem realizada diretamente pelo storage.
+
+---
+
+## 20. Troubleshooting aplicado ao provisionamento de workers HCP
+
+Considere um Hosted Cluster com a seguinte situação.
+
+```text
+HostedCluster: disponível
+Control Plane: disponível
+NodePool desejado: 3 workers
+Workers disponíveis: 0
+```
+
+Ao investigar o Management Cluster, você encontra solicitações de provisionamento de máquinas virtuais, mas os discos ainda não estão preparados.
+
+O diagnóstico deve seguir a cadeia de dependências.
+
+```mermaid
+flowchart TD
+    NP["NodePool não provisiona workers"]
+
+    VM{"Recursos de VM<br/>foram criados?"}
+
+    DISK{"Discos foram<br/>provisionados?"}
+
+    DV{"Preparação dos dados<br/>foi concluída?"}
+
+    VMI{"VMI está Running?"}
+
+    BOOT{"RHCOS iniciou?"}
+
+    READY{"Node está Ready?"}
+
+    A["Investigar controllers<br/>do HyperShift"]
+    B["Investigar PVC, StorageClass<br/>StorageProfile e CSI"]
+    C["Investigar CDI, importação<br/>cache e clonagem"]
+    D["Investigar scheduling<br/>e virt-launcher"]
+    E["Investigar console da VM<br/>e boot do RHCOS"]
+    F["Investigar Ignition, API<br/>rede e kubelet"]
+    OK["Worker operacional"]
+
+    NP --> VM
+
+    VM -->|Não| A
+    VM -->|Sim| DISK
+
+    DISK -->|Não| B
+    DISK -->|Sim| DV
+
+    DV -->|Não| C
+    DV -->|Sim| VMI
+
+    VMI -->|Não| D
+    VMI -->|Sim| BOOT
+
+    BOOT -->|Não| E
+    BOOT -->|Sim| READY
+
+    READY -->|Não| F
+    READY -->|Sim| OK
+```
+
+### 20.1. Inventário inicial no Management Cluster
+
+```bash
+oc get hostedcluster -A
+```
+
+```bash
+oc get nodepool -A
+```
+
+```bash
+oc get vm -A
+```
+
+```bash
+oc get vmi -A -o wide
+```
+
+```bash
+oc get dv -A
+```
+
+```bash
+oc get pvc -A
+```
+
+Depois de identificar o namespace correspondente às VMs do Hosted Cluster:
+
+```bash
+oc get vm,vmi,dv,pvc,pods -n <namespace>
+```
+
+### 20.2. Identificando o domínio da falha
+
+| Sintoma | Camada prioritária de investigação |
+|---|---|
+| NodePool sem recursos de infraestrutura | HyperShift e controllers de provisionamento |
+| Solicitação de disco sem PVC | CDI e StorageProfile |
+| PVC Pending | CSI, StorageClass e capacidade |
+| PVC Bound com importação incompleta | CDI e origem da imagem |
+| Falha ao preparar o cache | Importação e armazenamento da imagem de referência |
+| Falha nos clones | Estratégia de clonagem, CSI e snapshots |
+| Disco preparado e Pod Pending | Scheduling e recursos físicos |
+| VMI Running e sistema operacional não inicializa | Disco de boot e console |
+| RHCOS inicializado e node não registrado | Ignition, API, rede e kubelet |
+
+### 20.3. Falhas compartilhadas entre múltiplos workers
+
+Quando diversos workers apresentam falhas semelhantes durante o provisionamento, devemos procurar primeiro dependências compartilhadas.
+
+Por exemplo:
+
+- StorageClass comum.
+- StorageProfile incorreto.
+- CSI indisponível.
+- Falha de acesso à imagem de referência.
+- Certificado expirado.
+- Cache de imagem não preparado.
+- VolumeSnapshotClass incompatível.
+- Capacidade insuficiente no backend.
+
+Em um Hosted Cluster com cache habilitado, uma falha na preparação da imagem de referência pode comprometer a criação de diversos novos workers.
+
+Essa hipótese merece investigação antes de executar intervenções individuais nas VMs.
+
+> **Recomendação operacional:** durante o troubleshooting de workers gerenciados pelo HyperShift, preserve os recursos de cache, DataVolumes e PVCs até identificar claramente sua propriedade e finalidade. A exclusão manual de um recurso compartilhado pode ampliar o impacto da falha.
+
+---
+
+## 21. Comandos essenciais para consulta rápida
+
+### Componentes do CDI
+
+```bash
+oc get pods -n openshift-cnv | grep cdi
+
+oc get deployments -n openshift-cnv | grep cdi
+
+oc api-resources --api-group=cdi.kubevirt.io
+```
+
+### DataVolumes
+
+```bash
+oc get dv -A
+
+oc get dv -n virt-lab -w
+
+oc describe dv <nome> -n virt-lab
+```
+
+### Condições de um DataVolume
+
+```bash
+oc get dv <nome> \
+  -n virt-lab \
+  -o json | jq '.status.conditions'
+```
+
+### StorageProfiles
+
+```bash
+oc get storageprofile
+
+oc get storageprofile <storageclass> -o yaml
+```
+
+### Estratégias de clonagem
+
+```bash
+oc get storageprofile -o json | jq -r '
+  .items[]
+  | [
+      .metadata.name,
+      (.spec.cloneStrategy // "automatico"),
+      (.status.cloneStrategy // "nao-informado")
+    ]
+  | @tsv
+'
+```
+
+### Snapshots
+
+```bash
+oc get volumesnapshotclass
+
+oc get volumesnapshot -A
+```
+
+### Boot sources
+
+```bash
+oc get datasource -A
+
+oc get dataimportcron -A
+
+oc get dv -n openshift-virtualization-os-images
+
+oc get pvc -n openshift-virtualization-os-images
+```
+
+### Eventos de provisionamento
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Os comandos são exemplos administrativos para o laboratório. Nenhuma operação foi executada em um cluster real durante esta aula.
+
+---
+
+## 22. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, considere os seguintes critérios de aprendizado.
+
+- [ ] Compreender a diferença entre CDI e CSI.
+- [ ] Explicar por que um PVC `Bound` ainda pode não estar pronto para inicializar uma VM.
+- [ ] Identificar a responsabilidade de um DataVolume.
+- [ ] Interpretar as condições `Bound`, `Running` e `Ready`.
+- [ ] Compreender como o StorageProfile influencia a preparação dos discos.
+- [ ] Diferenciar importação de clonagem.
+- [ ] Diferenciar as estratégias `copy`, `snapshot` e `csi-clone`.
+- [ ] Verificar se uma StorageClass possui VolumeSnapshotClass compatível.
+- [ ] Compreender as funções de DataSource e DataImportCron.
+- [ ] Diferenciar as boot sources convencionais das imagens gerenciadas para workers HCP.
+- [ ] Explicar o funcionamento de `--root-volume-cache-strategy=PVC`.
+- [ ] Compreender os benefícios e as limitações do copy-on-write.
+- [ ] Diagnosticar falhas iniciais de importação e clonagem.
+- [ ] Identificar quando uma falha na criação de workers pertence à camada de armazenamento.
+
+Não considero necessário, neste momento, aprofundar a implementação interna dos controllers do CDI, todas as modalidades de upload, personalizações avançadas de boot sources ou estratégias específicas de clonagem entre diferentes fabricantes de storage.
+
+Esses assuntos podem ser estudados conforme as necessidades do ambiente escolhido.
+
+Para nosso objetivo de implantação e sustentação de HCP, o conhecimento desenvolvido nas Aulas 04 e 05 fornece a base para avaliar o armazenamento e acompanhar o provisionamento dos discos virtuais.
+
+---
+
+## 23. Próxima aula
+
+Na **Aula 06 — Arquitetura de rede das VMs, OVN-Kubernetes e Multus**, iniciaremos o estudo da camada de networking do OpenShift Virtualization.
+
+Precisaremos compreender especialmente:
+
+- Como uma VM se conecta à rede do OpenShift.
+- Relação entre as interfaces da VM e as interfaces do `virt-launcher`.
+- Pod Network.
+- Network binding.
+- Masquerade e bridge.
+- Redes secundárias.
+- Multus.
+- NetworkAttachmentDefinition.
+- Comunicação entre VMs e recursos externos.
+- Implicações para os workers KubeVirt dos Hosted Clusters.
+
+O objetivo será compreender a conectividade das máquinas virtuais antes de avançarmos para a preparação das interfaces físicas, VLANs e bridges na Aula 07.
+
+**Pergunta sugerida para continuidade:**
+
+> Vamos continuar a Fase 3, Aula 06. Explique a arquitetura de rede das máquinas virtuais no OpenShift Virtualization 4.22, incluindo OVN-Kubernetes, Pod Network, virt-launcher, masquerade, bridge, Multus, NetworkAttachmentDefinition e as implicações para os workers KubeVirt dos Hosted Clusters. Utilize exclusivamente o MCP da Red Hat.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Virtualization 4.22
+
+1. [Containerized Data Importer (CDI) Operator](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/discover-virt_about_cdi_operator)  
+   Arquitetura do CDI Operator, API de upload, proxy e Pods auxiliares de importação.
+
+2. [Import a VM image from an HTTP or HTTPS source](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-proc_importing_vm_image_from_http_source)  
+   Criação de DataVolumes, importação de imagens, autenticação, certificados e validação dos PVCs.
+
+3. [Troubleshoot data volume imports](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-ref_troubleshooting_datavolume_imports)  
+   Condições dos DataVolumes, comandos de diagnóstico, falhas de importação, certificados, autenticação e scratch space.
+
+4. [Customize the storage profile](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_customizing_storage_profile)  
+   Integração entre StorageProfiles, DataVolumes e parâmetros utilizados no provisionamento de PVCs.
+
+5. [Set a default cloning strategy with a storage profile](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_customizing_storage_profile_default_cloning_strategy)  
+   Estratégias de clonagem `snapshot`, `copy` e `csi-clone`.
+
+6. [Clone a PVC to a data volume](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-conditional_virt_cloning_pvc_to_dv_cli)  
+   Clonagem de PVCs, pré-requisitos para smart cloning, compatibilidade entre modos de volume e independência do disco clonado.
+
+7. [Automatic boot source updates](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_automatic_bootsource_updates_intro)  
+   Gerenciamento de imagens de referência, snapshots, atualizações automáticas e retenção de versões.
+
+8. [Manage automatic updates for all system-defined boot sources](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_managing_auto_update_all_system_boot_sources)  
+   Gerenciamento das importações automáticas, consumo de recursos e considerações para ambientes desconectados.
+
+9. [Verify the status of a boot source](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_verify_status_bootsource_update)  
+   Verificação de boot sources comuns e personalizadas por meio do recurso HyperConverged.
+
+### Red Hat OpenShift Container Platform 4.22
+
+10. [Storage for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2)  
+    Configuração de armazenamento para imagens das VMs, root volumes, KubeVirt CSI e etcd dos Hosted Clusters.
+
+11. [Enabling KubeVirt VM image caching](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_image_caching_2)  
+    Funcionamento do cache de imagens dos workers HCP, clonagem individual dos PVCs, requisitos de smart cloning e RWX, copy-on-write e configuração de `--root-volume-cache-strategy=PVC`.
+
+---
 
