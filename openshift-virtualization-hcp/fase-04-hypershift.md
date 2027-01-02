@@ -15089,3 +15089,3508 @@ Na próxima aula, estudaremos:
 
 ---
 
+<a name="aula-06"></a>
+
+# Aula 06 — Manifests HostedCluster, NodePool e provisionamento declarativo com GitOps
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 4 — HyperShift e provisionamento de Hosted Clusters**  
+**Versões de referência — OpenShift Container Platform 4.22, OpenShift Virtualization 4.22 e MCE 2.17**
+
+---
+
+## 1. Objetivo da aula
+
+Na aula anterior, estudamos o provisionamento do primeiro Hosted Cluster KubeVirt utilizando a CLI `hcp`.
+
+Agora vamos compreender como aquele comando é representado por recursos Kubernetes dentro do Management Cluster.
+
+Essa é uma das aulas mais importantes para sua autonomia na administração de uma infraestrutura com múltiplos Hosted Clusters.
+
+Após dominar esses recursos, você poderá planejar uma arquitetura na qual o provisionamento e a manutenção dos clusters sejam realizados declarativamente, utilizando ferramentas que já fazem parte da sua experiência profissional, como Git, Argo CD e OpenShift GitOps.
+
+Ao final desta aula, você deverá ser capaz de:
+
+- Compreender a estrutura dos manifests `HostedCluster` e `NodePool`.
+- Relacionar os parâmetros da CLI `hcp` aos respectivos campos YAML.
+- Identificar os recursos que representam o estado desejado do cluster.
+- Compreender as referências a Secrets.
+- Configurar disponibilidade, storage, networking e publicação dos serviços.
+- Configurar declarativamente os workers KubeVirt.
+- Gerar manifests utilizando `hcp --render`.
+- Extrair os manifests de um Hosted Cluster existente.
+- Preparar os recursos para versionamento em Git.
+- Provisionar Hosted Clusters utilizando Argo CD.
+- Evitar conflitos de reconciliação entre GitOps e HyperShift.
+
+> **Escopo da aula**
+>
+> A documentação do OpenShift 4.22 apresenta exemplos dos manifests KubeVirt e recomenda GitOps para operações de Day 2. A estrutura de repositório, a estratégia de adoção e os procedimentos de sincronização apresentados aqui são propostas operacionais para nosso laboratório.
+>
+> Não temos uma exportação real do `hc-lab-01`. Portanto, os YAMLs explicativos serão diferenciados dos procedimentos que permitem obter os manifests efetivamente aplicáveis ao ambiente.
+
+---
+
+## 2. Da CLI hcp para o gerenciamento declarativo
+
+Na aula anterior, utilizamos um comando semelhante ao seguinte:
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-lab-01 \
+  --namespace tenant-hc-lab-01 \
+  --node-pool-replicas 3 \
+  --pull-secret "$PULL_SECRET" \
+  --cores 8 \
+  --memory 32Gi \
+  --arch amd64 \
+  --release-image "$RELEASE_IMAGE" \
+  --etcd-storage-class storage-etcd \
+  --root-volume-storage-class storage-virt \
+  --root-volume-size 120 \
+  --vm-node-selector workload-profile=virtualization
+```
+
+Esse comando reúne as informações necessárias para solicitar o provisionamento de um Hosted Cluster.
+
+A representação dessas informações permanece disponível na API do Management Cluster.
+
+### 2.1. Arquitetura utilizando a CLI
+
+```mermaid
+flowchart TB
+    ADMIN[Administrador]
+
+    CLI[CLI hcp]
+
+    API[API Management Cluster]
+
+    HC[HostedCluster]
+    NP[NodePool]
+    SEC[Secrets]
+
+    HO[HyperShift Operator]
+
+    CP[Hosted Control Plane]
+    VM[Workers KubeVirt]
+
+    ADMIN --> CLI
+    CLI --> API
+
+    API --> HC
+    API --> NP
+    API --> SEC
+
+    HC --> HO
+    NP --> HO
+
+    HO --> CP
+    HO --> VM
+```
+
+### 2.2. Arquitetura utilizando GitOps
+
+```mermaid
+flowchart TB
+    ADMIN[Administrador]
+
+    GIT[Repositório Git]
+
+    ARGO[Argo CD]
+
+    API[API Management Cluster]
+
+    HC[HostedCluster]
+    NP[NodePool]
+
+    HO[HyperShift Operator]
+
+    CP[Hosted Control Plane]
+
+    VM[Workers KubeVirt]
+
+    ADMIN --> GIT
+    GIT --> ARGO
+    ARGO --> API
+
+    API --> HC
+    API --> NP
+
+    HC --> HO
+    NP --> HO
+
+    HO --> CP
+    HO --> VM
+```
+
+Observe que o HyperShift continua responsável pelo ciclo de vida dos clusters.
+
+O que muda é o mecanismo utilizado para entregar e manter os recursos declarativos.
+
+### 2.3. Quem reconcilia o quê?
+
+| Componente | Responsabilidade |
+|---|---|
+| Git | Armazenar a configuração desejada |
+| Argo CD | Sincronizar os manifests com a API |
+| HostedCluster | Representar a configuração principal do cluster |
+| NodePool | Representar a configuração dos workers |
+| HyperShift Operator | Reconciliar os recursos de gerenciamento |
+| Control Plane Operator | Reconciliar os componentes do control plane |
+| Controllers de infraestrutura | Provisionar e manter as máquinas |
+| KubeVirt | Gerenciar o ciclo de vida das VMs |
+| CDI | Participar do provisionamento dos discos |
+| CSI | Provisionar os volumes persistentes |
+
+O Argo CD atua sobre os recursos que declaramos no repositório.
+
+Os Operators trabalham sobre esses recursos para construir e manter a infraestrutura correspondente.
+
+Essa separação determina quais objetos devemos administrar diretamente pelo GitOps.
+
+---
+
+## 3. Quais recursos devemos versionar no Git?
+
+Uma das principais decisões arquiteturais consiste em definir a responsabilidade sobre cada recurso.
+
+Em uma instalação HyperShift existem diversos objetos gerados automaticamente.
+
+Não devemos transformar indiscriminadamente todos eles em manifests administrados pelo Argo CD.
+
+### 3.1. Classificação dos recursos
+
+| Recurso | Administrar diretamente pelo GitOps? | Responsável principal |
+|---|---|---|
+| Namespace administrativo | Sim, conforme governança | Administrador da plataforma |
+| HostedCluster | Sim | Administrador da plataforma |
+| NodePool | Sim | Administrador da plataforma |
+| Referências a Secrets | Sim | Administrador da plataforma |
+| Credenciais reais | Somente com proteção apropriada | Gestão de Secrets |
+| HostedControlPlane | Não, normalmente | HyperShift Operator |
+| Deployments do control plane | Não | Control Plane Operator |
+| StatefulSets do etcd | Não | Operators do HCP |
+| VirtualMachines dos workers | Não | Controllers de infraestrutura |
+| VirtualMachineInstances | Não | KubeVirt |
+| Pods virt-launcher | Não | KubeVirt |
+| PVCs gerados pelos controllers | Não | Controllers correspondentes |
+| Kubeconfig administrativo gerado | Não | HyperShift |
+| Services gerados pelo HCP | Não | Operators do HCP |
+
+Essa tabela representa a divisão de responsabilidades recomendada para nosso projeto.
+
+### 3.2. Por que não versionar diretamente as VMs?
+
+Imagine que o NodePool declare três workers com 32 GiB de memória.
+
+```yaml
+spec:
+  replicas: 3
+  platform:
+    kubevirt:
+      compute:
+        memory: 32Gi
+```
+
+Agora imagine que outro repositório GitOps administre diretamente uma dessas VMs, configurando 64 GiB.
+
+Teríamos duas fontes de configuração potencialmente conflitantes.
+
+```mermaid
+flowchart TB
+    G1[GitOps do NodePool<br/>32 GiB]
+
+    NP[NodePool]
+
+    CTRL[Controllers de infraestrutura]
+
+    VM[VirtualMachine]
+
+    G2[GitOps direto da VM<br/>64 GiB]
+
+    G1 --> NP
+    NP --> CTRL
+    CTRL --> VM
+
+    G2 --> VM
+
+    style VM fill:#fff3cd,stroke:#d39e00,color:#000
+    style G2 fill:#f8d7da,stroke:#dc3545,color:#000
+```
+
+Isso pode produzir alterações revertidas, divergências recorrentes e comportamento imprevisível durante atualizações ou substituições de workers.
+
+> **Regra operacional**
+>
+> Administre o estado desejado no recurso que representa a intenção original.
+>
+> Para os workers do Hosted Cluster, esse recurso é o `NodePool`.
+
+---
+
+## 4. Conhecendo a API do HyperShift
+
+Todos os comandos desta etapa serão executados no Management Cluster.
+
+Carregar as variáveis da aula anterior:
+
+```bash
+source "$HOME/hcp-lab/clusters/hc-lab-01/environment.sh"
+```
+
+Confirmar:
+
+```bash
+oc whoami --show-server
+```
+
+Resultado esperado:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+### 4.1. Consultar os recursos disponíveis
+
+```bash
+oc api-resources \
+  --api-group=hypershift.openshift.io
+```
+
+Os principais recursos que nos interessam são:
+
+```text
+hostedclusters
+hostedcontrolplanes
+nodepools
+```
+
+A documentação do OpenShift 4.22 apresenta os manifests utilizando:
+
+```yaml
+apiVersion: hypershift.openshift.io/v1beta1
+```
+
+### 4.2. Confirmar as versões instaladas
+
+```bash
+oc get crd hostedclusters.hypershift.openshift.io \
+  -o json | jq '.spec.versions[] |
+  {
+    name,
+    served,
+    storage
+  }'
+```
+
+```bash
+oc get crd nodepools.hypershift.openshift.io \
+  -o json | jq '.spec.versions[] |
+  {
+    name,
+    served,
+    storage
+  }'
+```
+
+Essa verificação é especialmente importante após atualizações do MCE e do HyperShift.
+
+### 4.3. Consultar o schema instalado
+
+Uma das ferramentas mais úteis para administrar HyperShift declarativamente é o `oc explain`.
+
+```bash
+oc explain hostedcluster
+```
+
+```bash
+oc explain hostedcluster.spec
+```
+
+```bash
+oc explain nodepool.spec
+```
+
+Para consultar a estrutura completa:
+
+```bash
+oc explain hostedcluster.spec --recursive
+```
+
+```bash
+oc explain nodepool.spec --recursive
+```
+
+Para estudar uma configuração específica:
+
+```bash
+oc explain nodepool.spec.platform.kubevirt
+```
+
+```bash
+oc explain hostedcluster.spec.etcd
+```
+
+```bash
+oc explain hostedcluster.spec.services
+```
+
+Esses comandos permitem validar a estrutura exposta pela versão do Operator efetivamente instalada.
+
+São particularmente importantes quando a documentação apresenta exemplos reduzidos ou quando precisamos confirmar campos opcionais.
+
+---
+
+## 5. Gerando manifests com hcp --render
+
+O HyperShift permite gerar a representação YAML dos recursos antes de utilizá-los para provisionamento declarativo.
+
+Essa funcionalidade é especialmente interessante para ambientes GitOps.
+
+### 5.1. Diferença entre criação e renderização
+
+| Operação | Finalidade |
+|---|---|
+| `hcp create cluster kubevirt` | Solicitar a criação dos recursos |
+| `hcp create cluster kubevirt --render` | Gerar os manifests |
+| `hcp create cluster kubevirt --render --render-sensitive` | Gerar os manifests incluindo Secrets |
+| `oc apply` | Aplicar recursos declarativos |
+| Argo CD | Sincronizar recursos mantidos no Git |
+
+A documentação oficial do OpenShift 4.22 apresenta explicitamente uma observação importante.
+
+> **O parâmetro `--render` não renderiza os Secrets. Para incluir esses recursos, é necessário utilizar também `--render-sensitive`.**
+
+Essa distinção é fundamental para nossa estratégia de GitOps.
+
+### 5.2. Confirmar as opções disponíveis
+
+```bash
+hcp create cluster kubevirt --help \
+  | grep -A 2 -- '--render'
+```
+
+### 5.3. Preparar o diretório de trabalho
+
+```bash
+mkdir -p "$HC_DIR/manifests"
+```
+
+```bash
+chmod 700 "$HC_DIR/manifests"
+```
+
+```bash
+umask 077
+```
+
+Recuperar as variáveis adicionais utilizadas na Aula 05:
+
+```bash
+export HC_ROOT_VOLUME_SIZE="${HC_ROOT_DISK%Gi}"
+```
+
+```bash
+export HC_VM_NODE_SELECTOR="workload-profile=virtualization"
+```
+
+### 5.4. Renderizar os manifests
+
+Utilizando os parâmetros previamente confirmados na CLI:
+
+```bash
+hcp create cluster kubevirt \
+  --name "$HC_NAME" \
+  --namespace "$HC_NAMESPACE" \
+  --node-pool-replicas "$HC_REPLICAS" \
+  --pull-secret "$PULL_SECRET" \
+  --cores "$HC_CORES" \
+  --memory "$HC_MEMORY" \
+  --arch "$HC_ARCH" \
+  --release-image "$RELEASE_IMAGE" \
+  --etcd-storage-class "$HC_ETCD_STORAGE_CLASS" \
+  --root-volume-storage-class "$HC_VM_STORAGE_CLASS" \
+  --root-volume-size "$HC_ROOT_VOLUME_SIZE" \
+  --vm-node-selector "$HC_VM_NODE_SELECTOR" \
+  --render \
+  > "$HC_DIR/manifests/rendered.yaml"
+```
+
+Se a instalação da Aula 05 utilizou outros parâmetros, como a política de disponibilidade, mantenha os mesmos argumentos na renderização.
+
+O resultado será um arquivo YAML contendo os recursos renderizados pela CLI.
+
+### 5.5. Identificar os recursos gerados
+
+```bash
+grep '^kind:' "$HC_DIR/manifests/rendered.yaml"
+```
+
+Uma composição possível é:
+
+```text
+kind: Namespace
+kind: HostedCluster
+kind: NodePool
+```
+
+A composição efetiva deverá ser verificada no arquivo gerado.
+
+Antes de mover o conteúdo para o repositório, faça uma revisão de possíveis informações sensíveis.
+
+```bash
+grep -nE \
+  'kind: Secret|dockerconfigjson|privateKey|password|token' \
+  "$HC_DIR/manifests/rendered.yaml"
+```
+
+Essa busca é uma verificação preliminar e não substitui uma revisão do conteúdo.
+
+### 5.6. Renderização incluindo Secrets
+
+A documentação apresenta a utilização conjunta dos parâmetros:
+
+```bash
+--render \
+--render-sensitive
+```
+
+Esse procedimento é útil quando precisamos conhecer todos os recursos necessários ao provisionamento ou preparar operações de recuperação.
+
+Entretanto, o resultado pode incluir:
+
+- Pull Secret.
+- Material de autenticação.
+- Chaves de criptografia do etcd.
+- Outros Secrets relacionados ao cluster.
+
+**Não execute essa renderização diretamente em um diretório versionado pelo Git.**
+
+Se precisar utilizá-la, mantenha o resultado em uma área privada, com permissões restritas e fora do repositório.
+
+### 5.7. Renderizar novamente um cluster existente
+
+Se o `hc-lab-01` já foi criado na Aula 05, existe um cuidado adicional.
+
+Uma nova renderização pode produzir configurações ou identificadores diferentes dos existentes, incluindo valores gerados durante a criação.
+
+Para adotar um cluster existente no GitOps, utilizaremos como referência principal os recursos que estão efetivamente armazenados na API.
+
+A renderização é especialmente útil como ponto de partida para um novo cluster.
+
+---
+
+## 6. Estrutura geral do HostedCluster
+
+O recurso `HostedCluster` representa a configuração principal de um cluster hospedado.
+
+Sua estrutura conceitual é:
+
+```yaml
+apiVersion: hypershift.openshift.io/v1beta1
+kind: HostedCluster
+
+metadata:
+  name: hc-lab-01
+  namespace: tenant-hc-lab-01
+
+spec:
+  release: {}
+  platform: {}
+  pullSecret: {}
+  sshKey: {}
+  networking: {}
+  dns: {}
+  etcd: {}
+  services: []
+
+status: {}
+```
+
+Esse primeiro exemplo representa apenas a organização dos campos.
+
+Vamos analisar uma configuração mais próxima do nosso cenário.
+
+### 6.1. Exemplo de HostedCluster KubeVirt
+
+O YAML seguinte adapta a estrutura KubeVirt apresentada na documentação de recuperação do OpenShift 4.22.
+
+Os nomes, referências, CIDRs e tamanho do etcd são exemplos didáticos. O campo `infraID`, as referências aos Secrets e outros parâmetros devem ser preservados a partir da renderização ou do recurso real.
+
+**Este manifesto não deve ser aplicado diretamente.**
+
+```yaml
+apiVersion: hypershift.openshift.io/v1beta1
+kind: HostedCluster
+
+metadata:
+  name: hc-lab-01
+  namespace: tenant-hc-lab-01
+
+spec:
+  release:
+    image: quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+
+  platform:
+    type: KubeVirt
+    kubevirt:
+      baseDomainPassthrough: true
+
+  infraID: hc-lab-01-xxxxx
+
+  controllerAvailabilityPolicy: HighlyAvailable
+
+  infrastructureAvailabilityPolicy: HighlyAvailable
+
+  pullSecret:
+    name: hc-lab-01-pull-secret
+
+  dns:
+    baseDomain: ""
+
+  networking:
+    networkType: OVNKubernetes
+
+    clusterNetwork:
+      - cidr: 10.132.0.0/14
+
+    serviceNetwork:
+      - cidr: 172.31.0.0/16
+
+  etcd:
+    managementType: Managed
+
+    managed:
+      storage:
+        type: PersistentVolume
+
+        persistentVolume:
+          size: 8Gi
+          storageClassName: storage-etcd
+
+  services:
+    - service: APIServer
+      servicePublishingStrategy:
+        type: LoadBalancer
+
+    - service: Ignition
+      servicePublishingStrategy:
+        type: Route
+
+    - service: Konnectivity
+      servicePublishingStrategy:
+        type: Route
+
+    - service: OAuthServer
+      servicePublishingStrategy:
+        type: Route
+
+  olmCatalogPlacement: guest
+
+  fips: false
+```
+
+A documentação 4.22 utilizada como referência para essa estrutura apresenta uma Release Image 4.21.12 em seu exemplo. Aqui representamos a série 4.22 planejada para o laboratório, sem fixar um patch não validado.
+
+Vamos estudar os principais campos individualmente.
+
+---
+
+## 7. HostedCluster — Identidade e versão
+
+### 7.1. metadata.name
+
+```yaml
+metadata:
+  name: hc-lab-01
+```
+
+Identifica o Hosted Cluster.
+
+Esse nome participa da identificação de recursos relacionados ao provisionamento e da composição do domínio padrão de aplicações.
+
+No nosso cenário:
+
+```text
+hc-lab-01
+```
+
+Domínio esperado:
+
+```text
+apps.hc-lab-01.apps.mgmt-01.example.com
+```
+
+### 7.2. metadata.namespace
+
+```yaml
+metadata:
+  namespace: tenant-hc-lab-01
+```
+
+Define o namespace administrativo.
+
+Nele encontraremos os recursos principais associados à declaração do cluster.
+
+```text
+tenant-hc-lab-01
+├── HostedCluster
+├── NodePool
+├── Pull Secret
+├── Outros Secrets referenciados
+├── Kubeconfig administrativo gerado
+└── Credenciais administrativas geradas
+```
+
+A recomendação de separar Hosted Clusters em namespaces distintos facilita:
+
+- Administração.
+- Delegação de acesso.
+- Organização de recursos.
+- Backup e restore.
+- Isolamento da sincronização GitOps.
+
+### 7.3. spec.infraID
+
+```yaml
+spec:
+  infraID: hc-lab-01-xxxxx
+```
+
+A documentação apresenta um identificador de infraestrutura associado ao Hosted Cluster.
+
+Esse valor pode ser diferente do nome administrativo.
+
+Consultar o identificador real:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o jsonpath='{.spec.infraID}{"\n"}'
+```
+
+Ao importar um cluster existente para o GitOps, preserve o identificador encontrado.
+
+Não gere arbitrariamente um novo `infraID` para uma infraestrutura já provisionada.
+
+### 7.4. spec.release.image
+
+```yaml
+spec:
+  release:
+    image: quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+Define a Release Image desejada para o Hosted Cluster.
+
+Esse campo corresponde ao parâmetro:
+
+```bash
+--release-image "$RELEASE_IMAGE"
+```
+
+Consultar a configuração real:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o jsonpath='{.spec.release.image}{"\n"}'
+```
+
+Em uma arquitetura GitOps, uma alteração nesse campo pode iniciar uma operação de atualização do Hosted Cluster.
+
+Portanto, uma mudança aparentemente simples no Git pode representar uma alteração de versão do OpenShift.
+
+> **Cuidado em produção**
+>
+> Alterações de Release Image devem possuir revisão, janela de manutenção e estratégia de acompanhamento apropriadas. O processo completo será estudado na Fase 7.
+
+---
+
+## 8. HostedCluster — Plataforma KubeVirt e DNS
+
+### 8.1. spec.platform
+
+```yaml
+spec:
+  platform:
+    type: KubeVirt
+```
+
+Define a plataforma de infraestrutura utilizada pelo Hosted Cluster.
+
+No nosso caso, a infraestrutura dos workers será fornecida pelo OpenShift Virtualization.
+
+Compare com as demais possibilidades arquiteturais.
+
+| Plataforma | Infraestrutura dos workers |
+|---|---|
+| KubeVirt | Máquinas virtuais do OpenShift Virtualization |
+| Agent | Hosts provisionados pelo fluxo baseado em agentes |
+| AWS | Infraestrutura AWS |
+
+Uma consideração importante para nosso ambiente é que o Management Cluster foi instalado em Bare Metal, mas a plataforma dos Hosted Clusters será `KubeVirt`.
+
+Essa classificação está relacionada à infraestrutura dos workers hospedados.
+
+### 8.2. baseDomainPassthrough
+
+```yaml
+spec:
+  platform:
+    kubevirt:
+      baseDomainPassthrough: true
+```
+
+Essa configuração aparece no exemplo oficial de HostedCluster KubeVirt associado ao comportamento padrão de domínio.
+
+Em conjunto com:
+
+```yaml
+dns:
+  baseDomain: ""
+```
+
+temos a configuração de referência que aproveita a infraestrutura de DNS do Management Cluster.
+
+```mermaid
+flowchart TB
+    DNS[DNS corporativo]
+
+    MGMT[apps.mgmt-01.example.com]
+
+    HC1[apps.hc-lab-01.apps.mgmt-01.example.com]
+
+    HC2[apps.hc-dev-01.apps.mgmt-01.example.com]
+
+    APP[financeiro.apps.hc-lab-01.apps.mgmt-01.example.com]
+
+    DNS --> MGMT
+    MGMT --> HC1
+    MGMT --> HC2
+    HC1 --> APP
+```
+
+Como estudamos na Aula 03, esse modelo depende da admissão de Wildcard Routes.
+
+Consultar o comportamento configurado:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '{
+    platform: .spec.platform,
+    dns: .spec.dns
+  }'
+```
+
+Quando estudarmos domínios personalizados, precisaremos analisar também os recursos de exposição e o DNS externo.
+
+---
+
+## 9. HostedCluster — Políticas de disponibilidade
+
+O exemplo oficial apresenta duas propriedades distintas.
+
+```yaml
+controllerAvailabilityPolicy: HighlyAvailable
+
+infrastructureAvailabilityPolicy: HighlyAvailable
+```
+
+É importante compreender que existem diferentes categorias de componentes na arquitetura.
+
+### 9.1. controllerAvailabilityPolicy
+
+```yaml
+spec:
+  controllerAvailabilityPolicy: HighlyAvailable
+```
+
+Representa a política de disponibilidade dos componentes de control plane aos quais ela se aplica.
+
+Os objetivos operacionais incluem:
+
+- Redundância.
+- Continuidade durante falhas.
+- Manutenção dos servidores físicos.
+- Redução do impacto de indisponibilidade de componentes.
+
+### 9.2. infrastructureAvailabilityPolicy
+
+```yaml
+spec:
+  infrastructureAvailabilityPolicy: HighlyAvailable
+```
+
+Representa a política de disponibilidade dos componentes de infraestrutura correspondentes.
+
+Não devemos presumir que as duas propriedades controlam exatamente os mesmos workloads.
+
+Consultar o schema instalado:
+
+```bash
+oc explain hostedcluster.spec.controllerAvailabilityPolicy
+```
+
+```bash
+oc explain hostedcluster.spec.infrastructureAvailabilityPolicy
+```
+
+A relação completa de componentes afetados por cada política não foi detalhada nos trechos oficiais recuperados. Portanto, não estabeleceremos uma quantidade fixa de réplicas para todos os componentes com base apenas nesses campos.
+
+### 9.3. Verificar a disponibilidade real
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '{
+    controllerAvailabilityPolicy:
+      .spec.controllerAvailabilityPolicy,
+    infrastructureAvailabilityPolicy:
+      .spec.infrastructureAvailabilityPolicy
+  }'
+```
+
+Consultar os componentes efetivamente provisionados:
+
+```bash
+oc get deployments,statefulsets \
+  -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc get pods \
+  -n "$HCP_NAMESPACE" \
+  -o wide
+```
+
+De maneira especial, precisamos analisar a distribuição física das réplicas.
+
+Uma configuração declarada como `HighlyAvailable` ainda precisa ser sustentada por:
+
+- Servidores físicos independentes.
+- Capacidade disponível.
+- Storage apropriado.
+- Distribuição entre domínios de falha.
+- Infraestrutura de rede redundante.
+
+### 9.4. Relação com o NodePool
+
+```mermaid
+flowchart TB
+    HC[HostedCluster]
+
+    POL[Políticas de disponibilidade]
+
+    CP[Componentes do Control Plane]
+
+    NP[NodePool]
+
+    REP[replicas: 3]
+
+    VM1[Worker 01]
+    VM2[Worker 02]
+    VM3[Worker 03]
+
+    HC --> POL
+    POL --> CP
+
+    NP --> REP
+    REP --> VM1
+    REP --> VM2
+    REP --> VM3
+
+    NP -. Associado ao .-> HC
+```
+
+A quantidade de workers virtuais é independente da política de disponibilidade do control plane.
+
+---
+
+## 10. HostedCluster — Configuração do etcd
+
+O etcd representa uma das principais dependências de persistência do Hosted Control Plane.
+
+### 10.1. Estrutura YAML
+
+```yaml
+spec:
+  etcd:
+    managementType: Managed
+
+    managed:
+      storage:
+        type: PersistentVolume
+
+        persistentVolume:
+          size: 8Gi
+          storageClassName: storage-etcd
+```
+
+### 10.2. managementType
+
+```yaml
+managementType: Managed
+```
+
+Representa a configuração de gerenciamento do etcd pelo fluxo do Hosted Control Plane.
+
+Neste modelo, os controllers responsáveis pelo HCP administram os recursos necessários à execução do etcd.
+
+### 10.3. storage.type
+
+```yaml
+storage:
+  type: PersistentVolume
+```
+
+Determina a utilização de armazenamento persistente.
+
+A persistência do estado do cluster deve sobreviver à recriação dos pods correspondentes, respeitando as características do storage utilizado.
+
+### 10.4. persistentVolume.storageClassName
+
+```yaml
+storageClassName: storage-etcd
+```
+
+Seleciona a StorageClass do Management Cluster responsável pelo provisionamento dos volumes.
+
+Corresponde ao parâmetro:
+
+```bash
+--etcd-storage-class storage-etcd
+```
+
+### 10.5. persistentVolume.size
+
+```yaml
+size: 8Gi
+```
+
+Define o tamanho do volume persistente solicitado.
+
+O valor de 8 GiB aparece no exemplo oficial consultado.
+
+Ele não representa uma recomendação universal de dimensionamento para ambientes de produção.
+
+O dimensionamento deve considerar o perfil de utilização e os requisitos específicos do ambiente.
+
+### 10.6. Relacionamento entre o HostedCluster e os PVCs
+
+```mermaid
+flowchart TB
+    HC[HostedCluster]
+
+    ETCD[Configuração managed etcd]
+
+    CPO[Control Plane Operator]
+
+    ETCD1[etcd-0]
+    ETCD2[etcd-1]
+    ETCD3[etcd-2]
+
+    PVC1[PVC 01]
+    PVC2[PVC 02]
+    PVC3[PVC 03]
+
+    SC[StorageClass storage-etcd]
+
+    HC --> ETCD
+    ETCD --> CPO
+
+    CPO --> ETCD1
+    CPO --> ETCD2
+    CPO --> ETCD3
+
+    ETCD1 --> PVC1
+    ETCD2 --> PVC2
+    ETCD3 --> PVC3
+
+    PVC1 --> SC
+    PVC2 --> SC
+    PVC3 --> SC
+```
+
+O diagrama representa um exemplo de implantação redundante.
+
+Consultar a configuração real:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.spec.etcd'
+```
+
+Consultar os PVCs:
+
+```bash
+oc get pvc \
+  -n "$HCP_NAMESPACE" \
+  -o custom-columns='NAME:.metadata.name,CLASS:.spec.storageClassName,SIZE:.spec.resources.requests.storage,STATUS:.status.phase'
+```
+
+> **Cuidado em produção**
+>
+> Nunca trate uma mudança na StorageClass do etcd como uma atualização YAML comum.
+>
+> A existência de um campo declarativo não garante que sua alteração seja suportada depois do provisionamento ou que os dados sejam migrados automaticamente.
+
+---
+
+## 11. HostedCluster — Networking
+
+O Hosted Cluster possui configurações próprias de rede.
+
+Exemplo:
+
+```yaml
+spec:
+  networking:
+    networkType: OVNKubernetes
+
+    clusterNetwork:
+      - cidr: 10.132.0.0/14
+
+    serviceNetwork:
+      - cidr: 172.31.0.0/16
+```
+
+### 11.1. Independência das redes
+
+No nosso cenário, teremos duas camadas de OpenShift utilizando suas próprias redes.
+
+| Rede | Management Cluster | Hosted Cluster de exemplo |
+|---|---|---|
+| Pod Network | `10.128.0.0/14` | `10.132.0.0/14` |
+| Service Network | `172.30.0.0/16` | `172.31.0.0/16` |
+| CNI | OVN-Kubernetes | OVN-Kubernetes |
+| Infraestrutura dos nodes | Servidores físicos | VMs KubeVirt |
+
+As redes do Hosted Cluster apresentadas na tabela foram extraídas de um exemplo documental. Consulte os valores reais do ambiente antes de adotá-las.
+
+### 11.2. Duas camadas de networking
+
+```mermaid
+flowchart TB
+    subgraph MGMT[Management Cluster]
+        OVN1[OVN-Kubernetes Management]
+
+        PODNET1[Pod Network Management<br/>10.128.0.0/14]
+
+        VL[virt-launcher]
+
+        subgraph VM[Worker KubeVirt]
+            RHCOS[RHCOS]
+
+            OVN2[OVN-Kubernetes Hosted Cluster]
+
+            PODNET2[Pod Network Hosted<br/>10.132.0.0/14]
+
+            APP[Pod de aplicação]
+
+            RHCOS --> OVN2
+            OVN2 --> PODNET2
+            PODNET2 --> APP
+        end
+
+        OVN1 --> PODNET1
+        PODNET1 --> VL
+        VL --> VM
+    end
+```
+
+Essa sobreposição de camadas explica a importância dos estudos de MTU e conectividade que realizamos nas fases anteriores.
+
+### 11.3. Consultar a configuração real
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.spec.networking'
+```
+
+No Hosted Cluster:
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get network.config.openshift.io cluster \
+  -o yaml
+```
+
+Durante o planejamento de múltiplos clusters, registre os CIDRs utilizados e analise possíveis sobreposições com:
+
+- Redes físicas.
+- Redes corporativas.
+- Redes de VPN.
+- Redes de serviços.
+- Redes internas do OVN-Kubernetes.
+- Redes que precisarão se comunicar diretamente.
+
+Na Fase 5, aprofundaremos esse planejamento.
+
+---
+
+## 12. HostedCluster — Publicação dos serviços
+
+Um dos campos mais importantes para troubleshooting de comunicação é:
+
+```yaml
+spec:
+  services:
+```
+
+O exemplo oficial de HostedCluster KubeVirt apresenta a seguinte combinação:
+
+```yaml
+services:
+  - service: APIServer
+    servicePublishingStrategy:
+      type: LoadBalancer
+
+  - service: Ignition
+    servicePublishingStrategy:
+      type: Route
+
+  - service: Konnectivity
+    servicePublishingStrategy:
+      type: Route
+
+  - service: OAuthServer
+    servicePublishingStrategy:
+      type: Route
+```
+
+Essa configuração representa uma combinação documentada. A estratégia efetivamente utilizada pelo `hc-lab-01` deverá ser consultada.
+
+### 12.1. APIServer
+
+```yaml
+- service: APIServer
+  servicePublishingStrategy:
+    type: LoadBalancer
+```
+
+Solicita a publicação da API por meio de um LoadBalancer.
+
+Na infraestrutura preparada anteriormente, o MetalLB poderá fornecer o endereço externo necessário.
+
+### 12.2. Ignition
+
+```yaml
+- service: Ignition
+  servicePublishingStrategy:
+    type: Route
+```
+
+Representa a publicação do serviço utilizado no processo de inicialização dos workers.
+
+Uma falha nesse endpoint pode impedir a conclusão do bootstrap das máquinas virtuais.
+
+### 12.3. Konnectivity
+
+```yaml
+- service: Konnectivity
+  servicePublishingStrategy:
+    type: Route
+```
+
+Define a estratégia de publicação do componente relacionado à comunicação entre o control plane e a infraestrutura dos workers.
+
+### 12.4. OAuthServer
+
+```yaml
+- service: OAuthServer
+  servicePublishingStrategy:
+    type: Route
+```
+
+Define a publicação do serviço de autenticação do Hosted Cluster.
+
+### 12.5. Representação arquitetural
+
+```mermaid
+flowchart TB
+    ADMIN[Administradores]
+
+    WORKERS[Workers KubeVirt]
+
+    subgraph MGMT[Management Cluster]
+        MLB[MetalLB]
+
+        ROUTER[Ingress Controller Management]
+
+        subgraph HCP[Hosted Control Plane]
+            API[kube-apiserver]
+
+            IGN[Ignition Server]
+
+            KON[Konnectivity]
+
+            OAUTH[OAuth Server]
+        end
+
+        MLB --> API
+
+        ROUTER --> IGN
+        ROUTER --> KON
+        ROUTER --> OAUTH
+    end
+
+    ADMIN --> MLB
+    ADMIN --> ROUTER
+
+    WORKERS --> MLB
+    WORKERS --> ROUTER
+```
+
+O diagrama simplifica os caminhos de publicação. O tráfego efetivo de cada componente será detalhado na Fase 5.
+
+### 12.6. Consultar os serviços configurados
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq -r '
+    .spec.services[] |
+    [
+      .service,
+      .servicePublishingStrategy.type
+    ] | @tsv
+  '
+```
+
+Resultado ilustrativo:
+
+```text
+APIServer       LoadBalancer
+Ignition        Route
+Konnectivity    Route
+OAuthServer     Route
+```
+
+Comparar com os objetos existentes:
+
+```bash
+oc get services -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc get routes -n "$HCP_NAMESPACE"
+```
+
+Essa comparação permite identificar a diferença entre a configuração solicitada e os recursos efetivamente produzidos.
+
+---
+
+## 13. HostedCluster — Secrets e credenciais
+
+O HostedCluster utiliza referências a Secrets para acessar informações sensíveis.
+
+### 13.1. Pull Secret
+
+```yaml
+spec:
+  pullSecret:
+    name: hc-lab-01-pull-secret
+```
+
+O valor de `name` identifica o Secret correspondente no namespace administrativo.
+
+Consultar a referência real:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o jsonpath='{.spec.pullSecret.name}{"\n"}'
+```
+
+Podemos armazenar o resultado:
+
+```bash
+export HC_PULL_SECRET_NAME=$(
+  oc get hostedcluster "$HC_NAME" \
+    -n "$HC_NAMESPACE" \
+    -o jsonpath='{.spec.pullSecret.name}'
+)
+```
+
+Verificar apenas as chaves existentes:
+
+```bash
+oc get secret "$HC_PULL_SECRET_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.data | keys'
+```
+
+Esperamos identificar:
+
+```json
+[
+  ".dockerconfigjson"
+]
+```
+
+### 13.2. Chave SSH
+
+Quando configurada, a referência pode ser representada por:
+
+```yaml
+spec:
+  sshKey:
+    name: hc-lab-01-ssh
+```
+
+A documentação apresenta exemplos de Secret contendo a chave pública em:
+
+```text
+id_rsa.pub
+```
+
+Consulte a configuração efetivamente gerada para seu Hosted Cluster.
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.spec.sshKey'
+```
+
+Não adicione uma referência inexistente nem armazene uma chave privada nesse recurso.
+
+### 13.3. Criptografia dos Secrets do etcd
+
+A documentação de recuperação de Hosted Clusters apresenta também a seguinte estrutura:
+
+```yaml
+spec:
+  secretEncryption:
+    type: aescbc
+
+    aescbc:
+      activeKey:
+        name: hc-lab-01-etcd-encryption-key
+```
+
+Nesse exemplo, o HostedCluster referencia um Secret que contém a chave utilizada na criptografia dos dados correspondentes.
+
+Consultar a configuração real:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.spec.secretEncryption'
+```
+
+> **Atenção especial**
+>
+> A documentação de recuperação informa que a restauração de um snapshot do etcd precisa considerar a chave de criptografia original.
+>
+> Portanto, um repositório Git contendo apenas o HostedCluster e o NodePool não representa um backup completo do ambiente.
+
+Não substitua nem regenere uma chave existente durante a adoção do GitOps.
+
+### 13.4. Secrets de entrada e Secrets de saída
+
+| Categoria | Exemplos | Tratamento |
+|---|---|---|
+| Entrada | Pull Secret | Gestão segura de credenciais |
+| Entrada | Chave SSH pública | Conforme configuração |
+| Entrada | Chave de criptografia | Proteção e recuperação controlada |
+| Saída | Kubeconfig administrativo | Gerado pelos controllers |
+| Saída | Credencial kubeadmin | Gerada pelos controllers |
+| Internos | Certificados e credenciais dos componentes | Gerenciados pelos Operators |
+
+### 13.5. Estratégia para GitOps
+
+```mermaid
+flowchart TB
+    GIT[Git]
+
+    HC[HostedCluster YAML]
+
+    NP[NodePool YAML]
+
+    VAULT[Gestão segura de credenciais]
+
+    SECRET[Secrets no namespace administrativo]
+
+    ARGO[Argo CD]
+
+    API[Management Cluster API]
+
+    GIT --> HC
+    GIT --> NP
+
+    HC --> ARGO
+    NP --> ARGO
+
+    VAULT --> SECRET
+
+    ARGO --> API
+    SECRET --> API
+
+    HC -. Referencia .-> SECRET
+```
+
+Para nosso laboratório, manteremos os Secrets sensíveis fora do repositório.
+
+Eles deverão existir no Management Cluster antes da sincronização dos recursos que os referenciam.
+
+Em produção, a integração com uma solução corporativa de gerenciamento de Secrets deverá seguir o mecanismo homologado pela organização.
+
+---
+
+## 14. HostedCluster — Capabilities e OLM
+
+O OpenShift permite controlar determinadas capacidades opcionais durante a criação do Hosted Cluster.
+
+A CLI disponibiliza os parâmetros:
+
+```bash
+--disable-cluster-capabilities
+```
+
+```bash
+--enable-cluster-capabilities
+```
+
+A configuração correspondente é representada pelo campo:
+
+```yaml
+spec:
+  capabilities: {}
+```
+
+A documentação 4.22 destaca uma restrição importante.
+
+> **As capacidades do Hosted Cluster são imutáveis após sua criação.**
+
+Portanto, não devemos presumir que uma alteração posterior no Git permitirá desabilitar livremente uma capacidade já configurada.
+
+Para nosso primeiro Hosted Cluster, manteremos as capacidades padrão.
+
+O exemplo oficial também apresenta:
+
+```yaml
+olmCatalogPlacement: guest
+```
+
+Esse campo está relacionado ao posicionamento dos catálogos do OLM.
+
+Como nosso objetivo atual é o provisionamento básico e o gerenciamento dos recursos principais, preservaremos o valor gerado pela plataforma.
+
+---
+
+## 15. Estrutura completa do NodePool
+
+Enquanto o HostedCluster representa a configuração principal do cluster, o NodePool define o conjunto de workers.
+
+### 15.1. Manifesto de referência
+
+A documentação 4.22 apresenta exemplos KubeVirt com a seguinte estrutura de NodePool.
+
+Abaixo, adaptamos CPU, memória, quantidade de workers e tamanho do volume ao nosso laboratório.
+
+```yaml
+apiVersion: hypershift.openshift.io/v1beta1
+kind: NodePool
+
+metadata:
+  name: hc-lab-01
+  namespace: tenant-hc-lab-01
+
+spec:
+  clusterName: hc-lab-01
+
+  replicas: 3
+
+  arch: amd64
+
+  release:
+    image: quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+
+  management:
+    autoRepair: false
+    upgradeType: Replace
+
+  nodeDrainTimeout: 0s
+
+  nodeVolumeDetachTimeout: 0s
+
+  platform:
+    type: KubeVirt
+
+    kubevirt:
+      attachDefaultNetwork: true
+
+      compute:
+        cores: 8
+        memory: 32Gi
+
+      rootVolume:
+        type: Persistent
+
+        persistent:
+          size: 120Gi
+```
+
+O YAML demonstra a estrutura principal documentada.
+
+O nome real do NodePool, os campos de StorageClass, scheduling e demais propriedades geradas pela CLI devem ser obtidos do recurso existente ou da renderização antes de qualquer aplicação.
+
+---
+
+## 16. NodePool — Identidade, associação e réplicas
+
+### 16.1. metadata.name
+
+```yaml
+metadata:
+  name: hc-lab-01
+```
+
+Define o nome do NodePool.
+
+Um Hosted Cluster pode possuir vários NodePools, portanto o nome do NodePool não precisa necessariamente coincidir com o nome do cluster.
+
+Exemplo futuro:
+
+```text
+hc-prod-01
+├── workers-general
+├── workers-memory
+└── workers-infra
+```
+
+### 16.2. spec.clusterName
+
+```yaml
+spec:
+  clusterName: hc-lab-01
+```
+
+Define o Hosted Cluster ao qual o NodePool está associado.
+
+Esse campo estabelece a relação administrativa entre os dois recursos.
+
+```mermaid
+flowchart TB
+    HC[HostedCluster hc-prod-01]
+
+    NP1[NodePool general]
+
+    NP2[NodePool memory]
+
+    NP3[NodePool infra]
+
+    VM1[Workers general]
+    VM2[Workers memory]
+    VM3[Workers infra]
+
+    NP1 -. clusterName .-> HC
+    NP2 -. clusterName .-> HC
+    NP3 -. clusterName .-> HC
+
+    NP1 --> VM1
+    NP2 --> VM2
+    NP3 --> VM3
+```
+
+### 16.3. spec.replicas
+
+```yaml
+spec:
+  replicas: 3
+```
+
+Define a quantidade desejada de workers.
+
+Corresponde ao argumento:
+
+```bash
+--node-pool-replicas 3
+```
+
+Uma alteração declarativa de:
+
+```yaml
+replicas: 3
+```
+
+para:
+
+```yaml
+replicas: 4
+```
+
+representa uma solicitação de expansão do NodePool.
+
+Essa alteração deverá ser reconciliada pelos controllers responsáveis pelo provisionamento.
+
+### 16.4. Estado desejado e estado observado
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '{
+    desired: .spec.replicas,
+    observed: .status.replicas
+  }'
+```
+
+Exemplo durante uma expansão:
+
+```json
+{
+  "desired": 4,
+  "observed": 3
+}
+```
+
+Isso indica uma diferença entre a configuração desejada e a quantidade reportada.
+
+A interpretação completa exige verificar também as condições e os nodes registrados.
+
+---
+
+## 17. NodePool — CPU, memória e arquitetura
+
+### 17.1. Arquitetura
+
+```yaml
+spec:
+  arch: amd64
+```
+
+Determina a arquitetura dos workers pertencentes ao NodePool.
+
+### 17.2. Recursos computacionais
+
+```yaml
+platform:
+  type: KubeVirt
+
+  kubevirt:
+    compute:
+      cores: 8
+      memory: 32Gi
+```
+
+Esses campos representam as características desejadas das VMs.
+
+| Campo | Parâmetro da CLI | Valor |
+|---|---|---|
+| `compute.cores` | `--cores` | 8 |
+| `compute.memory` | `--memory` | 32Gi |
+| `arch` | `--arch` | amd64 |
+
+Consultar a configuração real:
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.spec.platform.kubevirt.compute'
+```
+
+### 17.3. Impacto operacional de uma alteração
+
+Imagine a seguinte mudança:
+
+```diff
+ compute:
+-  cores: 8
+-  memory: 32Gi
++  cores: 12
++  memory: 48Gi
+```
+
+Para três workers, o impacto nominal será:
+
+| Recurso | Antes | Depois | Aumento |
+|---|---:|---:|---:|
+| vCPU | 24 | 36 | 12 |
+| Memória | 96 GiB | 144 GiB | 48 GiB |
+
+Antes de sincronizar essa mudança, precisamos avaliar:
+
+- Capacidade física.
+- Overhead das VMs.
+- Estratégia de atualização do NodePool.
+- Possibilidade de substituição dos workers.
+- Capacidade temporária durante a reconciliação.
+- Impacto sobre os workloads internos.
+
+Não devemos presumir que alterar CPU ou memória no NodePool resultará em uma operação de hotplug sem interrupção.
+
+---
+
+## 18. NodePool — Disco e StorageClass
+
+### 18.1. Estrutura do volume raiz
+
+```yaml
+platform:
+  kubevirt:
+    rootVolume:
+      type: Persistent
+
+      persistent:
+        size: 120Gi
+```
+
+Essa configuração representa um disco persistente de sistema operacional para cada worker.
+
+### 18.2. Diferença entre CLI e YAML
+
+Na Aula 05 utilizamos o argumento numérico da CLI:
+
+```bash
+--root-volume-size 120
+```
+
+No exemplo de manifesto oficial, a capacidade aparece como uma quantidade Kubernetes.
+
+```yaml
+size: 120Gi
+```
+
+Essa diferença demonstra por que é importante analisar a representação gerada pela CLI antes de construir manualmente os manifests.
+
+### 18.3. Identificar a StorageClass efetivamente configurada
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.spec.platform.kubevirt.rootVolume'
+```
+
+Consultar o schema:
+
+```bash
+oc explain \
+  nodepool.spec.platform.kubevirt.rootVolume.persistent
+```
+
+A documentação confirma o parâmetro CLI:
+
+```bash
+--root-volume-storage-class storage-virt
+```
+
+Entretanto, o exemplo de NodePool recuperado não apresenta explicitamente a propriedade YAML correspondente à StorageClass.
+
+Por isso, devemos preservar a propriedade efetivamente gerada pela CLI em nosso ambiente, evitando reconstruir o campo por suposição.
+
+### 18.4. Validar o resultado nos PVCs
+
+```bash
+oc get pvc \
+  -n "$HCP_NAMESPACE" \
+  -o custom-columns='NAME:.metadata.name,CLASS:.spec.storageClassName,SIZE:.spec.resources.requests.storage,STATUS:.status.phase'
+```
+
+A configuração desejada é que os discos dos workers sejam provisionados na classe `storage-virt`.
+
+---
+
+## 19. NodePool — Networking e scheduling
+
+### 19.1. Rede padrão
+
+```yaml
+platform:
+  kubevirt:
+    attachDefaultNetwork: true
+```
+
+Representa a conexão das VMs à rede padrão.
+
+Essa é a configuração que utilizaremos inicialmente.
+
+As configurações de redes adicionais serão aprofundadas na Aula 08.
+
+### 19.2. Multiqueue
+
+Os exemplos oficiais de NodePool KubeVirt incluem:
+
+```yaml
+networkInterfaceMultiqueue: Enable
+```
+
+Entretanto, existe uma consideração importante para nosso laboratório.
+
+Na Fase 2, trabalhamos com um exemplo de MTU 1500.
+
+A documentação de pré-requisitos do HCP sobre OpenShift Virtualization 4.22 recomenda MTU de 9000 ou superior para melhor desempenho e orienta habilitar multiqueue somente quando o MTU for de pelo menos 9000.
+
+Portanto, não devemos copiar automaticamente esse campo de um exemplo documental.
+
+Consulte:
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq \
+  '.spec.platform.kubevirt.networkInterfaceMultiqueue'
+```
+
+> **Atenção**
+>
+> Esse é um ponto que precisa ser revisado no planejamento do nosso ambiente físico. A documentação também alerta para restrições de alteração de MTU após a instalação.
+
+### 19.3. Scheduling das VMs
+
+Na aula anterior, utilizamos:
+
+```bash
+--vm-node-selector workload-profile=virtualization
+```
+
+A documentação confirma que essa opção permite restringir as VMs a determinados servidores físicos.
+
+Para identificar sua representação declarativa:
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.spec.platform.kubevirt'
+```
+
+Consultar os campos disponíveis:
+
+```bash
+oc explain nodepool.spec.platform.kubevirt --recursive
+```
+
+A propriedade YAML específica do seletor não apareceu nos exemplos recuperados. Utilize o conteúdo renderizado pela versão instalada.
+
+### 19.4. Três níveis de scheduling
+
+É importante separar três decisões independentes.
+
+| Scheduling | Configuração principal | Destino |
+|---|---|---|
+| Control plane hospedado | Configuração do HCP | Nodes físicos do Management |
+| Workers KubeVirt | NodePool e virtualização | Nodes físicos do Management |
+| Aplicações | Recursos do Hosted Cluster | Workers virtuais |
+
+Essa distinção evita configurar afinidade ou seletores na camada errada.
+
+---
+
+## 20. NodePool — Estratégia de atualização e recuperação
+
+O exemplo oficial apresenta:
+
+```yaml
+management:
+  autoRepair: false
+  upgradeType: Replace
+```
+
+### 20.1. upgradeType
+
+```yaml
+upgradeType: Replace
+```
+
+Representa uma estratégia de atualização baseada em substituição dos workers.
+
+Em uma arquitetura com VMs, isso exige considerar a capacidade necessária para executar o ciclo de substituição.
+
+```mermaid
+flowchart LR
+    OLD[Worker existente]
+
+    NEW[Novo worker]
+
+    READY[Novo worker disponível]
+
+    REMOVE[Remoção do worker anterior]
+
+    OLD --> NEW
+    NEW --> READY
+    READY --> REMOVE
+```
+
+O diagrama representa a intenção de uma substituição com capacidade adicional. A ordem e a simultaneidade reais dependem da estratégia configurada e das condições do ambiente.
+
+A documentação também apresenta `InPlace` em exemplos de outras plataformas.
+
+Isso não significa que possamos selecionar indiscriminadamente qualquer estratégia para KubeVirt.
+
+Estudaremos as opções suportadas durante a Fase 7.
+
+### 20.2. autoRepair
+
+```yaml
+autoRepair: false
+```
+
+Representa a configuração de recuperação automática do NodePool.
+
+O exemplo oficial apresenta o valor `false`.
+
+Esse valor não deve ser interpretado como recomendação universal de produção.
+
+Antes de habilitar mecanismos automáticos de recuperação, precisamos avaliar:
+
+- Como uma falha será detectada.
+- Qual recurso será substituído.
+- Se existe capacidade física para recuperação.
+- Possíveis impactos de falhas generalizadas.
+- Interação com Live Migration.
+- Comportamento durante manutenção dos hosts.
+
+A semântica detalhada dos critérios e tempos de recuperação não foi confirmada nos trechos específicos de KubeVirt consultados.
+
+### 20.3. Timeouts
+
+Os manifests oficiais apresentam:
+
+```yaml
+nodeDrainTimeout: 0s
+nodeVolumeDetachTimeout: 0s
+```
+
+Esses parâmetros estão relacionados às etapas de drenagem e desligamento dos recursos durante operações de ciclo de vida dos nodes.
+
+Consulte as descrições instaladas:
+
+```bash
+oc explain nodepool.spec.nodeDrainTimeout
+```
+
+```bash
+oc explain nodepool.spec.nodeVolumeDetachTimeout
+```
+
+Não interprete automaticamente `0s` como timeout imediato ou espera infinita sem confirmar a semântica específica da API.
+
+Para o primeiro laboratório, preservaremos os valores gerados pelo HyperShift.
+
+---
+
+## 21. Release Image do HostedCluster e do NodePool
+
+Esse assunto é particularmente importante para ambientes com múltiplos NodePools.
+
+### 21.1. Release do control plane
+
+```yaml
+kind: HostedCluster
+
+spec:
+  release:
+    image: quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+### 21.2. Release dos workers
+
+```yaml
+kind: NodePool
+
+spec:
+  release:
+    image: quay.io/openshift-release-dev/ocp-release:4.22.<patch>-multi
+```
+
+Os dois recursos possuem seu próprio campo de versão.
+
+Isso permite administrar separadamente os ciclos de atualização do control plane e dos workers.
+
+```mermaid
+flowchart TB
+    HC[HostedCluster<br/>Release do Control Plane]
+
+    NP1[NodePool general<br/>Release dos workers]
+    NP2[NodePool memory<br/>Release dos workers]
+    NP3[NodePool infra<br/>Release dos workers]
+
+    HC --> NP1
+    HC --> NP2
+    HC --> NP3
+```
+
+### 21.3. Restrição de versionamento
+
+A documentação 4.22 estabelece explicitamente que:
+
+> **A versão do NodePool não pode ultrapassar a versão do Hosted Control Plane.**
+
+Isso possui uma consequência direta para GitOps.
+
+Não devemos elaborar uma automação que atualize os manifests dos NodePools para uma versão superior antes de assegurar que o control plane esteja na versão apropriada.
+
+### 21.4. Consultar as releases
+
+HostedCluster:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o jsonpath='{.spec.release.image}{"\n"}'
+```
+
+NodePools:
+
+```bash
+oc get nodepool \
+  -n "$HC_NAMESPACE" \
+  -o custom-columns='NAME:.metadata.name,IMAGE:.spec.release.image'
+```
+
+Essa separação será fundamental para a estratégia de upgrades declarativos da Fase 7.
+
+---
+
+## 22. Mapeamento dos parâmetros da CLI para YAML
+
+A tabela abaixo resume o relacionamento estudado.
+
+| Parâmetro da CLI | Recurso | Campo YAML |
+|---|---|---|
+| `--name` | HostedCluster | `metadata.name` |
+| `--namespace` | Ambos | `metadata.namespace` |
+| `--release-image` | Ambos | `spec.release.image` |
+| `--pull-secret` | HostedCluster | `spec.pullSecret.name` e Secret correspondente |
+| `--node-pool-replicas` | NodePool | `spec.replicas` |
+| `--cores` | NodePool | `spec.platform.kubevirt.compute.cores` |
+| `--memory` | NodePool | `spec.platform.kubevirt.compute.memory` |
+| `--arch` | NodePool | `spec.arch` |
+| `--etcd-storage-class` | HostedCluster | `spec.etcd.managed.storage.persistentVolume.storageClassName` |
+| `--root-volume-size` | NodePool | `spec.platform.kubevirt.rootVolume.persistent.size` |
+| `--root-volume-storage-class` | NodePool | Confirmar no YAML renderizado |
+| `--vm-node-selector` | NodePool | Confirmar no YAML renderizado |
+| `--attach-default-network` | NodePool | `spec.platform.kubevirt.attachDefaultNetwork` |
+| `--base-domain` | HostedCluster | Configuração de DNS e plataforma correspondente |
+| `--control-plane-availability-policy` | HostedCluster | `spec.controllerAvailabilityPolicy`, quando suportado |
+| `--ssh-key` | HostedCluster | Referência em `spec.sshKey`, quando configurada |
+
+Essa tabela deve servir como referência durante a construção dos primeiros manifests declarativos.
+
+---
+
+## 23. Diferença entre spec e status no HyperShift
+
+Embora você já domine esse conceito no Kubernetes, sua aplicação no HyperShift merece atenção especial.
+
+### 23.1. Exemplo de NodePool
+
+```yaml
+spec:
+  replicas: 3
+
+status:
+  replicas: 2
+```
+
+O administrador deseja três workers.
+
+O controller reporta dois.
+
+Precisamos verificar as condições do recurso para compreender a divergência.
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '.status.conditions'
+```
+
+### 23.2. Consultar as condições do HostedCluster
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq -r '
+    .status.conditions[]? |
+    [
+      .type,
+      .status,
+      .reason,
+      .message
+    ] | @tsv
+  '
+```
+
+### 23.3. Consultar as condições do NodePool
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq -r '
+    .status.conditions[]? |
+    [
+      .type,
+      .status,
+      .reason,
+      .message
+    ] | @tsv
+  '
+```
+
+### 23.4. Quais campos devem ir para o Git?
+
+| Campo | Versionar? |
+|---|---|
+| `apiVersion` | Sim |
+| `kind` | Sim |
+| `metadata.name` | Sim |
+| `metadata.namespace` | Sim |
+| Labels intencionais | Sim |
+| Annotations intencionais | Sim |
+| `spec` desejado | Sim |
+| `status` | Não |
+| `metadata.uid` | Não |
+| `metadata.resourceVersion` | Não |
+| `metadata.generation` | Não |
+| `metadata.creationTimestamp` | Não |
+| `metadata.managedFields` | Não |
+| Finalizers gerenciados pelos controllers | Não |
+| OwnerReferences geradas pelos controllers | Não |
+
+O objetivo é manter no Git apenas os campos que desejamos administrar.
+
+---
+
+## 24. Adotando o hc-lab-01 existente no GitOps
+
+Agora vamos considerar que o `hc-lab-01` já foi provisionado com sucesso na Aula 05.
+
+Queremos começar a administrá-lo pelo Argo CD sem recriá-lo.
+
+Esse processo exige uma adoção controlada dos recursos existentes.
+
+### 24.1. Identificar o NodePool existente
+
+```bash
+export NP_NAME=$(
+  oc get nodepool \
+    -n "$HC_NAMESPACE" \
+    -o json | jq -r \
+    --arg name "$HC_NAME" '
+      .items[]
+      | select(.spec.clusterName == $name)
+      | .metadata.name
+    '
+)
+```
+
+Verificar:
+
+```bash
+echo "$NP_NAME"
+```
+
+Esse procedimento pressupõe que existe somente um NodePool associado ao laboratório.
+
+Quando tivermos múltiplos NodePools, cada recurso deverá ser exportado separadamente.
+
+### 24.2. Criar uma área de trabalho privada
+
+```bash
+export EXPORT_DIR="$HC_DIR/manifests/export"
+```
+
+```bash
+mkdir -p "$EXPORT_DIR"
+```
+
+```bash
+chmod 700 "$EXPORT_DIR"
+```
+
+### 24.3. Exportar os recursos originais
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o yaml \
+  > "$EXPORT_DIR/hostedcluster-original.yaml"
+```
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o yaml \
+  > "$EXPORT_DIR/nodepool-original.yaml"
+```
+
+Esses dois arquivos são referências administrativas privadas.
+
+Não devem ser enviados diretamente ao Git.
+
+### 24.4. Gerar uma configuração declarativa inicial
+
+Uma maneira conservadora de iniciar a preparação é exportar somente a identidade do recurso e seu `spec`.
+
+HostedCluster:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '
+    {
+      apiVersion: .apiVersion,
+      kind: .kind,
+      metadata: {
+        name: .metadata.name,
+        namespace: .metadata.namespace
+      },
+      spec: .spec
+    }
+  ' > "$EXPORT_DIR/hostedcluster.json"
+```
+
+NodePool:
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '
+    {
+      apiVersion: .apiVersion,
+      kind: .kind,
+      metadata: {
+        name: .metadata.name,
+        namespace: .metadata.namespace
+      },
+      spec: .spec
+    }
+  ' > "$EXPORT_DIR/nodepool.json"
+```
+
+Os arquivos JSON resultantes constituem manifests Kubernetes válidos e podem ser utilizados como base para revisão.
+
+Se você preferir manter o repositório em YAML, uma opção com `yq` v4 disponível na estação é:
+
+```bash
+yq -P '.' "$EXPORT_DIR/hostedcluster.json" \
+  > "$EXPORT_DIR/hostedcluster.yaml"
+```
+
+```bash
+yq -P '.' "$EXPORT_DIR/nodepool.json" \
+  > "$EXPORT_DIR/nodepool.yaml"
+```
+
+### 24.5. Revisar labels e annotations
+
+A exportação anterior remove todas as labels e annotations.
+
+Antes de adotar os manifests, identifique se existem propriedades que precisam ser preservadas.
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '{
+    labels: .metadata.labels,
+    annotations: .metadata.annotations
+  }'
+```
+
+```bash
+oc get nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o json | jq '{
+    labels: .metadata.labels,
+    annotations: .metadata.annotations
+  }'
+```
+
+Adicione explicitamente ao manifesto final apenas aquelas que fazem parte da configuração desejada.
+
+### 24.6. Revisar os campos do spec
+
+Não considere todo o `spec` exportado automaticamente como configuração definitiva do Git.
+
+Verifique:
+
+- Campos preenchidos por defaulting.
+- Identificadores gerados.
+- Referências a Secrets.
+- Configurações de storage.
+- Política de atualização.
+- Configurações de rede.
+- Capabilities.
+- Propriedades que não deveriam ser modificadas.
+- Informações específicas do ambiente.
+
+Esse é um processo de revisão inicial. Não recomendo automatizar continuamente a exportação do estado do cluster de volta para o Git.
+
+---
+
+## 25. Validando os manifests antes da adoção
+
+Antes de permitir que o Argo CD administre os recursos, precisamos verificar se os manifests são aceitos pela API.
+
+### 25.1. Server-side dry-run
+
+Utilizando os arquivos YAML revisados:
+
+```bash
+oc apply \
+  --dry-run=server \
+  -f "$EXPORT_DIR/hostedcluster.yaml"
+```
+
+```bash
+oc apply \
+  --dry-run=server \
+  -f "$EXPORT_DIR/nodepool.yaml"
+```
+
+Essa validação permite identificar problemas de schema e rejeições dos mecanismos de admissão disponíveis.
+
+Ela não comprova que todos os controllers conseguirão reconciliar os recursos.
+
+### 25.2. Comparar o estado desejado com o existente
+
+```bash
+oc diff \
+  -f "$EXPORT_DIR/hostedcluster.yaml"
+```
+
+```bash
+oc diff \
+  -f "$EXPORT_DIR/nodepool.yaml"
+```
+
+Analise cuidadosamente qualquer diferença apresentada.
+
+O `oc diff` pode retornar:
+
+| Código | Interpretação |
+|---|---|
+| `0` | Nenhuma diferença encontrada |
+| `1` | Existem diferenças |
+| Maior que `1` | Erro durante a comparação |
+
+### 25.3. Diferenças que exigem investigação
+
+Não sincronize automaticamente se identificar alterações inesperadas em:
+
+```text
+spec.infraID
+spec.release.image
+spec.platform
+spec.networking
+spec.etcd
+spec.secretEncryption
+spec.services
+spec.management
+spec.replicas
+spec.platform.kubevirt.rootVolume
+```
+
+Uma dessas diferenças pode resultar em mudanças de infraestrutura, substituição de workers ou falha de reconciliação.
+
+> **Objetivo da primeira sincronização**
+>
+> Adotar os recursos existentes sem solicitar mudanças funcionais na infraestrutura.
+
+---
+
+## 26. Estratégia de repositório GitOps para múltiplos Hosted Clusters
+
+Como pretendemos administrar diversos clusters, recomendo separar os manifests do Management Cluster dos manifests das aplicações internas dos Hosted Clusters.
+
+### 26.1. Estrutura proposta
+
+```text
+openshift-platform-gitops/
+│
+├── management/
+│   └── mgmt-01/
+│       ├── virtualization/
+│       ├── metallb/
+│       ├── networking/
+│       └── mce/
+│
+├── hosted-clusters/
+│   │
+│   ├── hc-lab-01/
+│   │   ├── hostedcluster.yaml
+│   │   └── nodepool.yaml
+│   │
+│   ├── hc-dev-01/
+│   │   ├── hostedcluster.yaml
+│   │   └── nodepool.yaml
+│   │
+│   ├── hc-hml-01/
+│   │   ├── hostedcluster.yaml
+│   │   └── nodepool.yaml
+│   │
+│   └── hc-prod-01/
+│       ├── hostedcluster.yaml
+│       ├── nodepool-general.yaml
+│       └── nodepool-memory.yaml
+│
+├── namespaces/
+│   ├── tenant-hc-lab-01.yaml
+│   ├── tenant-hc-dev-01.yaml
+│   └── tenant-hc-prod-01.yaml
+│
+└── argocd/
+    ├── hc-lab-01.yaml
+    ├── hc-dev-01.yaml
+    └── hc-prod-01.yaml
+```
+
+### 26.2. Por que separar os namespaces?
+
+O namespace administrativo possui impacto sobre todos os recursos contidos nele.
+
+Separar seu ciclo de vida da Application que administra o HostedCluster e NodePool permite reduzir o risco de uma alteração no diretório de um cluster provocar a remoção do namespace correspondente.
+
+Essa é uma decisão de governança recomendada para nosso projeto.
+
+### 26.3. Ambientes maiores
+
+Quando a quantidade de clusters aumentar, poderemos avaliar:
+
+- Kustomize.
+- ApplicationSets.
+- Templates padronizados.
+- Diferentes perfis de NodePool.
+- Separação entre ambientes de produção e desenvolvimento.
+- Pipelines de validação.
+- Aprovação por Pull Request.
+
+Neste momento, começaremos com uma Application por Hosted Cluster, mantendo a configuração explícita e facilitando o aprendizado.
+
+---
+
+## 27. Configurando o OpenShift GitOps para administrar Hosted Clusters
+
+Consideraremos uma instância Argo CD instalada no próprio Management Cluster.
+
+Para os exemplos, utilizaremos o namespace:
+
+```text
+openshift-gitops
+```
+
+A documentação complementar utilizada para os procedimentos de Argo CD corresponde ao Red Hat OpenShift GitOps 1.23.
+
+A consulta da matriz de compatibilidade recuperou as versões dos componentes do GitOps, mas não confirmou explicitamente a combinação GitOps 1.23 com OCP 4.22. Portanto, essa versão é utilizada como referência dos mecanismos apresentados, sem estabelecer uma recomendação de instalação dessa combinação específica.
+
+### 27.1. Arquitetura desejada
+
+```mermaid
+flowchart TB
+    REPO[GitHub corporativo]
+
+    subgraph MGMT[Management Cluster]
+        ARGO[Argo CD<br/>openshift-gitops]
+
+        subgraph NS1[tenant-hc-lab-01]
+            HC1[HostedCluster]
+            NP1[NodePool]
+        end
+
+        subgraph NS2[tenant-hc-prod-01]
+            HC2[HostedCluster]
+            NP2[NodePool]
+        end
+
+        HO[HyperShift Operator]
+
+        CP1[Control Plane LAB]
+        CP2[Control Plane PROD]
+
+        ARGO --> NS1
+        ARGO --> NS2
+
+        HC1 --> HO
+        HC2 --> HO
+
+        HO --> CP1
+        HO --> CP2
+    end
+
+    REPO --> ARGO
+```
+
+O destino das Applications será a API do Management Cluster.
+
+Não precisamos adicionar o Hosted Cluster ao Argo CD para administrar seu `HostedCluster` ou `NodePool`.
+
+Esses recursos pertencem ao Management Cluster.
+
+### 27.2. Verificar a instalação existente
+
+```bash
+oc get argocd -A
+```
+
+```bash
+oc get pods -n openshift-gitops
+```
+
+```bash
+oc get applications.argoproj.io -A
+```
+
+### 27.3. Permitir o gerenciamento do namespace
+
+A documentação do Red Hat OpenShift GitOps apresenta a label:
+
+```text
+argocd.argoproj.io/managed-by
+```
+
+Ela permite configurar o gerenciamento de recursos em namespaces diferentes daquele onde a instância Argo CD está instalada.
+
+Para nosso laboratório:
+
+```bash
+oc label namespace tenant-hc-lab-01 \
+  argocd.argoproj.io/managed-by=openshift-gitops
+```
+
+Validar:
+
+```bash
+oc get namespace tenant-hc-lab-01 \
+  --show-labels
+```
+
+Essa configuração deve ser avaliada junto às permissões RBAC existentes.
+
+### 27.4. Verificar a ServiceAccount do Application Controller
+
+Identificar a ServiceAccount utilizada pelo controller:
+
+```bash
+oc get statefulsets \
+  -n openshift-gitops \
+  -o custom-columns='NAME:.metadata.name,SERVICEACCOUNT:.spec.template.spec.serviceAccountName'
+```
+
+Se o controller estiver disponível como Deployment:
+
+```bash
+oc get deployments \
+  -n openshift-gitops \
+  -o custom-columns='NAME:.metadata.name,SERVICEACCOUNT:.spec.template.spec.serviceAccountName'
+```
+
+Definir a variável com o nome efetivamente encontrado:
+
+```bash
+export ARGO_CONTROLLER_SA="<serviceaccount-identificada>"
+```
+
+Verificar permissões:
+
+```bash
+oc auth can-i create hostedclusters.hypershift.openshift.io \
+  -n "$HC_NAMESPACE" \
+  --as="system:serviceaccount:openshift-gitops:${ARGO_CONTROLLER_SA}"
+```
+
+```bash
+oc auth can-i patch nodepools.hypershift.openshift.io \
+  -n "$HC_NAMESPACE" \
+  --as="system:serviceaccount:openshift-gitops:${ARGO_CONTROLLER_SA}"
+```
+
+Esse teste requer que a identidade administrativa possua autorização para impersonation.
+
+A documentação não fornece uma definição completa e específica de RBAC mínimo para o gerenciamento de HCP KubeVirt com GitOps. Portanto, as permissões devem ser homologadas conforme os recursos e operações desejados.
+
+---
+
+## 28. Criando uma Application Argo CD para o hc-lab-01
+
+Vamos assumir que o repositório já esteja cadastrado no Argo CD e que os manifests do `hc-lab-01` tenham sido revisados e enviados para o Git.
+
+### 28.1. Manifesto da Application
+
+Arquivo:
+
+```text
+argocd/hc-lab-01.yaml
+```
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+
+metadata:
+  name: hc-lab-01
+  namespace: openshift-gitops
+
+spec:
+  project: default
+
+  source:
+    repoURL: https://github.com/empresa/openshift-platform-gitops.git
+    targetRevision: main
+    path: hosted-clusters/hc-lab-01
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: tenant-hc-lab-01
+```
+
+O endereço do repositório é ilustrativo.
+
+A opção `project: default` simplifica o laboratório. Para produção, recomendo um AppProject dedicado, com origem, destino e recursos permitidos restritos à administração da plataforma.
+
+### 28.2. Entendendo os campos
+
+| Campo | Função |
+|---|---|
+| `metadata.name` | Identificação da Application |
+| `metadata.namespace` | Namespace da instância Argo CD |
+| `spec.project` | Projeto de autorização |
+| `source.repoURL` | Repositório Git |
+| `source.targetRevision` | Branch ou revisão acompanhada |
+| `source.path` | Diretório dos manifests |
+| `destination.server` | API Kubernetes de destino |
+| `destination.namespace` | Namespace administrativo |
+
+### 28.3. Por que utilizar kubernetes.default.svc?
+
+```yaml
+destination:
+  server: https://kubernetes.default.svc
+```
+
+A instância Argo CD está executando no Management Cluster e precisa aplicar os recursos nesse mesmo ambiente.
+
+Se utilizássemos o endereço da API do `hc-lab-01` como destino, estaríamos solicitando a criação dos recursos de gerenciamento dentro do próprio cluster hospedado.
+
+Esse seria o destino incorreto para essa finalidade.
+
+### 28.4. Por que não habilitar sincronização automática inicialmente?
+
+Observe que o manifesto não possui:
+
+```yaml
+syncPolicy:
+  automated:
+```
+
+Essa é uma decisão intencional do laboratório.
+
+Na primeira adoção de um Hosted Cluster existente, queremos controlar manualmente a sincronização e revisar as diferenças antes de permitir alterações.
+
+Também manteremos desabilitados inicialmente:
+
+- Prune automático.
+- Self-heal automático.
+- Remoção automática de recursos.
+- Sincronizações forçadas que possam recriar objetos.
+
+Essas funcionalidades poderão ser avaliadas posteriormente, quando tivermos confiança nos manifests e nas políticas de proteção.
+
+---
+
+## 29. Primeira sincronização do Hosted Cluster existente
+
+### 29.1. Criar a Application
+
+```bash
+oc apply -f argocd/hc-lab-01.yaml
+```
+
+### 29.2. Consultar o estado
+
+```bash
+oc get application hc-lab-01 \
+  -n openshift-gitops
+```
+
+Consultar a estrutura:
+
+```bash
+oc get application hc-lab-01 \
+  -n openshift-gitops \
+  -o json | jq '.status'
+```
+
+Pela CLI do Argo CD, considerando uma sessão autenticada:
+
+```bash
+argocd app get openshift-gitops/hc-lab-01
+```
+
+### 29.3. Consultar diferenças
+
+```bash
+argocd app diff openshift-gitops/hc-lab-01
+```
+
+O objetivo é confirmar que a Application reconhece os recursos existentes e que nenhuma alteração inesperada será aplicada.
+
+Verifique principalmente:
+
+- Nome e namespace.
+- Estratégia de publicação.
+- Release Image.
+- Configuração de storage.
+- Número de réplicas.
+- Chaves e Secrets referenciados.
+- Configuração de rede.
+- Identificadores de infraestrutura.
+
+### 29.4. Sincronizar manualmente
+
+Após revisar as diferenças:
+
+```bash
+argocd app sync openshift-gitops/hc-lab-01
+```
+
+Consultar novamente:
+
+```bash
+argocd app get openshift-gitops/hc-lab-01
+```
+
+Ou:
+
+```bash
+argocd app list
+```
+
+### 29.5. Validar a infraestrutura após a sincronização
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc get nodepool \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc get pods \
+  -n "$HCP_NAMESPACE"
+```
+
+```bash
+oc --kubeconfig="$HC_KUBECONFIG" \
+  get nodes
+```
+
+O resultado desejado é que o cluster permaneça operacional durante a adoção.
+
+---
+
+## 30. Synced no Argo CD significa que o Hosted Cluster está saudável?
+
+Essa é uma distinção essencial.
+
+O Argo CD pode verificar se os objetos declarativos estão sincronizados com o repositório.
+
+O HyperShift precisa reconciliar esses objetos e construir os componentes relacionados.
+
+Considere o seguinte cenário:
+
+```yaml
+spec:
+  replicas: 5
+```
+
+O Argo CD aplica o manifesto corretamente.
+
+Porém, o ambiente possui capacidade física para apenas três VMs.
+
+Podemos encontrar:
+
+```text
+Argo CD
+  Sync Status: Synced
+
+NodePool
+  Desired replicas: 5
+  Observed replicas: 3
+```
+
+```mermaid
+flowchart TB
+    GIT[Git<br/>replicas: 5]
+
+    ARGO[Argo CD<br/>Synced]
+
+    NP[NodePool<br/>spec.replicas: 5]
+
+    CTRL[Controllers de infraestrutura]
+
+    VM[Somente 3 VMs disponíveis]
+
+    GIT --> ARGO
+    ARGO --> NP
+    NP --> CTRL
+    CTRL --> VM
+
+    style ARGO fill:#d4edda,stroke:#28a745,color:#000
+    style VM fill:#fff3cd,stroke:#d39e00,color:#000
+```
+
+Além disso, a apresentação do estado de saúde de recursos customizados depende das verificações disponíveis na instância Argo CD.
+
+Portanto, não utilize exclusivamente o estado `Synced` ou `Healthy` como critério de homologação do Hosted Cluster.
+
+Sempre analise também:
+
+- `HostedCluster.status`.
+- `NodePool.status`.
+- Condições dos recursos.
+- Pods do control plane.
+- Máquinas virtuais.
+- Nodes registrados.
+- ClusterOperators do Hosted Cluster.
+
+---
+
+## 31. Provisionando um novo Hosted Cluster diretamente pelo GitOps
+
+Até aqui estudamos a adoção de um cluster existente.
+
+Agora vamos considerar um segundo cenário.
+
+Queremos criar o futuro `hc-dev-01` sem utilizar a execução imperativa de criação pela CLI.
+
+### 31.1. Fluxo recomendado
+
+```mermaid
+flowchart TD
+    A[Definir configuração do novo Hosted Cluster]
+
+    B[Gerar manifests com hcp --render]
+
+    C[Revisar HostedCluster e NodePool]
+
+    D[Preparar namespace e Secrets]
+
+    E[Validar manifests]
+
+    F[Commit e Pull Request]
+
+    G[Sincronizar Application Argo CD]
+
+    H[HyperShift inicia reconciliação]
+
+    I[Hosted Control Plane disponível]
+
+    J[Workers KubeVirt provisionados]
+
+    K[Homologação]
+
+    A --> B --> C --> D --> E
+    E --> F --> G --> H --> I --> J --> K
+```
+
+### 31.2. Preparar identidade
+
+```bash
+export HC_NAME="hc-dev-01"
+```
+
+```bash
+export HC_NAMESPACE="tenant-hc-dev-01"
+```
+
+```bash
+export HC_DIR="$HCP_HOME/clusters/$HC_NAME"
+```
+
+```bash
+mkdir -p "$HC_DIR"/{manifests,auth,logs,ssh}
+```
+
+### 31.3. Renderizar o novo cluster
+
+Repita o procedimento da seção 5 com os parâmetros desejados para o novo ambiente.
+
+Não duplique integralmente o manifesto do `hc-lab-01` trocando apenas o nome.
+
+Existem valores que precisam ser específicos do novo cluster.
+
+- `metadata.name`.
+- `metadata.namespace`.
+- `infraID`.
+- Referências a Secrets.
+- Configuração de DNS.
+- Redes.
+- Identificação dos NodePools.
+- Material de criptografia.
+- Configuração de infraestrutura.
+
+### 31.4. Preparar os Secrets
+
+Como `--render` não inclui os Secrets por padrão, precisamos garantir que todos os recursos referenciados existam antes da criação do HostedCluster.
+
+Para o Pull Secret, considerando que a referência tenha sido definida como `hc-dev-01-pull-secret`, podemos preparar o recurso fora do Git:
+
+```bash
+oc create secret generic hc-dev-01-pull-secret \
+  -n tenant-hc-dev-01 \
+  --from-file=.dockerconfigjson="$PULL_SECRET" \
+  --type=kubernetes.io/dockerconfigjson
+```
+
+O namespace deve existir previamente.
+
+Esse comando cria especificamente o Pull Secret. Ele não substitui outros Secrets eventualmente exigidos pelo manifesto renderizado.
+
+Confira todas as referências e, quando necessário, compare com uma renderização privada utilizando `--render-sensitive`.
+
+### 31.5. Validar o provisionamento declarativo
+
+```bash
+oc apply --dry-run=server \
+  -f hostedcluster.yaml
+```
+
+```bash
+oc apply --dry-run=server \
+  -f nodepool.yaml
+```
+
+Considere que algumas validações podem depender de recursos ainda inexistentes, especialmente na criação inicial.
+
+Em nosso primeiro provisionamento declarativo, recomendo separar as etapas de sincronização.
+
+| Etapa | Recursos |
+|---|---|
+| 1 | Namespace administrativo |
+| 2 | Secrets e dependências |
+| 3 | HostedCluster |
+| 4 | NodePool |
+| 5 | Validação operacional |
+
+As etapas podem ser implementadas inicialmente com revisões separadas no Git e sincronizações manuais.
+
+Posteriormente, podemos avaliar automações de ordenação e dependências.
+
+Não é necessário utilizar RHACM para esse modelo, pois o Argo CD estará aplicando os recursos diretamente na API do Management Cluster que já possui o MCE e o HyperShift.
+
+---
+
+## 32. Exemplo prático de Day 2 pelo GitOps
+
+Considere que o `hc-lab-01` possui três workers e precisamos expandi-lo para quatro.
+
+A alteração desejada é:
+
+```diff
+ apiVersion: hypershift.openshift.io/v1beta1
+ kind: NodePool
+
+ metadata:
+   name: hc-lab-01
+   namespace: tenant-hc-lab-01
+
+ spec:
+   clusterName: hc-lab-01
+-  replicas: 3
++  replicas: 4
+```
+
+Após a revisão e aprovação do Pull Request, o Argo CD sincronizará o novo valor.
+
+```mermaid
+sequenceDiagram
+    participant Admin as Administrador
+    participant Git as Git
+    participant Argo as Argo CD
+    participant API as API Management
+    participant HCP as HyperShift
+    participant KV as KubeVirt
+
+    Admin->>Git: Altera replicas de 3 para 4
+    Git->>Argo: Nova configuração desejada
+    Argo->>API: Atualiza NodePool
+    API->>HCP: NodePool modificado
+    HCP->>KV: Solicita novo worker
+    KV->>KV: Provisiona nova VM
+    HCP->>API: Atualiza condições do NodePool
+```
+
+### 32.1. Acompanhar a alteração
+
+Management Cluster:
+
+```bash
+oc get nodepool \
+  -n tenant-hc-lab-01 \
+  -w
+```
+
+Virtualização:
+
+```bash
+oc get vm -A | grep hc-lab-01
+```
+
+Hosted Cluster:
+
+```bash
+oc --kubeconfig="$HOME/hcp-lab/clusters/hc-lab-01/auth/kubeconfig" \
+  get nodes -w
+```
+
+Esse exemplo demonstra como administrar capacidade de forma declarativa.
+
+O procedimento completo de expansão, redução e distribuição de NodePools será estudado na Aula 09.
+
+---
+
+## 33. Principais riscos do GitOps aplicado ao HyperShift
+
+### 33.1. Exclusão acidental de um HostedCluster
+
+Imagine que um administrador remova o arquivo:
+
+```text
+hosted-clusters/hc-prod-01/hostedcluster.yaml
+```
+
+Se a Application estiver configurada para remoção automática dos recursos ausentes no Git, poderá ser solicitada a exclusão do HostedCluster.
+
+Isso pode iniciar operações de desprovisionamento com impacto sobre o control plane, credenciais, workers e dados.
+
+Por esse motivo, recomendo manter a remoção automática desabilitada inicialmente e estabelecer um procedimento específico para descomissionamento.
+
+### 33.2. Alteração simultânea de múltiplos clusters
+
+Considere que vários ambientes utilizem o mesmo template de Release Image.
+
+Uma alteração compartilhada pode solicitar upgrades simultâneos.
+
+Isso pode provocar:
+
+- Consumo elevado de CPU e memória.
+- Provisionamento simultâneo de VMs.
+- Aumento do consumo de storage.
+- Sobrecarga de downloads de imagens.
+- Indisponibilidade simultânea de aplicações.
+- Dificuldade de identificação da causa de falhas.
+
+Em produção, mantenha controle explícito sobre as versões de cada Hosted Cluster e NodePool.
+
+### 33.3. Reconciliação de campos controlados por Operators
+
+Uma configuração GitOps inadequada pode provocar divergências repetitivas quando o Operator modifica campos administrados por ele.
+
+Antes de configurar regras amplas de `ignoreDifferences`, identifique:
+
+- Qual campo está divergindo.
+- Quem modifica esse campo.
+- Se ele representa configuração desejada.
+- Se a divergência afeta a infraestrutura.
+- Se ainda precisa ser administrado pelo Git.
+
+Evite ignorar indiscriminadamente o `spec` completo de um HostedCluster ou NodePool.
+
+### 33.4. Git não substitui backup do Hosted Cluster
+
+| Conteúdo | Git com manifests | Backup e recuperação |
+|---|---|---|
+| Configuração do HostedCluster | Sim | Conforme estratégia |
+| Configuração do NodePool | Sim | Conforme estratégia |
+| Estado interno do etcd | Não | Necessário |
+| Credenciais sensíveis | Fora do Git convencional | Gestão segura necessária |
+| Chaves de criptografia | Fora do Git convencional | Preservação necessária |
+| Dados dos PVCs | Não | Backup de dados necessário |
+| Estado das aplicações | Parcialmente declarativo | Depende da estratégia |
+
+Esse assunto será aprofundado na Fase 7.
+
+---
+
+## 34. Troubleshooting do gerenciamento declarativo
+
+### 34.1. Argo CD retorna Forbidden
+
+Verificar:
+
+```bash
+oc get namespace "$HC_NAMESPACE" \
+  --show-labels
+```
+
+```bash
+oc auth can-i patch hostedclusters.hypershift.openshift.io \
+  -n "$HC_NAMESPACE" \
+  --as="system:serviceaccount:openshift-gitops:${ARGO_CONTROLLER_SA}"
+```
+
+Investigar:
+
+- Label `managed-by`.
+- ServiceAccount do Application Controller.
+- Roles e RoleBindings.
+- Restrições do AppProject.
+- Destino da Application.
+
+### 34.2. Argo CD permanece OutOfSync
+
+Consultar:
+
+```bash
+argocd app diff openshift-gitops/hc-lab-01
+```
+
+Comparar com:
+
+```bash
+oc get hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE" \
+  -o yaml
+```
+
+Investigar:
+
+- Campos gerados automaticamente.
+- Defaulting.
+- Annotations adicionadas pelos Operators.
+- Identificadores diferentes.
+- Divergências no `spec`.
+- Alterações administrativas realizadas diretamente no cluster.
+
+### 34.3. HostedCluster sincronizado, mas não disponível
+
+Verificar:
+
+```bash
+oc describe hostedcluster "$HC_NAME" \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc get events \
+  -n "$HC_NAMESPACE" \
+  --sort-by=.lastTimestamp
+```
+
+```bash
+oc get pods -n hypershift
+```
+
+Possíveis causas:
+
+- Secret referenciado inexistente.
+- Release Image inválida.
+- Storage indisponível.
+- Problemas de publicação da API.
+- Falha do HyperShift Operator.
+
+### 34.4. NodePool sincronizado, mas VMs ausentes
+
+Verificar:
+
+```bash
+oc describe nodepool "$NP_NAME" \
+  -n "$HC_NAMESPACE"
+```
+
+```bash
+oc get vm,vmi -A
+```
+
+```bash
+oc get pvc -A | grep "$HC_NAME"
+```
+
+```bash
+oc get datavolume -A | grep "$HC_NAME"
+```
+
+```bash
+oc get nodes -l workload-profile=virtualization
+```
+
+Nesse cenário, o problema pode estar na camada de provisionamento da infraestrutura, mesmo que a sincronização do Argo CD tenha sido bem-sucedida.
+
+### 34.5. API rejeita uma alteração
+
+Exemplo de situações a investigar:
+
+- Campo imutável.
+- Valor não aceito pelo schema.
+- Alteração de capabilities após a criação.
+- Estrutura de plataforma incorreta.
+- Versão incompatível.
+- Estratégia de atualização inadequada.
+
+Consultar:
+
+```bash
+oc apply --dry-run=server -f hostedcluster.yaml
+```
+
+```bash
+oc apply --dry-run=server -f nodepool.yaml
+```
+
+```bash
+oc explain hostedcluster.spec --recursive
+```
+
+```bash
+oc explain nodepool.spec --recursive
+```
+
+A correção deve ser realizada na origem do manifesto e submetida novamente ao fluxo de revisão.
+
+---
+
+## 35. Checklist de preparação para GitOps
+
+### HostedCluster
+
+- [ ] Nome e namespace validados.
+- [ ] `infraID` preservado quando existente.
+- [ ] Release Image confirmada.
+- [ ] Plataforma KubeVirt confirmada.
+- [ ] Referência ao Pull Secret validada.
+- [ ] Referências de criptografia preservadas.
+- [ ] Storage do etcd validado.
+- [ ] Configuração de networking revisada.
+- [ ] Estratégias de publicação revisadas.
+- [ ] Políticas de disponibilidade conferidas.
+- [ ] Capabilities revisadas.
+
+### NodePool
+
+- [ ] Associação com o HostedCluster correta.
+- [ ] Quantidade de réplicas validada.
+- [ ] Arquitetura correta.
+- [ ] CPU e memória conferidas.
+- [ ] Disco raiz conferido.
+- [ ] StorageClass preservada.
+- [ ] Seletores de nodes físicos validados.
+- [ ] Estratégia de atualização revisada.
+- [ ] Versão compatível com o control plane.
+- [ ] Configuração de multiqueue compatível com o MTU.
+
+### Repositório Git
+
+- [ ] Ausência de Pull Secrets reais.
+- [ ] Ausência de credenciais administrativas.
+- [ ] Ausência de chaves privadas.
+- [ ] Ausência de chaves de criptografia.
+- [ ] Ausência de campos `status`.
+- [ ] Metadados gerados removidos.
+- [ ] Labels e annotations intencionais preservadas.
+- [ ] Manifests validados por dry-run.
+- [ ] Diferenças revisadas.
+
+### Argo CD
+
+- [ ] Repositório cadastrado.
+- [ ] Management Cluster configurado como destino.
+- [ ] Namespace administrativo autorizado.
+- [ ] RBAC validado.
+- [ ] Application criada.
+- [ ] Primeira sincronização manual.
+- [ ] Prune automático desabilitado inicialmente.
+- [ ] Estado do HostedCluster verificado após sincronização.
+- [ ] Estado do NodePool verificado após sincronização.
+
+---
+
+## 36. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+1. Qual é a diferença entre o HostedCluster e o NodePool?
+
+2. Por que não devemos administrar diretamente os recursos VirtualMachine gerados pelos NodePools?
+
+3. Qual é a diferença entre `--render` e `--render-sensitive`?
+
+4. Por que devemos preservar o `infraID` de um cluster existente?
+
+5. Qual é a função de `spec.services` no HostedCluster?
+
+6. Qual é a diferença entre o storage do etcd e o storage configurado no NodePool?
+
+7. Como o HostedCluster referencia as credenciais armazenadas nos Secrets?
+
+8. Por que a versão do NodePool não pode ultrapassar a versão do Hosted Control Plane?
+
+9. Quais campos precisam ser removidos ou revisados antes de importar um manifesto para o Git?
+
+10. Por que o destino da Application Argo CD deve ser o Management Cluster?
+
+11. Como um Hosted Cluster pode estar sincronizado no Argo CD e continuar indisponível?
+
+12. Quais riscos existem ao habilitar prune automático para recursos HyperShift?
+
+13. Por que o repositório Git não substitui uma estratégia de backup e recuperação?
+
+---
+
+## 37. Evolução da nossa arquitetura
+
+Com os conhecimentos adquiridos até esta aula, podemos estabelecer uma arquitetura de gerenciamento centralizado e declarativo.
+
+```mermaid
+flowchart TB
+    ADMIN[Equipe de plataforma]
+
+    GIT[GitHub]
+
+    ARGO[OpenShift GitOps]
+
+    subgraph MGMT[Management Cluster OCP 4.22]
+        HO[HyperShift Operator]
+
+        subgraph LAB[hc-lab-01]
+            HC1[HostedCluster]
+            NP1[NodePool]
+            CP1[Hosted Control Plane]
+        end
+
+        subgraph PROD[hc-prod-01]
+            HC2[HostedCluster]
+            NP2[NodePools]
+            CP2[Hosted Control Plane]
+        end
+
+        subgraph VIRT[OpenShift Virtualization]
+            VM1[Workers LAB]
+            VM2[Workers PROD]
+        end
+
+        HC1 --> HO
+        HC2 --> HO
+
+        HO --> CP1
+        HO --> CP2
+
+        NP1 --> VM1
+        NP2 --> VM2
+    end
+
+    ADMIN --> GIT
+    GIT --> ARGO
+
+    ARGO --> HC1
+    ARGO --> NP1
+
+    ARGO --> HC2
+    ARGO --> NP2
+```
+
+| Conhecimento | Situação |
+|---|---|
+| Pré-requisitos e compatibilidade | Estudado |
+| Instalação do MCE e HyperShift | Estudado |
+| DNS e MetalLB | Estudado |
+| CLI hcp e credenciais | Estudado |
+| Provisionamento imperativo | Estudado |
+| Manifest HostedCluster | Estudado |
+| Manifest NodePool | Estudado |
+| Provisionamento declarativo | Estudado |
+| Estratégia de GitOps | Estudado |
+| Reconciliação detalhada do provisionamento | Próxima aula |
+
+A execução e a homologação em uma infraestrutura real continuam necessárias para transformar esses conhecimentos em experiência operacional.
+
+---
+
+## 38. Próxima aula
+
+Até aqui aprendemos a solicitar o provisionamento do Hosted Cluster e compreendemos os recursos que representam sua configuração desejada.
+
+Agora precisamos acompanhar o que acontece internamente depois que esses recursos são criados.
+
+Na próxima aula, estudaremos o fluxo completo de reconciliação, incluindo:
+
+- Reconciliação do HostedCluster.
+- Criação do HostedControlPlane.
+- Inicialização do Control Plane Operator.
+- Criação dos componentes de control plane.
+- Reconciliação do NodePool.
+- Participação do Cluster API.
+- Recursos intermediários de infraestrutura KubeVirt.
+- Provisionamento dos discos.
+- Criação das VirtualMachines.
+- Inicialização do RHCOS.
+- Ignition e registro do kubelet.
+- Transição do worker para Ready.
+- Condições e eventos que permitem acompanhar cada etapa.
+
+O objetivo será conseguir identificar exatamente em qual estágio um provisionamento está parado, evitando investigações aleatórias entre as diferentes camadas.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Container Platform 4.22 — Hosted Control Planes
+
+1. [Installing the hosted control planes command-line interface](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-installing_the_hosted_control_planes_command_line_interface_intro)  
+   Posicionamento da CLI `hcp` e recomendação de utilização de GitOps ou automação para operações de Day 2.
+
+2. [Versioning for hosted control planes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hosted_control_planes_version_support_2)  
+   API do HyperShift, HostedCluster, NodePool, versionamento e responsabilidades dos componentes.
+
+3. [Creating a hosted cluster with the KubeVirt platform by using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_cli)  
+   Parâmetros de criação dos Hosted Clusters KubeVirt e recomendação de isolamento dos namespaces.
+
+4. [Restoring an etcd snapshot on a hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-restoring_etcd_snapshot_hosted_cluster)  
+   Exemplos de manifests HostedCluster e NodePool KubeVirt, utilização de `--render` e `--render-sensitive`, configuração de serviços, StorageClass do etcd e referências a Secrets de criptografia.
+
+5. [Setting capabilities for a hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_cluster_capabilities_proc_2)  
+   Configuração de capacidades opcionais e restrição de alterações após a criação do HostedCluster.
+
+6. [Updating node pools in a hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_update_node_pools)  
+   Configuração de `spec.release.image`, atualização dos NodePools e restrições de versionamento em relação ao control plane.
+
+7. [Creating a NodePool object for the hosted cluster](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/disconnected_environments-hcp_nodepool_hc)  
+   Estrutura declarativa do NodePool, associação ao HostedCluster e arquitetura dos workers. Referência complementar de outra modalidade de implantação.
+
+### Red Hat OpenShift Container Platform 4.22 — KubeVirt, storage e networking
+
+8. [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)  
+   Requisitos de storage, MTU, multiqueue, networking e infraestrutura do Management Cluster.
+
+9. [Configuring KubeVirt VM root volume](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_virt_root_volume)  
+   Configuração do volume raiz e seleção da StorageClass das máquinas virtuais.
+
+10. [Scheduling KubeVirt VMs on a set of nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_sched_vms)  
+    Restrição de placement das máquinas virtuais utilizando `--vm-node-selector`.
+
+11. [Storage for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_storage_2)  
+    Relacionamento entre storage das VMs, etcd, StorageClass padrão e KubeVirt CSI.
+
+12. [Configuring the default ingress and DNS for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_ingress_dns)  
+    Configuração padrão de DNS e Ingress dos Hosted Clusters KubeVirt.
+
+13. [Attaching NVIDIA GPU devices by using the NodePool resource](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/multi_cluster-hcp_virt_attach_nvidia_gpus_np_api)  
+    Referência complementar da estrutura `spec.platform.kubevirt` no NodePool. O recurso de GPU descrito nessa seção possui classificação Technology Preview e não foi utilizado na configuração do laboratório.
+
+### Red Hat OpenShift GitOps 1.23 — Documentação complementar
+
+14. [Application delivery and management with Argo CD](https://docs.redhat.com/en/documentation/red_hat_openshift_gitops/1.23/deploy-gitops_deliver_and_manage_applications)  
+    Gerenciamento declarativo de aplicações, sincronização de recursos e automação com Argo CD.
+
+15. [Deploy resources to a different namespace](https://docs.redhat.com/en/documentation/red_hat_openshift_gitops/1.23/configure-gitops_deploy_resources_different_namespaces)  
+    Configuração da label `argocd.argoproj.io/managed-by` para gerenciamento de namespaces adicionais.
+
+16. [Default permissions of an Argo CD instance](https://docs.redhat.com/en/documentation/red_hat_openshift_gitops/1.23/deploy-gitops_default_permissions_of_an_argocd_instance)  
+    Permissões padrão da instância Argo CD e possibilidades de restrição do acesso aos recursos.
+
+17. [Synchronizing an application in the default mode by using the GitOps CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_gitops/1.23/deploy-gitops_argocd_cli_synchronizing_an_application_in_default_mode)  
+    Procedimento de sincronização manual utilizando a CLI `argocd`.
+
+18. [Compatibility and support matrix](https://docs.redhat.com/en/documentation/red_hat_openshift_gitops/1.23/whats_new-compatibility_and_support_matrix)  
+    Versões dos componentes distribuídos pelo Red Hat OpenShift GitOps 1.23 e respectivos níveis de suporte.
+
+---
+
