@@ -12410,3 +12410,2386 @@ O objetivo será compreender a conectividade das máquinas virtuais antes de ava
 
 ---
 
+<a name="aula-06"></a>
+
+## Aula 06 — Arquitetura de rede das VMs, OVN-Kubernetes e Multus
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**  
+**Versões de referência — OpenShift Virtualization 4.22 e OpenShift Container Platform 4.22**
+
+---
+
+## 1. Objetivo da aula
+
+Nas aulas anteriores, estudamos como uma máquina virtual é criada, executada e recebe seus discos de armazenamento persistente.
+
+Agora precisamos compreender como essa máquina virtual se comunica com:
+
+- Outras máquinas virtuais.
+- Pods do Management Cluster.
+- Serviços internos do OpenShift.
+- Redes físicas externas.
+- Hosted Control Planes.
+- Outros workers do mesmo Hosted Cluster.
+
+A arquitetura de rede merece atenção especial porque, no nosso cenário, teremos um cluster OpenShift executando dentro de uma infraestrutura de virtualização que também é um cluster OpenShift.
+
+Isso significa que teremos diferentes camadas de networking, cada uma com seus próprios recursos, endereços IP, interfaces e mecanismos de encaminhamento de tráfego.
+
+Ao final desta aula, você deverá compreender:
+
+- Como uma VM utiliza a rede do Pod `virt-launcher`.
+- O papel do OVN-Kubernetes na conectividade das VMs.
+- As diferenças entre os modos `masquerade` e `bridge`.
+- Como Multus e NetworkAttachmentDefinition permitem conectar VMs a redes adicionais.
+- Como os workers KubeVirt dos Hosted Clusters recebem suas interfaces.
+- Quais são as implicações dessas escolhas para Live Migration e troubleshooting.
+
+A preparação das interfaces físicas, bonds, VLANs e bridges utilizando NMState será abordada na Aula 07.
+
+---
+
+## 2. Mudança de paradigma em relação ao VMware
+
+No VMware vSphere, você provavelmente está acostumado com uma arquitetura semelhante à seguinte.
+
+```mermaid
+flowchart TB
+    subgraph ESXI["Servidor ESXi"]
+        subgraph VM["Virtual Machine"]
+            OS["Sistema operacional"]
+            VNIC["Virtual NIC"]
+            OS --> VNIC
+        end
+
+        PG["Port Group<br/>VLAN 120"]
+        VSW["vSwitch / vDS"]
+        PNIC["Interface física"]
+
+        VNIC --> PG
+        PG --> VSW
+        VSW --> PNIC
+    end
+
+    PNIC --> SW["Switch físico"]
+    SW --> NET["Rede corporativa"]
+```
+
+Para conectar uma VM a determinada rede, normalmente você seleciona um Port Group associado a um vSwitch ou Distributed Virtual Switch.
+
+No OpenShift Virtualization, existem mecanismos diferentes para realizar essa conexão.
+
+Podemos utilizar a rede padrão do cluster ou conectar a VM a redes adicionais.
+
+| VMware vSphere | OpenShift Virtualization |
+|---|---|
+| ESXi Host | Node físico do Management Cluster |
+| Virtual NIC | Interface definida na VirtualMachine |
+| Port Group | Conceitualmente, uma rede definida por NAD ou outro recurso de rede |
+| vSwitch | Linux bridge ou infraestrutura OVN/OVS, conforme a arquitetura |
+| Distributed Virtual Switch | Não possui uma equivalência direta |
+| Uplink | Interface física ou bond do servidor |
+| VLAN associada ao Port Group | Configuração da rede secundária e infraestrutura física |
+| Adição de uma segunda vNIC | Adição de uma interface e uma rede na VM |
+
+A principal diferença é que uma máquina virtual pode utilizar diretamente a infraestrutura de networking do Kubernetes por intermédio de seu Pod `virt-launcher`.
+
+Isso permite que uma VM participe da rede interna do OpenShift sem exigir, necessariamente, um endereço IP da rede física corporativa.
+
+---
+
+## 3. As camadas de rede da nossa arquitetura
+
+Antes de estudar os recursos individualmente, precisamos visualizar a arquitetura completa.
+
+```mermaid
+flowchart TB
+    subgraph PHYSICAL["Infraestrutura física"]
+        SW["Switches físicos"]
+        VLAN["VLANs e redes corporativas"]
+        NIC["Interfaces físicas / bond"]
+
+        SW --- VLAN
+        VLAN --- NIC
+    end
+
+    subgraph MGMT["Management Cluster — Bare Metal"]
+        OVN1["OVN-Kubernetes<br/>Management Cluster"]
+        MULTUS1["Multus<br/>Management Cluster"]
+
+        subgraph LAUNCHER["Pod virt-launcher"]
+            PODNET["Interface da rede de Pods"]
+            SECONDARY["Interface de rede adicional"]
+            QEMU["QEMU / KVM"]
+        end
+
+        OVN1 --- PODNET
+        MULTUS1 --- SECONDARY
+
+        PODNET --- QEMU
+        SECONDARY --- QEMU
+    end
+
+    subgraph WORKER["Worker virtual — RHCOS"]
+        VNIC1["Interface virtual principal"]
+        VNIC2["Interface virtual adicional"]
+        OVN2["OVN-Kubernetes<br/>Hosted Cluster"]
+
+        VNIC1 --- OVN2
+        VNIC2 --- RHCOS["Sistema operacional"]
+    end
+
+    subgraph HOSTED["Workloads do Hosted Cluster"]
+        APP1["Pod aplicação A"]
+        APP2["Pod aplicação B"]
+    end
+
+    NIC --- OVN1
+    NIC --- MULTUS1
+
+    QEMU --- VNIC1
+    QEMU --- VNIC2
+
+    OVN2 --- APP1
+    OVN2 --- APP2
+```
+
+O diagrama é conceitual e representa uma VM com duas interfaces, sendo a segunda opcional.
+
+Observe que podemos encontrar duas instâncias distintas de OVN-Kubernetes nessa arquitetura.
+
+| Camada | Responsabilidade |
+|---|---|
+| Rede física | Conectividade entre servidores, switches, gateways e redes externas |
+| OVN-Kubernetes do Management Cluster | Rede de Pods e Services do cluster que hospeda a virtualização |
+| Rede da VM | Conectividade do sistema operacional convidado |
+| OVN-Kubernetes do Hosted Cluster | Rede de Pods e Services do cluster consumidor |
+| Redes adicionais | Conectividade específica por interfaces secundárias |
+
+Essa separação será fundamental quando precisarmos diagnosticar uma falha de comunicação.
+
+---
+
+## 4. OVN-Kubernetes no OpenShift Virtualization
+
+O OVN-Kubernetes é o provedor de rede padrão do OpenShift Container Platform 4.22.
+
+Ele implementa a infraestrutura virtualizada responsável pela conectividade e aplicação de políticas de rede entre os nodes do cluster.
+
+Como você já possui experiência com OVN-Kubernetes em ambientes tradicionais, vamos nos concentrar em sua relação com as máquinas virtuais.
+
+### 4.1. Componentes relevantes
+
+| Componente | Responsabilidade |
+|---|---|
+| OVN | Representar e administrar a topologia lógica da rede |
+| Open vSwitch — OVS | Executar o encaminhamento de tráfego nos nodes |
+| OVN Northbound Database | Armazenar a configuração lógica desejada |
+| `ovn-northd` | Traduzir a configuração lógica para o modelo de encaminhamento do OVN |
+| OVN Southbound Database | Armazenar o estado utilizado pelos componentes de execução |
+| `ovn-controller` | Programar o encaminhamento local no OVS |
+| OVN-Kubernetes | Integrar os recursos Kubernetes à arquitetura OVN |
+
+Fluxo simplificado:
+
+```mermaid
+flowchart TB
+    API["OpenShift API"]
+    OVNK["OVN-Kubernetes"]
+    NB["OVN Northbound DB"]
+    NORTHD["ovn-northd"]
+    SB["OVN Southbound DB"]
+
+    API --> OVNK
+    OVNK --> NB
+    NB --> NORTHD
+    NORTHD --> SB
+
+    subgraph NODE1["worker-0"]
+        C1["ovn-controller"]
+        OVS1["Open vSwitch"]
+        P1["Pod virt-launcher"]
+
+        C1 --> OVS1
+        OVS1 --- P1
+    end
+
+    subgraph NODE2["worker-2"]
+        C2["ovn-controller"]
+        OVS2["Open vSwitch"]
+        P2["Pod virt-launcher"]
+
+        C2 --> OVS2
+        OVS2 --- P2
+    end
+
+    SB --> C1
+    SB --> C2
+
+    OVS1 <-->|"Overlay Geneve"| OVS2
+```
+
+O diagrama representa as responsabilidades funcionais e simplifica a distribuição interna dos componentes do OVN.
+
+### 4.2. O que muda quando o Pod executa uma VM?
+
+Para a rede padrão do Management Cluster, o `virt-launcher` continua sendo um Pod conectado à infraestrutura de networking do OpenShift.
+
+A diferença aparece dentro do ambiente de execução desse Pod.
+
+Em vez de uma aplicação consumindo diretamente a conectividade do container, temos uma máquina virtual com sua própria interface de rede e seu próprio sistema operacional.
+
+É necessário estabelecer uma conexão entre:
+
+- A interface disponibilizada ao Pod.
+- O ambiente de virtualização.
+- A interface virtual apresentada ao sistema operacional convidado.
+
+Essa função está relacionada ao conceito de **network binding**.
+
+---
+
+## 5. O papel do virt-launcher na conectividade da VM
+
+Na Aula 03, estudamos que o `virt-launcher` hospeda o ambiente de execução da máquina virtual.
+
+Agora vamos observar sua responsabilidade sob a perspectiva de rede.
+
+### 5.1. Aplicação convencional em um Pod
+
+```mermaid
+flowchart TB
+    subgraph NODE["Node físico"]
+        subgraph POD["Pod convencional"]
+            APP["Aplicação"]
+            ETH["Interface eth0"]
+
+            APP --> ETH
+        end
+
+        OVS["Open vSwitch"]
+
+        ETH --> OVS
+    end
+
+    OVS --> NETWORK["Rede do OpenShift"]
+```
+
+A aplicação utiliza a pilha de rede disponível no ambiente do Pod.
+
+### 5.2. Máquina virtual executada em um Pod
+
+```mermaid
+flowchart TB
+    subgraph NODE["Node físico"]
+
+        subgraph POD["Pod virt-launcher"]
+
+            subgraph VM["Máquina virtual"]
+                APP["Aplicação"]
+                OS["Kernel do sistema operacional convidado"]
+                VNIC["Interface virtual"]
+
+                APP --> OS
+                OS --> VNIC
+            end
+
+            QEMU["QEMU"]
+            BIND["Network binding"]
+            ETH["Interface de rede do Pod"]
+
+            VNIC --> QEMU
+            QEMU --> BIND
+            BIND --> ETH
+
+        end
+
+        OVS["Open vSwitch"]
+        ETH --> OVS
+    end
+
+    OVS --> NETWORK["Rede do Management Cluster"]
+```
+
+A VM possui uma pilha de rede independente dentro do sistema operacional convidado.
+
+Isso introduz pontos adicionais de configuração e diagnóstico.
+
+Uma falha pode ocorrer:
+
+1. Na rede do Management Cluster.
+2. Na criação da interface do Pod.
+3. No mecanismo de binding.
+4. Na interface virtual da VM.
+5. Na configuração IP do sistema operacional convidado.
+6. Nas rotas utilizadas pelo guest.
+
+Portanto, o fato de o Pod `virt-launcher` estar em estado `Running` não comprova que o sistema operacional convidado tenha conectividade funcional.
+
+---
+
+## 6. Networks e Interfaces na definição da VirtualMachine
+
+Na configuração de uma VM, existem dois campos fundamentais para networking.
+
+```yaml
+spec.template.spec.networks
+```
+
+```yaml
+spec.template.spec.domain.devices.interfaces
+```
+
+Apesar de relacionados, eles possuem responsabilidades diferentes.
+
+### 6.1. Networks
+
+O campo `networks` identifica as redes que serão disponibilizadas à máquina virtual.
+
+Exemplo utilizando a rede padrão de Pods:
+
+```yaml
+networks:
+  - name: default
+    pod: {}
+```
+
+Exemplo utilizando uma rede adicional:
+
+```yaml
+networks:
+  - name: rede-corporativa
+    multus:
+      networkName: vlan120
+```
+
+### 6.2. Interfaces
+
+O campo `interfaces` determina como essas redes serão apresentadas à máquina virtual.
+
+Exemplo:
+
+```yaml
+domain:
+  devices:
+    interfaces:
+      - name: default
+        masquerade: {}
+
+      - name: rede-corporativa
+        bridge: {}
+```
+
+### 6.3. Associação pelo campo name
+
+Considere a configuração combinada.
+
+```yaml
+spec:
+  template:
+    spec:
+      domain:
+        devices:
+          interfaces:
+            - name: default
+              masquerade: {}
+
+            - name: rede-corporativa
+              bridge: {}
+
+      networks:
+        - name: default
+          pod: {}
+
+        - name: rede-corporativa
+          multus:
+            networkName: vlan120
+```
+
+A associação entre as interfaces e as redes é realizada pelo campo `name`.
+
+```mermaid
+flowchart LR
+    subgraph INTERFACES["domain.devices.interfaces"]
+        I1["default<br/>masquerade"]
+        I2["rede-corporativa<br/>bridge"]
+    end
+
+    subgraph NETWORKS["networks"]
+        N1["default<br/>pod"]
+        N2["rede-corporativa<br/>multus"]
+    end
+
+    I1 --> N1
+    I2 --> N2
+
+    N1 --> OVN["Pod Network"]
+    N2 --> NAD["NAD vlan120"]
+```
+
+| Interface | Binding | Origem da rede |
+|---|---|---|
+| `default` | Masquerade | Rede padrão de Pods |
+| `rede-corporativa` | Bridge | Rede adicional definida pela NAD `vlan120` |
+
+Essa configuração será reutilizada conceitualmente durante toda a administração de VMs com múltiplas interfaces.
+
+---
+
+## 7. Masquerade — Conectando a VM à rede padrão de Pods
+
+O modo `masquerade` é o mecanismo documentado para conectar uma VM à rede interna padrão de Pods do OpenShift Virtualization.
+
+Ele utiliza Network Address Translation (NAT) e uma Linux bridge para conectar a interface da VM à rede do Pod.
+
+Quando o recurso `autoattachPodInterface` está habilitado e nenhum binding é explicitamente definido, o binding padrão é `masquerade`.
+
+### 7.1. Arquitetura do masquerade
+
+Considere o seguinte ambiente ilustrativo.
+
+| Elemento | Endereço IP |
+|---|---|
+| Node físico `worker-2` | `192.168.10.33` |
+| Pod virt-launcher | `10.128.4.25` |
+| Interface interna da VM | `10.0.2.2` |
+| Servidor de destino | `192.168.50.20` |
+
+O endereço interno da VM apresentado é apenas um exemplo didático. Ele não deve ser assumido como valor fixo para todas as VMs.
+
+```mermaid
+flowchart TB
+    subgraph NODE["worker-2 — 192.168.10.33"]
+
+        subgraph POD["virt-launcher — 10.128.4.25"]
+
+            subgraph VM["Máquina virtual"]
+                GUEST["RHEL / RHCOS"]
+                NIC["Interface virtual<br/>10.0.2.2"]
+
+                GUEST --> NIC
+            end
+
+            BR["Linux bridge interna"]
+            NAT["NAT / Masquerade"]
+            ETH["Interface da Pod Network<br/>10.128.4.25"]
+
+            NIC --> BR
+            BR --> NAT
+            NAT --> ETH
+        end
+
+        OVS["Open vSwitch"]
+        ETH --> OVS
+    end
+
+    OVS --> OVN["OVN-Kubernetes"]
+    OVN --> DEST["Destino"]
+```
+
+### 7.2. Fluxo de saída
+
+Imagine que uma aplicação dentro da VM precise acessar um serviço disponível na rede do Management Cluster.
+
+O fluxo lógico será:
+
+1. A aplicação envia o pacote pela interface do sistema operacional convidado.
+2. O pacote chega ao mecanismo de conexão da interface virtual.
+3. O ambiente de virtualização realiza a tradução de endereço.
+4. O tráfego sai utilizando a conectividade do Pod `virt-launcher`.
+5. O OVN-Kubernetes encaminha o pacote.
+6. A resposta percorre o caminho correspondente de retorno.
+
+O tráfego de saída da VM fica oculto atrás do endereço IP do Pod.
+
+Se o destino estiver fora do cluster, poderão existir traduções adicionais relacionadas à política de saída do Management Cluster.
+
+### 7.3. O IP da VM é igual ao IP do virt-launcher?
+
+No modo masquerade, devemos distinguir os endereços de cada camada.
+
+| Endereço | Pertence a |
+|---|---|
+| IP físico do node | Servidor bare metal |
+| IP do Pod | Rede Kubernetes do Management Cluster |
+| IP interno do guest | Interface virtual do sistema operacional |
+| IP de um Service | Endpoint lógico de serviço |
+
+A diferença entre esses endereços precisa ser considerada durante a análise de conectividade.
+
+Não devemos assumir que o endereço apresentado por uma consulta à VMI seja sempre uma representação completa de todos os endereços configurados dentro do sistema operacional.
+
+### 7.4. Configuração de uma VM com masquerade
+
+Trecho de uma VirtualMachine:
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: vm-rhel-9
+  namespace: virt-lab
+
+spec:
+  template:
+    spec:
+      domain:
+        devices:
+          interfaces:
+            - name: default
+              masquerade: {}
+
+      networks:
+        - name: default
+          pod: {}
+```
+
+Os demais campos da VM foram omitidos para concentrar o exemplo na configuração de rede.
+
+O campo:
+
+```yaml
+pod: {}
+```
+
+seleciona a rede de Pods.
+
+O campo:
+
+```yaml
+masquerade: {}
+```
+
+determina como a interface virtual será conectada a essa rede.
+
+A documentação estabelece que a VM deve estar configurada para utilizar DHCP na obtenção do endereço IPv4 nesse modo.
+
+### 7.5. Restringindo portas de entrada
+
+A configuração pode incluir as portas que devem aceitar tráfego de entrada.
+
+```yaml
+interfaces:
+  - name: default
+    masquerade: {}
+    ports:
+      - port: 80
+      - port: 443
+```
+
+Quando o array `ports` não é configurado, o mecanismo de masquerade permite tráfego de entrada nas portas válidas, sujeito aos demais controles de rede.
+
+A documentação reserva as portas `49152` e `49153` para utilização pela plataforma libvirt.
+
+> **Atenção:** configurar portas na interface da VM não cria automaticamente um Service, uma Route ou um Load Balancer. A exposição da aplicação exige a configuração dos mecanismos correspondentes.
+
+### 7.6. Restrição relacionada às User-Defined Networks
+
+A documentação do OpenShift Virtualization 4.22 alerta que o binding masquerade não é apropriado quando o namespace utiliza uma User-Defined Network (UDN) como rede primária.
+
+Nesse cenário, o binding deve ser definido explicitamente de acordo com a topologia da UDN.
+
+Portanto, a existência de uma rede padrão diferente da Pod Network convencional precisa ser considerada antes de reutilizar os exemplos desta seção.
+
+---
+
+## 8. Expondo uma VM por meio de um Kubernetes Service
+
+Uma vantagem da integração com a rede de Pods é a possibilidade de utilizar os mecanismos convencionais de exposição de serviços do OpenShift.
+
+Podemos disponibilizar uma aplicação executada dentro de uma VM utilizando:
+
+- ClusterIP.
+- NodePort.
+- LoadBalancer.
+
+### 8.1. Arquitetura
+
+```mermaid
+flowchart LR
+    CLIENT["Cliente"]
+    SVC["Kubernetes Service"]
+    POD["virt-launcher"]
+    NAT["Masquerade"]
+    VM["Servidor HTTP<br/>dentro da VM"]
+
+    CLIENT --> SVC
+    SVC --> POD
+    POD --> NAT
+    NAT --> VM
+```
+
+### 8.2. Exemplo de Service
+
+Considere uma VM de laboratório contendo um servidor HTTP.
+
+Primeiramente, precisamos de uma label disponível no template da instância.
+
+Trecho da VM:
+
+```yaml
+spec:
+  template:
+    metadata:
+      labels:
+        app: vm-web-01
+```
+
+Depois podemos criar um Service que selecione o Pod correspondente.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: vm-web-01
+  namespace: virt-lab
+
+spec:
+  type: ClusterIP
+
+  selector:
+    app: vm-web-01
+
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 80
+```
+
+O Service disponibiliza um endpoint estável dentro da rede do Management Cluster para acessar a aplicação.
+
+### 8.3. Validação
+
+```bash
+oc get svc vm-web-01 -n virt-lab
+```
+
+```bash
+oc get pods -n virt-lab \
+  -l app=vm-web-01 \
+  -o wide
+```
+
+```bash
+oc get endpointslice -n virt-lab \
+  -l kubernetes.io/service-name=vm-web-01
+```
+
+Verifique se:
+
+- A label identifica o `virt-launcher` correto.
+- O Service possui endpoints disponíveis.
+- A aplicação está escutando na porta esperada.
+- A interface masquerade permite a porta.
+- Os controles de rede permitem a comunicação.
+
+Esse mecanismo será importante para compreender, posteriormente, a integração entre serviços dos Hosted Clusters e a infraestrutura do Management Cluster.
+
+---
+
+## 9. Bridge — Conectando a VM a uma rede de camada 2
+
+Agora considere um requisito diferente.
+
+Uma VM precisa receber diretamente um endereço da rede corporativa.
+
+Exemplo:
+
+```text
+Rede:       192.168.120.0/24
+VLAN:       120
+Gateway:    192.168.120.1
+VM:         192.168.120.50
+```
+
+Nesse cenário, queremos disponibilizar à VM uma conexão de camada 2 com a rede física.
+
+Uma das opções documentadas pelo OpenShift Virtualization é utilizar uma Linux bridge associada a uma rede secundária.
+
+### 9.1. Arquitetura da Linux bridge
+
+```mermaid
+flowchart TB
+    subgraph NODE["Servidor físico — worker-2"]
+
+        subgraph POD["Pod virt-launcher"]
+
+            subgraph VM["Máquina virtual"]
+                OS["RHEL / RHCOS"]
+                VNIC["Interface virtual<br/>192.168.120.50"]
+
+                OS --> VNIC
+            end
+
+            BIND["Bridge binding"]
+            VNIC --> BIND
+        end
+
+        BR["Linux bridge br1"]
+        BOND["Interface física ou bond dedicado"]
+
+        BIND --> BR
+        BR --> BOND
+    end
+
+    BOND --> SW["Switch físico<br/>VLAN 120"]
+    SW --> GW["Gateway<br/>192.168.120.1"]
+    SW --> LAN["Rede corporativa"]
+```
+
+A VM pode participar da rede física como um equipamento conectado àquela rede de camada 2.
+
+No modelo apresentado, o acesso à rede secundária não depende do NAT do masquerade.
+
+### 9.2. Diferença entre Linux bridge e bridge binding
+
+Esse detalhe costuma gerar confusão.
+
+Existem dois elementos relacionados que precisamos distinguir.
+
+| Elemento | Função |
+|---|---|
+| Linux bridge no servidor físico | Disponibilizar uma infraestrutura de conectividade de camada 2 |
+| `bridge: {}` na interface da VM | Definir o mecanismo de binding utilizado pela interface virtual |
+
+O bridge binding, isoladamente, não cria automaticamente toda a infraestrutura de rede necessária no servidor físico.
+
+Para conectar a VM a uma rede física utilizando o procedimento documentado, precisamos:
+
+1. Preparar a Linux bridge nos nodes.
+2. Criar a definição da rede secundária.
+3. Associar essa rede à VM.
+
+Os dois primeiros passos envolvem os conceitos de NMState, NNCP, Multus e NAD.
+
+---
+
+## 10. Masquerade versus Bridge
+
+| Característica | Masquerade | Bridge com rede secundária |
+|---|---|---|
+| Rede utilizada no exemplo | Pod Network | Rede adicional de camada 2 |
+| Tradução NAT do binding | Sim | Não no modelo apresentado |
+| IP visível na rede de Pods | IP do virt-launcher | Depende da interface utilizada |
+| Acesso direto à VLAN corporativa | Não pelo binding padrão | Sim, conforme infraestrutura |
+| DHCP IPv4 na VM | Necessário no procedimento documentado | Pode utilizar DHCP da rede conectada |
+| IP estático no guest | Não é o modelo padrão documentado para masquerade IPv4 | Possível conforme configuração da rede secundária |
+| Necessidade de NAD | Não para a Pod Network padrão | Sim no procedimento apresentado |
+| Preparação de bridge física | Não | Sim |
+| Complexidade operacional | Menor | Maior |
+| Caso de uso | Integração com a rede interna do OpenShift | Integração direta com redes externas |
+
+Uma VM também pode possuir simultaneamente uma interface masquerade e uma interface bridge.
+
+Essa combinação é útil quando precisamos manter a conectividade com a infraestrutura interna do OpenShift e disponibilizar acesso a uma rede específica.
+
+---
+
+## 11. Multus — Múltiplas interfaces de rede
+
+O Multus é um CNI meta-plugin disponibilizado por padrão no OpenShift Container Platform.
+
+Sua função é permitir que um Pod seja conectado a múltiplas redes.
+
+O Multus coordena a utilização dos plugins responsáveis por criar essas conexões.
+
+### 11.1. Pod com uma única rede
+
+```mermaid
+flowchart TB
+    POD["Pod virt-launcher"]
+    ETH["Interface da Pod Network"]
+    OVN["OVN-Kubernetes"]
+
+    POD --> ETH
+    ETH --> OVN
+```
+
+### 11.2. Pod com múltiplas redes
+
+```mermaid
+flowchart TB
+    POD["Pod virt-launcher"]
+
+    MULTUS["Multus CNI"]
+
+    DEFAULT["Rede padrão"]
+    ADD1["Rede adicional 01"]
+    ADD2["Rede adicional 02"]
+
+    OVN["OVN-Kubernetes"]
+    BR1["Linux bridge br1"]
+    BR2["Linux bridge br2"]
+
+    POD --> MULTUS
+
+    MULTUS --> DEFAULT
+    MULTUS --> ADD1
+    MULTUS --> ADD2
+
+    DEFAULT --> OVN
+    ADD1 --> BR1
+    ADD2 --> BR2
+```
+
+O diagrama representa a coordenação da configuração das interfaces. O Multus não funciona como um roteador pelo qual todos os pacotes dessas redes precisam passar durante a execução normal.
+
+### 11.3. Principais responsabilidades
+
+| Componente | Responsabilidade |
+|---|---|
+| Multus | Coordenar a conexão a múltiplas redes |
+| OVN-Kubernetes | Implementar a rede padrão e topologias OVN adicionais compatíveis |
+| Bridge CNI | Implementar a conexão à Linux bridge |
+| NAD | Declarar a configuração da rede adicional |
+| NMState | Administrar configurações de rede nos servidores |
+| KubeVirt | Apresentar as interfaces virtuais ao sistema operacional convidado |
+
+Uma característica importante é que a criação de uma rede adicional permite separar finalidades de tráfego.
+
+Exemplos de projeto:
+
+- Rede de administração.
+- Rede de aplicações.
+- Rede de backup.
+- Rede de armazenamento.
+- Rede específica de acesso a sistemas corporativos.
+
+Esses exemplos não representam uma exigência de criar uma interface para cada finalidade. A necessidade deve ser determinada pelos requisitos do ambiente.
+
+---
+
+## 12. NetworkAttachmentDefinition — NAD
+
+O `NetworkAttachmentDefinition` é o recurso utilizado para declarar uma rede adicional que pode ser consumida por Pods e máquinas virtuais.
+
+Pertence ao seguinte API Group:
+
+```yaml
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+```
+
+O recurso contém informações utilizadas pelo Multus e pelo plugin CNI responsável pela conexão.
+
+### 12.1. Exemplo de uma NAD utilizando Linux bridge
+
+Considere que o servidor físico possui uma Linux bridge chamada `br1` e que a VLAN 120 está disponível na infraestrutura de rede.
+
+```yaml
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+
+metadata:
+  name: vlan120
+  namespace: virt-lab
+
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: bridge.network.kubevirt.io/br1
+
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "vlan120",
+      "type": "bridge",
+      "bridge": "br1",
+      "macspoofchk": true,
+      "vlan": 120,
+      "disableContainerInterface": true,
+      "preserveDefaultVlan": false
+    }
+```
+
+Esse manifesto é uma adaptação do exemplo oficial para nosso laboratório.
+
+A configuração física da bridge será realizada na próxima aula. Não aplique esse exemplo presumindo que a `br1` já exista nos servidores.
+
+### 12.2. Entendendo os parâmetros
+
+| Campo | Finalidade |
+|---|---|
+| `metadata.name` | Nome utilizado para referenciar a rede |
+| `metadata.namespace` | Namespace em que a NAD está disponível |
+| `resourceName` | Permite relacionar o scheduling à disponibilidade da bridge |
+| `cniVersion` | Versão da especificação CNI utilizada na configuração |
+| `type` | Plugin CNI utilizado |
+| `bridge` | Nome da Linux bridge existente no node |
+| `vlan` | Identificador da VLAN |
+| `macspoofchk` | Habilita verificação contra alteração indevida do endereço MAC |
+| `disableContainerInterface` | Evita a criação da interface veth convencional do container pelo Bridge CNI nesse fluxo |
+| `preserveDefaultVlan` | Controla a preservação da VLAN padrão |
+
+### 12.3. A importância da annotation resourceName
+
+```yaml
+annotations:
+  k8s.v1.cni.cncf.io/resourceName: bridge.network.kubevirt.io/br1
+```
+
+Essa annotation permite restringir a execução da VMI aos nodes nos quais a bridge correspondente está disponível.
+
+Considere a seguinte distribuição.
+
+| Node | Bridge `br1` | VLAN 120 |
+|---|---|---|
+| worker-0 | Sim | Disponível |
+| worker-1 | Sim | Disponível |
+| worker-2 | Sim | Disponível |
+| worker-3 | Sim | Disponível |
+| worker-4 | Não | Indisponível |
+| worker-5 | Não | Indisponível |
+
+Uma VM que depende dessa rede precisa ser executada em um node compatível.
+
+A annotation ajuda a evitar que ela seja agendada em um servidor que não possui a bridge necessária.
+
+É importante observar que a presença da bridge, isoladamente, também não comprova que o switch físico esteja liberando corretamente a VLAN.
+
+### 12.4. A NAD cria a Linux bridge?
+
+Não.
+
+A documentação estabelece uma sequência de preparação da infraestrutura.
+
+```mermaid
+flowchart TD
+    NNCP["NodeNetworkConfigurationPolicy"]
+    BR["Linux bridge configurada no node"]
+
+    NAD["NetworkAttachmentDefinition"]
+    MULTUS["Multus / Bridge CNI"]
+
+    VM["VirtualMachine"]
+    VMI["VirtualMachineInstance"]
+    POD["virt-launcher"]
+
+    NNCP --> BR
+
+    NAD --> MULTUS
+    MULTUS --> BR
+
+    VM --> VMI
+    VMI --> POD
+    POD --> MULTUS
+```
+
+Se a NAD fizer referência a uma bridge inexistente, a infraestrutura necessária para estabelecer a conexão estará incompleta.
+
+### 12.5. Restrição de IPAM para Linux bridge NAD
+
+A documentação do OpenShift Virtualization 4.22 apresenta uma restrição importante.
+
+> **A configuração de IP Address Management (IPAM) dentro de uma NetworkAttachmentDefinition de Linux bridge para VMs não é suportada.**
+
+Portanto, não devemos simplesmente reutilizar uma NAD de Pods que contenha uma configuração IPAM e presumir que ela seja apropriada para VMs.
+
+Nesse modelo, o endereçamento da interface do sistema operacional convidado deve ser tratado conforme a arquitetura da rede conectada, por exemplo, utilizando o serviço DHCP disponível naquela VLAN ou uma configuração apropriada dentro do guest.
+
+### 12.6. Namespace da NAD
+
+No procedimento documentado para Linux bridge, a VM e a NAD devem estar no mesmo namespace.
+
+Exemplo:
+
+```text
+Namespace: virt-lab
+
+VirtualMachine:
+  vm-rhel-9
+
+NetworkAttachmentDefinition:
+  vlan120
+```
+
+Quando utilizarmos NodePools do HyperShift, a referência às redes adicionais será feita por meio dos mecanismos específicos do HCP, utilizando o formato `namespace/nome`.
+
+Esse detalhe deve ser considerado durante a preparação dos namespaces de infraestrutura.
+
+---
+
+## 13. VM com duas interfaces de rede
+
+Vamos consolidar os conceitos utilizando uma VM com duas interfaces.
+
+### 13.1. Cenário
+
+| Interface | Rede | Finalidade |
+|---|---|---|
+| Interface 1 | Pod Network | Comunicação interna com o OpenShift |
+| Interface 2 | VLAN 120 | Comunicação com sistemas corporativos |
+
+### 13.2. Arquitetura
+
+```mermaid
+flowchart TB
+    subgraph NODE["Servidor físico worker-2"]
+
+        subgraph POD["Pod virt-launcher"]
+
+            subgraph VM["VirtualMachine vm-rhel-9"]
+                OS["RHEL 9"]
+
+                NIC1["Interface 01<br/>Masquerade"]
+                NIC2["Interface 02<br/>Bridge"]
+
+                OS --> NIC1
+                OS --> NIC2
+            end
+
+            NAT["NAT"]
+            BIND["Bridge binding"]
+
+            NIC1 --> NAT
+            NIC2 --> BIND
+        end
+
+        OVS["Open vSwitch"]
+        BR["Linux bridge br1"]
+
+        NAT --> OVS
+        BIND --> BR
+    end
+
+    OVS --> OVN["Pod Network"]
+    BR --> VLAN["VLAN 120"]
+
+    OVN --> SVC["Services internos"]
+    VLAN --> LAN["Sistemas corporativos"]
+```
+
+### 13.3. Configuração da VM
+
+O trecho abaixo pode ser integrado à definição de uma VM convencional de laboratório, preservando suas configurações de CPU, memória e discos.
+
+```yaml
+spec:
+  template:
+    spec:
+
+      domain:
+        devices:
+          interfaces:
+            - name: default
+              masquerade: {}
+
+            - name: corporativa
+              bridge: {}
+
+      networks:
+        - name: default
+          pod: {}
+
+        - name: corporativa
+          multus:
+            networkName: vlan120
+```
+
+Observe os relacionamentos.
+
+| Nome | Binding | Rede |
+|---|---|---|
+| `default` | `masquerade` | `pod` |
+| `corporativa` | `bridge` | `multus.networkName: vlan120` |
+
+O nome `corporativa` é o identificador utilizado dentro da definição da VM.
+
+O nome `vlan120` identifica a NetworkAttachmentDefinition que disponibiliza a rede.
+
+### 13.4. Resultado esperado dentro da VM
+
+Depois que a infraestrutura física e o endereçamento estiverem configurados, poderíamos encontrar uma situação semelhante à seguinte.
+
+```text
+Interface    Endereço IP         Finalidade
+enp1s0       10.0.2.2/24         Rede interna
+enp2s0       192.168.120.50/24   Rede corporativa
+```
+
+Os nomes das interfaces e os IPs são ilustrativos.
+
+Dentro da VM, podemos investigar a configuração utilizando:
+
+```bash
+ip -br address
+```
+
+```bash
+ip route
+```
+
+```bash
+ip link show
+```
+
+### 13.5. Cuidado com múltiplos gateways
+
+Imagine que as duas interfaces recebam uma rota default por DHCP.
+
+Poderíamos encontrar uma situação semelhante a:
+
+```text
+default via 10.0.2.1 dev enp1s0 metric 100
+default via 192.168.120.1 dev enp2s0 metric 50
+```
+
+Nesse exemplo, uma alteração na preferência das rotas pode modificar o caminho utilizado pelo tráfego da VM.
+
+Durante o planejamento, precisamos definir:
+
+- Qual interface deve fornecer a rota default.
+- Quais redes devem possuir rotas específicas.
+- Quais servidores DNS devem ser utilizados.
+- Se o caminho de retorno é compatível com o caminho de saída.
+
+Esse cuidado é especialmente importante para workers HCP, pois uma rota incorreta pode comprometer a comunicação com os endpoints do Hosted Control Plane.
+
+---
+
+## 14. Adição de interfaces em VMs em execução
+
+O OpenShift Virtualization 4.22 permite realizar hot plug de interfaces secundárias em VMs que já estão em execução.
+
+No procedimento documentado para uma interface bridge:
+
+1. A NAD deve existir no mesmo namespace da VM.
+2. A VM deve estar em execução.
+3. Uma interface adicional é incluída no manifesto.
+4. A rede correspondente é adicionada.
+5. A configuração é aplicada.
+
+Um detalhe importante é que o procedimento documentado utiliza uma **Live Migration automática** para efetivar a associação da nova interface.
+
+```mermaid
+flowchart LR
+    VM["VM em execução"]
+    EDIT["Alteração do manifesto"]
+    MIG["Live Migration automática"]
+    NEW["VM com interface adicional"]
+
+    VM --> EDIT
+    EDIT --> MIG
+    MIG --> NEW
+```
+
+Podemos acompanhar a migração com:
+
+```bash
+oc get virtualmachineinstancemigration \
+  -n virt-lab -w
+```
+
+Essa é uma conexão direta com o conteúdo estudado na Aula 04.
+
+Uma operação aparentemente simples de networking pode depender de:
+
+- Storage compartilhado.
+- Capacidade de memória disponível.
+- Compatibilidade entre CPUs.
+- Disponibilidade da rede no node de destino.
+- Possibilidade de migrar a VM.
+
+Portanto, a capacidade de Live Migration também influencia determinadas operações administrativas de rede.
+
+> **Para workers gerenciados pelo HyperShift:** não utilize diretamente esse procedimento como método padrão de alteração das interfaces dos workers. A configuração desejada deve respeitar o gerenciamento realizado pelos recursos do NodePool e pelos respectivos controllers.
+
+---
+
+## 15. Redes adicionais utilizando OVN-Kubernetes Localnet
+
+Até agora utilizamos uma Linux bridge como exemplo de conectividade externa.
+
+O OpenShift também oferece a possibilidade de utilizar uma topologia `localnet` do OVN-Kubernetes para conectar workloads a redes físicas.
+
+Essa alternativa merece atenção porque faz parte das opções documentadas para redes adicionais dos workers KubeVirt de Hosted Clusters.
+
+### 15.1. Arquitetura conceitual
+
+```mermaid
+flowchart TB
+    subgraph NODE["Servidor físico"]
+
+        VM["Máquina virtual"]
+        POD["virt-launcher"]
+
+        MULTUS["Multus"]
+        OVN["OVN-Kubernetes"]
+        LOCALNET["Topologia localnet"]
+        OVS["Open vSwitch"]
+
+        VM --> POD
+        POD --> MULTUS
+        MULTUS --> OVN
+        OVN --> LOCALNET
+        LOCALNET --> OVS
+    end
+
+    OVS --> NIC["Uplink físico"]
+    NIC --> SW["Switch e VLAN"]
+```
+
+A topologia localnet permite relacionar a infraestrutura de rede lógica do OVN com uma rede física.
+
+### 15.2. Linux bridge versus OVN localnet
+
+| Característica | Linux bridge | OVN-Kubernetes localnet |
+|---|---|---|
+| Infraestrutura de switching | Linux bridge | OVN e Open vSwitch |
+| Conectividade com rede física | Sim | Sim |
+| Associação a VLAN | Disponível | Disponível |
+| Preparação da infraestrutura física | Necessária | Necessária |
+| Redes adicionais para workers HCP | Documentada | Documentada |
+| Configuração operacional | Bridge e NAD | Topologia OVN e mapeamento físico |
+
+Não precisamos escolher definitivamente entre essas alternativas nesta aula.
+
+Na próxima aula, estudaremos a preparação física utilizando NMState e os cuidados necessários para disponibilizar redes de camada 2 em múltiplos servidores.
+
+---
+
+## 16. Arquitetura de rede dos workers KubeVirt de HCP
+
+Chegamos ao assunto mais importante desta aula para nosso projeto.
+
+A documentação do OpenShift Container Platform 4.22 estabelece que, por padrão, os nodes gerados por um NodePool KubeVirt são conectados à rede de Pods.
+
+É possível adicionar outras redes utilizando NetworkAttachmentDefinitions.
+
+Também é possível desabilitar a conexão à rede padrão e utilizar uma rede adicional como principal.
+
+Isso oferece diferentes possibilidades de arquitetura.
+
+### 16.1. Cenário A — Workers utilizando somente a Pod Network
+
+Essa é a configuração inicial mais simples e será a minha recomendação para o primeiro laboratório HCP.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        subgraph HCP["Hosted Control Plane"]
+            API["kube-apiserver"]
+            IGN["Ignition"]
+            KON["Konnectivity"]
+        end
+
+        OVN["OVN-Kubernetes<br/>Management Cluster"]
+
+        subgraph N1["Servidor físico worker-0"]
+            P1["virt-launcher"]
+            V1["Worker RHCOS 01"]
+
+            P1 --- V1
+        end
+
+        subgraph N2["Servidor físico worker-2"]
+            P2["virt-launcher"]
+            V2["Worker RHCOS 02"]
+
+            P2 --- V2
+        end
+
+        subgraph N3["Servidor físico worker-4"]
+            P3["virt-launcher"]
+            V3["Worker RHCOS 03"]
+
+            P3 --- V3
+        end
+
+        OVN --- P1
+        OVN --- P2
+        OVN --- P3
+
+        OVN --- API
+        OVN --- IGN
+        OVN --- KON
+    end
+```
+
+As conexões com os componentes do control plane representam caminhos lógicos por meio dos respectivos endpoints e Services.
+
+Nesse modelo:
+
+- Cada worker é uma VM KubeVirt.
+- A conectividade primária utiliza a infraestrutura de Pods do Management Cluster.
+- Não precisamos criar uma VLAN física exclusiva para conectar cada worker.
+- O tráfego utiliza os mecanismos de networking disponibilizados pela plataforma.
+
+Esse cenário reduz a quantidade de dependências físicas que precisamos configurar inicialmente.
+
+A exposição de API, Ingress e demais serviços continua exigindo o planejamento apropriado dos mecanismos de publicação.
+
+### 16.2. Cenário B — Pod Network e uma rede adicional
+
+Agora considere que os workers precisam acessar diretamente uma rede corporativa específica.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        HCP["Hosted Control Plane"]
+        OVN["Pod Network"]
+
+        subgraph VM["Worker KubeVirt — RHCOS"]
+            NIC1["Interface principal"]
+            NIC2["Interface adicional"]
+        end
+
+        BR["Linux bridge / Localnet"]
+
+        HCP --- OVN
+        OVN --- NIC1
+        NIC2 --- BR
+    end
+
+    BR --- VLAN["VLAN 120"]
+    VLAN --- INFRA["Serviços corporativos"]
+```
+
+O HyperShift permite solicitar redes adicionais durante a criação do Hosted Cluster utilizando o argumento:
+
+```bash
+--additional-network
+```
+
+Exemplo adaptado do procedimento oficial:
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-prod-01 \
+  --node-pool-replicas 3 \
+  --pull-secret /caminho/pull-secret.json \
+  --memory 8Gi \
+  --cores 2 \
+  --additional-network name:infra-hcp/vlan120
+```
+
+O argumento:
+
+```bash
+--additional-network name:infra-hcp/vlan120
+```
+
+identifica:
+
+| Elemento | Valor |
+|---|---|
+| Namespace da NAD | `infra-hcp` |
+| Nome da NAD | `vlan120` |
+
+O nome e o namespace são ilustrativos. Eles devem corresponder à infraestrutura efetivamente preparada para os workers.
+
+A documentação permite informar múltiplas redes adicionais.
+
+```bash
+--additional-network name:infra-hcp/vlan120 \
+--additional-network name:infra-hcp/vlan130
+```
+
+Esse exemplo ainda não representa o procedimento completo de implantação de um Hosted Cluster.
+
+### 16.3. Cenário C — Rede adicional utilizada como rede principal
+
+Também podemos desabilitar a rede padrão de Pods para os workers e utilizar uma rede adicional como principal.
+
+A documentação apresenta os argumentos:
+
+```bash
+--attach-default-network false
+```
+
+e:
+
+```bash
+--additional-network name:infra-hcp/vlan120
+```
+
+Exemplo:
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-prod-01 \
+  --node-pool-replicas 3 \
+  --pull-secret /caminho/pull-secret.json \
+  --memory 8Gi \
+  --cores 2 \
+  --attach-default-network false \
+  --additional-network name:infra-hcp/vlan120
+```
+
+Arquitetura conceitual:
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        HCP["Hosted Control Plane"]
+        ENDPOINTS["Endpoints publicados"]
+
+        HCP --- ENDPOINTS
+
+        subgraph VM["Worker RHCOS"]
+            NIC["Interface principal<br/>Rede adicional"]
+        end
+
+        BR["Linux bridge / Localnet"]
+        NIC --- BR
+    end
+
+    BR --- LAN["Rede física"]
+    LAN --- GW["Roteamento / Load Balancing"]
+    GW --- ENDPOINTS
+```
+
+Essa abordagem aumenta a importância da preparação da infraestrutura externa.
+
+Antes de adotá-la, devemos garantir que os workers consigam alcançar todos os serviços necessários ao seu provisionamento e funcionamento.
+
+Entre os elementos que precisam ser validados estão:
+
+- Endereçamento IP.
+- DNS.
+- Gateway.
+- Rotas.
+- Endpoint da API.
+- Endpoint de Ignition.
+- Conectividade necessária ao Konnectivity.
+- Registries de imagens.
+- Serviços de infraestrutura utilizados pelo RHCOS.
+
+Os fluxos específicos de publicação e comunicação serão retomados na Fase 5.
+
+### 16.4. Limitação de suporte para redes adicionais de HCP
+
+A documentação do OpenShift Container Platform 4.22 estabelece uma restrição importante para os compute nodes KubeVirt.
+
+São documentadas conexões a múltiplas redes utilizando:
+
+- Linux bridge.
+- User-Defined Networks com topologia `localnet`.
+
+A Red Hat não oferece suporte à conexão desses compute nodes a múltiplas UDNs utilizando topologias overlay de camada 2 ou camada 3.
+
+Portanto, a existência de determinada funcionalidade de rede no OpenShift Virtualization não significa automaticamente que todas as suas combinações sejam suportadas para workers HCP.
+
+---
+
+## 17. A existência de duas redes OVN-Kubernetes
+
+Este é um dos principais conceitos que você precisa dominar antes de iniciar a implantação dos Hosted Clusters.
+
+Considere um Management Cluster utilizando OVN-Kubernetes e um Hosted Cluster também utilizando OVN-Kubernetes.
+
+Teremos duas infraestruturas lógicas de networking administradas por clusters diferentes.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        OVNM["OVN-Kubernetes<br/>Management Cluster"]
+
+        subgraph NODE1["Servidor físico worker-0"]
+
+            subgraph VMA["Worker virtual A"]
+                OVNA["OVN do Hosted Cluster"]
+                APP1["Pod aplicação A"]
+
+                APP1 --> OVNA
+            end
+
+            L1["virt-launcher A"]
+
+            OVNA --> L1
+        end
+
+        subgraph NODE2["Servidor físico worker-2"]
+
+            subgraph VMB["Worker virtual B"]
+                OVNB["OVN do Hosted Cluster"]
+                APP2["Pod aplicação B"]
+
+                APP2 --> OVNB
+            end
+
+            L2["virt-launcher B"]
+
+            OVNB --> L2
+        end
+
+        L1 --- OVNM
+        L2 --- OVNM
+    end
+```
+
+### 17.1. Exemplo de endereçamento
+
+Para facilitar a compreensão visual, considere os seguintes intervalos hipotéticos.
+
+| Rede | Management Cluster | Hosted Cluster |
+|---|---|---|
+| Rede física do Management Cluster | `192.168.10.0/24` | — |
+| Cluster Network | `10.128.0.0/14` | `10.132.0.0/14` |
+| Service Network | `172.30.0.0/16` | `172.31.0.0/16` |
+| Rede física adicional opcional | VLAN 120 | Conforme interfaces dos workers |
+
+Os intervalos diferentes foram escolhidos para facilitar a leitura do exemplo. A definição definitiva dos CIDRs e os requisitos de sobreposição precisam ser validados no procedimento específico de criação do Hosted Cluster.
+
+### 17.2. Comunicação entre aplicações de workers diferentes
+
+Considere:
+
+```text
+Pod A → Worker virtual A
+Pod B → Worker virtual B
+```
+
+Os workers virtuais estão executando em servidores físicos distintos.
+
+O fluxo lógico de comunicação passa pelas seguintes camadas.
+
+```mermaid
+flowchart TD
+    A["Pod A — Hosted Cluster"]
+
+    O1["OVN-Kubernetes do Hosted Cluster"]
+
+    VM1["Interface do worker virtual A"]
+
+    P1["virt-launcher A"]
+
+    MGMT["Rede do Management Cluster"]
+
+    PHY["Infraestrutura física"]
+
+    P2["virt-launcher B"]
+
+    VM2["Interface do worker virtual B"]
+
+    O2["OVN-Kubernetes do Hosted Cluster"]
+
+    B["Pod B — Hosted Cluster"]
+
+    A --> O1
+    O1 --> VM1
+    VM1 --> P1
+    P1 --> MGMT
+    MGMT --> PHY
+    PHY --> P2
+    P2 --> VM2
+    VM2 --> O2
+    O2 --> B
+```
+
+Esse caminho mostra por que uma falha de rede no Management Cluster pode afetar simultaneamente aplicações executadas em diferentes Hosted Clusters.
+
+Também demonstra que a comunicação entre duas aplicações dentro de um Hosted Cluster pode depender de uma infraestrutura de transporte virtualizada adicional.
+
+---
+
+## 18. MTU e encapsulamento em ambientes virtualizados
+
+O OVN-Kubernetes utiliza uma infraestrutura de overlay com encapsulamento Geneve.
+
+Em um cluster convencional, já precisamos considerar a diferença entre o MTU da infraestrutura física e o MTU disponível na rede virtualizada.
+
+Em uma arquitetura com workers virtualizados e redes overlay sobrepostas, essa análise merece atenção adicional.
+
+### 18.1. Representação conceitual
+
+```mermaid
+flowchart TB
+    PHY["Rede física<br/>MTU 1500"]
+
+    OUTER["Overlay OVN<br/>Management Cluster"]
+
+    VM["Interface do worker virtual"]
+
+    INNER["Overlay OVN<br/>Hosted Cluster"]
+
+    APP["Pacote da aplicação"]
+
+    PHY --> OUTER
+    OUTER --> VM
+    VM --> INNER
+    INNER --> APP
+```
+
+Cada camada de encapsulamento utiliza parte da capacidade disponível para transportar seus próprios cabeçalhos.
+
+No cenário de overlays sobrepostos, precisamos considerar o MTU efetivamente disponível em todas as camadas do caminho.
+
+Não adotaremos um valor fixo de MTU para os Hosted Clusters nesta aula. A documentação consultada não fornece um valor universal aplicável a todas as combinações de rede KubeVirt, interfaces adicionais e topologias físicas.
+
+### 18.2. Sintomas que justificam investigar MTU
+
+Durante o troubleshooting, considere essa hipótese quando encontrar comportamentos como:
+
+- Pacotes pequenos funcionando e transferências maiores falhando.
+- Conexões estabelecidas com interrupções durante a transferência de dados.
+- Problemas de comunicação entre workers localizados em servidores físicos diferentes.
+- Diferenças de comportamento entre tráfego local e tráfego entre nodes.
+
+Esses sintomas são indicativos para investigação e não comprovam isoladamente uma falha de MTU.
+
+### 18.3. Consultando o MTU do Management Cluster
+
+```bash
+oc get network.config.openshift.io cluster -o yaml
+```
+
+Para obter a configuração reportada:
+
+```bash
+oc get network.config.openshift.io cluster \
+  -o json | jq '{
+    networkType: .status.networkType,
+    clusterNetwork: .status.clusterNetwork,
+    serviceNetwork: .status.serviceNetwork,
+    clusterNetworkMTU: .status.clusterNetworkMTU
+  }'
+```
+
+Para consultar o MTU das interfaces físicas de um node, utilizando o mecanismo de debug:
+
+```bash
+oc debug node/worker-2
+```
+
+Dentro da sessão:
+
+```bash
+chroot /host
+```
+
+```bash
+ip -br link
+```
+
+```bash
+ip link show bond0
+```
+
+Dentro da VM:
+
+```bash
+ip link show
+```
+
+Após a implantação do Hosted Cluster, precisaremos repetir a consulta da configuração de rede utilizando seu próprio kubeconfig.
+
+> **Recomendação para o projeto:** documente o MTU físico, o MTU da Pod Network do Management Cluster, o MTU observado nas VMs e o MTU da rede de Pods do Hosted Cluster. Isso facilitará substancialmente o diagnóstico futuro.
+
+---
+
+## 19. Networking e Live Migration
+
+Na Aula 04, estudamos os requisitos de armazenamento para a Live Migration.
+
+Agora precisamos relacionar essa operação à infraestrutura de rede.
+
+### 19.1. VM utilizando a rede padrão de Pods
+
+A documentação do OpenShift Virtualization 4.22 apresenta uma observação importante.
+
+**O tráfego que utiliza interfaces conectadas à rede padrão de Pods sofre interrupção durante a Live Migration.**
+
+Isso precisa ser considerado na avaliação das expectativas de disponibilidade da aplicação.
+
+Uma Live Migration bem-sucedida preserva a execução da máquina virtual durante a transferência, mas não deve ser interpretada como garantia de continuidade de todas as conexões de rede.
+
+### 19.2. VM utilizando uma rede secundária física
+
+Considere uma VM conectada à VLAN 120 por meio da bridge `br1`.
+
+Para que ela possa ser transferida entre dois servidores físicos, ambos precisam oferecer a infraestrutura necessária à rede.
+
+```mermaid
+flowchart TB
+    subgraph A["worker-0 — Origem"]
+        VM1["VM"]
+        BR1["br1"]
+
+        VM1 --> BR1
+    end
+
+    subgraph B["worker-2 — Destino"]
+        VM2["VM migrada"]
+        BR2["br1"]
+
+        VM2 --> BR2
+    end
+
+    VM1 -->|"Live Migration"| VM2
+
+    BR1 --> VLAN["VLAN 120"]
+    BR2 --> VLAN
+```
+
+Imagine agora que o switch conectado ao `worker-2` não permita a VLAN 120.
+
+A bridge pode existir no sistema operacional, mas a conectividade externa da VM estará comprometida naquele destino.
+
+### 19.3. Homologação dos servidores físicos
+
+Uma matriz de validação para o nosso laboratório poderia incluir:
+
+| Node | Bridge | VLAN 120 | VLAN 130 | MTU validado | Teste externo |
+|---|---|---|---|---|---|
+| worker-0 | OK | OK | OK | OK | OK |
+| worker-1 | OK | OK | OK | OK | OK |
+| worker-2 | OK | OK | OK | OK | OK |
+| worker-3 | OK | OK | OK | OK | OK |
+| worker-4 | OK | OK | OK | OK | OK |
+| worker-5 | OK | OK | OK | OK | OK |
+
+Essa tabela representa uma meta de homologação, não resultados obtidos no ambiente.
+
+Para considerar a infraestrutura preparada, precisamos validar a conectividade nos diferentes destinos possíveis de uma migração.
+
+---
+
+## 20. Laboratório prático — Inspecionando a rede de uma VM
+
+Nesta aula, podemos realizar uma série de verificações sem modificar a configuração física dos servidores.
+
+Utilizaremos como referência a VM `vm-rhel-9`, criada anteriormente no namespace `virt-lab`.
+
+Caso a VM tenha sido removida após o laboratório anterior, utilize uma VM convencional equivalente.
+
+Os resultados apresentados são ilustrativos.
+
+### 20.1. Identificar o provedor de rede
+
+```bash
+oc get network.config.openshift.io cluster \
+  -o jsonpath='{.status.networkType}{"\n"}'
+```
+
+Resultado esperado em nosso ambiente:
+
+```text
+OVNKubernetes
+```
+
+### 20.2. Localizar a VMI e o servidor físico
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o wide
+```
+
+Exemplo:
+
+```text
+NAME        PHASE     IP            NODENAME   READY
+vm-rhel-9   Running   10.128.4.25   worker-2   True
+```
+
+### 20.3. Consultar as interfaces definidas na VM
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '
+    .spec.template.spec.domain.devices.interfaces
+  '
+```
+
+Verifique os bindings explicitamente configurados.
+
+### 20.4. Consultar as redes declaradas
+
+```bash
+oc get vm vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '
+    .spec.template.spec.networks
+  '
+```
+
+Se os campos não estiverem explicitamente definidos na VM, examine também a configuração efetiva da VMI.
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '{
+    interfaces: .spec.domain.devices.interfaces,
+    networks: .spec.networks
+  }'
+```
+
+Isso ajuda a identificar configurações resultantes dos mecanismos padrão de criação da instância.
+
+### 20.5. Consultar o status das interfaces da VMI
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '.status.interfaces'
+```
+
+Dependendo das informações disponíveis na instância, você poderá encontrar dados como:
+
+- Nome da rede.
+- Endereço MAC.
+- Endereços IP.
+- Nome da interface no sistema operacional.
+- Origem das informações reportadas.
+
+Utilize esses dados como ponto de partida para correlacionar a configuração da VM com o que é observado no guest.
+
+### 20.6. Identificar o Pod virt-launcher
+
+```bash
+oc get pods -n virt-lab \
+  -l kubevirt.io=virt-launcher \
+  -o wide
+```
+
+Exemplo:
+
+```text
+NAME                            IP            NODE
+virt-launcher-vm-rhel-9-r8x7m   10.128.4.25   worker-2
+```
+
+### 20.7. Consultar informações de rede do Multus
+
+Utilizando o nome real do Pod:
+
+```bash
+oc get pod virt-launcher-vm-rhel-9-r8x7m \
+  -n virt-lab \
+  -o json | jq -r '
+    .metadata.annotations[
+      "k8s.v1.cni.cncf.io/network-status"
+    ] // "Annotation não encontrada"
+  '
+```
+
+Essa consulta permite inspecionar as informações de rede registradas pelo mecanismo de conexão do Pod, quando disponíveis.
+
+Procure identificar:
+
+- Redes associadas.
+- Nomes das interfaces.
+- Endereços MAC.
+- Endereços IP reportados.
+- Rede principal e redes adicionais.
+
+Nem todas as informações do sistema operacional convidado estarão necessariamente disponíveis nessa annotation.
+
+### 20.8. Consultar as NADs existentes
+
+```bash
+oc get networkattachmentdefinitions -A
+```
+
+Ou:
+
+```bash
+oc get net-attach-def -A
+```
+
+Para examinar uma NAD:
+
+```bash
+oc get networkattachmentdefinition vlan120 \
+  -n virt-lab \
+  -o yaml
+```
+
+Para visualizar somente a configuração CNI em formato JSON:
+
+```bash
+oc get networkattachmentdefinition vlan120 \
+  -n virt-lab \
+  -o json | jq -r '.spec.config' | jq
+```
+
+### 20.9. Validar a rede dentro do guest
+
+Acesse a VM:
+
+```bash
+virtctl console vm-rhel-9 -n virt-lab
+```
+
+Após autenticar-se no sistema operacional convidado, execute:
+
+```bash
+ip -br address
+```
+
+```bash
+ip route
+```
+
+```bash
+cat /etc/resolv.conf
+```
+
+Para identificar o caminho utilizado para um destino específico:
+
+```bash
+ip route get 192.168.120.1
+```
+
+Essas consultas ajudam a determinar se o guest está utilizando a interface e o gateway esperados.
+
+---
+
+## 21. Troubleshooting inicial de networking
+
+### 21.1. Fluxo recomendado de diagnóstico
+
+```mermaid
+flowchart TD
+    START["VM sem conectividade"]
+
+    RUN{"VMI está Running?"}
+    POD{"virt-launcher operacional?"}
+    INT{"Interfaces foram associadas?"}
+    IP{"Guest possui endereço IP?"}
+    ROUTE{"Rotas estão corretas?"}
+    DNS{"Resolução DNS funciona?"}
+    DEST{"Destino está acessível?"}
+
+    A["Investigar provisionamento da VM"]
+    B["Investigar Pod e eventos CNI"]
+    C["Investigar NAD, Multus e binding"]
+    D["Investigar DHCP ou IP estático"]
+    E["Investigar gateway e roteamento"]
+    F["Investigar DNS"]
+    G["Investigar OVN, VLAN, MTU e políticas"]
+    OK["Conectividade validada"]
+
+    START --> RUN
+
+    RUN -->|Não| A
+    RUN -->|Sim| POD
+
+    POD -->|Não| B
+    POD -->|Sim| INT
+
+    INT -->|Não| C
+    INT -->|Sim| IP
+
+    IP -->|Não| D
+    IP -->|Sim| ROUTE
+
+    ROUTE -->|Não| E
+    ROUTE -->|Sim| DNS
+
+    DNS -->|Não| F
+    DNS -->|Sim| DEST
+
+    DEST -->|Não| G
+    DEST -->|Sim| OK
+```
+
+### 21.2. Cenário 1 — VM possui rede padrão, mas não acessa um serviço
+
+Investigue inicialmente:
+
+```bash
+oc get vmi -n virt-lab -o wide
+```
+
+```bash
+oc get pods -n virt-lab -o wide
+```
+
+```bash
+oc describe vmi vm-rhel-9 -n virt-lab
+```
+
+Verifique:
+
+- Configuração de masquerade.
+- DHCP no sistema operacional.
+- Rotas do guest.
+- DNS.
+- Endereço e disponibilidade do serviço.
+- NetworkPolicies aplicáveis.
+- Conectividade do Management Cluster com o destino.
+
+Se outras VMs no mesmo node também apresentam o problema, amplie a investigação para a infraestrutura física e o OVN daquele servidor.
+
+### 21.3. Cenário 2 — VM não inicia após adicionar uma rede secundária
+
+Consulte:
+
+```bash
+oc describe vmi vm-rhel-9 -n virt-lab
+```
+
+```bash
+oc get pods -n virt-lab
+```
+
+```bash
+oc get events -n virt-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+```bash
+oc get networkattachmentdefinition vlan120 \
+  -n virt-lab \
+  -o yaml
+```
+
+Verifique:
+
+- Existência da NAD.
+- Namespace correto.
+- Correspondência entre os nomes de `interfaces` e `networks`.
+- Nome da bridge.
+- Disponibilidade da bridge nos nodes.
+- Configuração do plugin CNI.
+- Restrições de scheduling.
+
+Erros durante a criação da rede do Pod justificam uma investigação do Multus e do plugin responsável pela conexão.
+
+### 21.4. Cenário 3 — Interface secundária existe, mas não recebe IP
+
+Se a interface foi apresentada ao sistema operacional, mas permanece sem endereço, investigue:
+
+- Configuração da interface dentro da VM.
+- Disponibilidade do DHCP na VLAN.
+- Configuração de IP estático, quando utilizada.
+- VLAN configurada na NAD.
+- VLAN permitida no switch.
+- Bridge configurada no servidor.
+- Caminho entre o servidor físico e o DHCP.
+
+Lembre-se da restrição de IPAM na NAD de Linux bridge para VMs.
+
+### 21.5. Cenário 4 — VM perde conectividade após Live Migration
+
+Considere que a VM funcionava corretamente no `worker-0`, mas perdeu conectividade após migrar para o `worker-4`.
+
+A primeira ação será confirmar a nova localização.
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o wide
+```
+
+Depois compare os dois servidores.
+
+```bash
+oc debug node/worker-0 -- chroot /host ip -br link
+```
+
+```bash
+oc debug node/worker-4 -- chroot /host ip -br link
+```
+
+Para ambientes com Linux bridge, também podemos consultar:
+
+```bash
+oc debug node/worker-4 -- chroot /host bridge vlan show
+```
+
+Avalie:
+
+- Existência da bridge nos dois nodes.
+- Estado das interfaces físicas.
+- VLANs disponíveis.
+- MTU.
+- Configuração dos switches.
+- Conectividade após a conclusão da migração.
+
+É importante distinguir uma interrupção transitória documentada durante a migração de uma falha persistente após sua conclusão.
+
+### 21.6. Cenário 5 — Worker HCP Running, mas Node NotReady
+
+Nesse cenário, já sabemos que a máquina virtual pode estar operacional enquanto o node do Hosted Cluster apresenta problemas.
+
+Uma sequência inicial de investigação seria:
+
+| Verificação | Camada |
+|---|---|
+| VM e VMI em execução | OpenShift Virtualization |
+| `virt-launcher` operacional | Management Cluster |
+| Interfaces corretamente associadas | Multus e KubeVirt |
+| Endereço IP do RHCOS | Sistema operacional convidado |
+| Rotas e DNS | Rede do worker |
+| Acesso à API do Hosted Cluster | Publicação do control plane |
+| Comunicação do kubelet | RHCOS e Hosted Cluster |
+| OVN-Kubernetes do Hosted Cluster | Rede do cluster consumidor |
+
+Essa metodologia evita que todas as falhas de conectividade sejam atribuídas imediatamente ao HyperShift.
+
+---
+
+## 22. Qual arquitetura de rede recomendo para nosso projeto?
+
+Considerando nosso objetivo de implantar e sustentar múltiplos Hosted Clusters, recomendo evoluir em três etapas.
+
+### Etapa 1 — Pod Network como rede principal
+
+```mermaid
+flowchart LR
+    VM["Worker KubeVirt"]
+    POD["virt-launcher"]
+    OVN["OVN-Kubernetes"]
+    HCP["Hosted Control Plane"]
+
+    VM --> POD
+    POD --> OVN
+    OVN --> HCP
+```
+
+Utilizar inicialmente a configuração padrão dos workers KubeVirt.
+
+Objetivos:
+
+- Validar o provisionamento do Hosted Cluster.
+- Compreender os fluxos de comunicação.
+- Validar a exposição dos endpoints.
+- Validar o armazenamento.
+- Verificar o registro dos workers.
+- Realizar os primeiros testes de Live Migration.
+
+### Etapa 2 — Adicionar uma rede secundária
+
+```mermaid
+flowchart LR
+    VM["Worker KubeVirt"]
+
+    VM --> OVN["Pod Network"]
+    VM --> VLAN["Rede adicional VLAN 120"]
+
+    OVN --> HCP["Hosted Control Plane"]
+    VLAN --> LAN["Rede corporativa"]
+```
+
+Objetivos:
+
+- Validar a configuração física.
+- Compreender o comportamento do Multus.
+- Validar a conectividade por NAD.
+- Testar roteamento.
+- Validar migração entre diferentes servidores e racks.
+
+### Etapa 3 — Avaliar a utilização de rede física como principal
+
+Somente após homologar as etapas anteriores, avaliar a necessidade de utilizar uma rede adicional como rede principal dos workers.
+
+Essa arquitetura pode ser adequada quando existem requisitos específicos de:
+
+- Endereçamento corporativo.
+- Integração com redes físicas existentes.
+- Segmentação por VLAN.
+- Políticas externas de roteamento e segurança.
+- Acesso direto a determinados serviços.
+
+A escolha deve ser orientada pelos requisitos técnicos reais do ambiente.
+
+### 22.1. Comparação das alternativas
+
+| Critério | Pod Network | Pod Network + rede adicional | Rede adicional principal |
+|---|---|---|---|
+| Complexidade inicial | Baixa | Intermediária | Alta |
+| Dependência de VLANs adicionais | Baixa | Sim | Sim |
+| Dependência de infraestrutura externa | Menor | Intermediária | Maior |
+| Flexibilidade de integração física | Menor | Alta | Alta |
+| Necessidade de preparação dos nodes | Configuração padrão | Adicional | Adicional |
+| Adequação ao primeiro laboratório | Alta | Segunda etapa | Após homologação |
+
+Essa classificação é uma recomendação de implantação progressiva para nosso projeto, e não uma classificação oficial de suporte da Red Hat.
+
+---
+
+## 23. Comandos essenciais para consulta rápida
+
+### Rede do Management Cluster
+
+```bash
+oc get network.config.openshift.io cluster -o yaml
+
+oc get network.operator.openshift.io cluster -o yaml
+
+oc get pods -n openshift-ovn-kubernetes -o wide
+```
+
+### Multus e redes adicionais
+
+```bash
+oc get pods -n openshift-multus -o wide
+
+oc get networkattachmentdefinition -A
+
+oc get net-attach-def -A
+```
+
+### Redes das máquinas virtuais
+
+```bash
+oc get vmi -A -o wide
+
+oc get pods -A -l kubevirt.io=virt-launcher -o wide
+```
+
+```bash
+oc get vmi <vm> -n <namespace> \
+  -o json | jq '.status.interfaces'
+```
+
+```bash
+oc get vm <vm> -n <namespace> \
+  -o json | jq '.spec.template.spec.networks'
+```
+
+```bash
+oc get vm <vm> -n <namespace> \
+  -o json | jq '.spec.template.spec.domain.devices.interfaces'
+```
+
+### Configuração de uma NAD
+
+```bash
+oc get networkattachmentdefinition <nome> \
+  -n <namespace> \
+  -o json | jq -r '.spec.config' | jq
+```
+
+### Interfaces do sistema operacional convidado
+
+```bash
+virtctl console <vm> -n <namespace>
+```
+
+Dentro da VM:
+
+```bash
+ip -br address
+
+ip route
+
+ip link show
+
+cat /etc/resolv.conf
+```
+
+---
+
+## 24. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+- [ ] Qual é o papel do OVN-Kubernetes na conectividade de uma VM?
+- [ ] Como a interface da VM se relaciona com o Pod virt-launcher?
+- [ ] Qual é a diferença entre `networks` e `interfaces`?
+- [ ] Como funciona o binding masquerade?
+- [ ] Por que o IP interno da VM pode ser diferente do IP do Pod?
+- [ ] Como disponibilizar uma aplicação de uma VM por meio de um Service?
+- [ ] Qual é a diferença entre bridge binding e Linux bridge?
+- [ ] Qual é a responsabilidade do Multus?
+- [ ] Qual é a finalidade de uma NetworkAttachmentDefinition?
+- [ ] Por que a criação de uma NAD não é suficiente para preparar a rede física?
+- [ ] Qual é a restrição de IPAM em NADs de Linux bridge para VMs?
+- [ ] Como conectar uma VM simultaneamente à Pod Network e a uma VLAN?
+- [ ] Qual é a rede padrão utilizada pelos workers KubeVirt de HCP?
+- [ ] Como adicionar redes utilizando `--additional-network`?
+- [ ] Qual é a finalidade de `--attach-default-network false`?
+- [ ] Quais topologias de redes adicionais são suportadas para os compute nodes KubeVirt?
+- [ ] Por que precisamos considerar o MTU de diferentes camadas?
+- [ ] Como uma Live Migration pode afetar a conectividade da VM?
+- [ ] Como identificar se uma falha pertence à rede física, à virtualização ou ao Hosted Cluster?
+
+Neste momento, não considero necessário aprofundar os bancos de dados internos do OVN, programação de fluxos OpenFlow, desenvolvimento de plugins CNI, SR-IOV ou todas as possibilidades de User-Defined Networks.
+
+Esses assuntos poderão ser estudados conforme surgirem requisitos específicos ou situações de troubleshooting mais avançadas.
+
+---
+
+## 25. Próxima aula
+
+Na **Aula 07 — NMState, bridges, VLANs e preparação das redes físicas**, transformaremos os conceitos desta aula em uma configuração de infraestrutura bare metal.
+
+Utilizaremos como referência nosso Management Cluster com seis workers físicos distribuídos em três racks.
+
+Estudaremos:
+
+- Kubernetes NMState Operator.
+- NodeNetworkState — NNS.
+- NodeNetworkConfigurationPolicy — NNCP.
+- NodeNetworkConfigurationEnactment — NNCE.
+- Interfaces físicas dedicadas.
+- Bonds e Linux bridges.
+- Transporte de VLANs.
+- Criação das NetworkAttachmentDefinitions.
+- Validação de conectividade.
+- Distribuição das redes entre os servidores físicos.
+- Cuidados para evitar perda de conectividade do Management Cluster.
+- Preparação para Live Migration.
+
+**Pergunta sugerida para continuidade:**
+
+> Vamos continuar a Fase 3, Aula 07. Explique como preparar a rede física dos servidores bare metal para OpenShift Virtualization 4.22 utilizando NMState Operator, NNS, NNCP, NNCE, bonds, Linux bridges, VLANs e NetworkAttachmentDefinitions. Inclua um exemplo prático para disponibilizar redes adicionais aos workers KubeVirt de HCP, considerando alta disponibilidade, Live Migration e os cuidados para preservar a conectividade do Management Cluster. Utilize exclusivamente o MCP da Red Hat.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Virtualization 4.22
+
+1. [Connect a VM to the default pod network](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-conditional_virt_connect_vm_to_default_pod_network)  
+   Conectividade das VMs com a rede padrão de Pods, masquerade, suporte a jumbo frames e comportamento durante Live Migration.
+
+2. [Configure masquerade mode with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_configuring_masquerade_mode_cli)  
+   Funcionamento do NAT, DHCP, configuração de interfaces, portas de entrada e restrições relacionadas às User-Defined Networks.
+
+3. [Connect a VM to the physical network with a Linux bridge](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_connect_vms_to_linux_bridge_network)  
+   Preparação de Linux bridges, integração com NNCP, redes secundárias e associação de interfaces às VMs.
+
+4. [Create a Linux bridge NAD with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_creating_linux_bridge_nad_cli)  
+   Configuração de NetworkAttachmentDefinitions, VLAN, resourceName, proteção contra MAC spoofing e restrições de IPAM.
+
+5. [Hot plug a secondary network interface with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-virt_hot_plugging_bridge_network_interface_cli)  
+   Adição de interfaces bridge em VMs em execução, associação entre networks e interfaces e Live Migration automática.
+
+6. [Expose a VM as a Kubernetes service](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-conditional_virt_configure_vm_as_a_service)  
+   Exposição de aplicações executadas em máquinas virtuais utilizando Services Kubernetes.
+
+### Red Hat OpenShift Container Platform 4.22
+
+7. [Understand the OVN-Kubernetes network plugin](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-understand_ovn_kubernetes_network_plugin_con)  
+   Arquitetura de overlay, rede virtualizada de Pods e Services e responsabilidades do OVN-Kubernetes.
+
+8. [Introduction to OVN-Kubernetes architecture](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-ovn_kubernetes_architecture_con)  
+   Componentes internos do OVN, Northbound Database, Southbound Database, `ovn-northd` e Open vSwitch.
+
+9. [Install Multus-related networking components](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-install_multus_related_networking_components_con)  
+   Multus CNI, múltiplas redes e utilização de NetworkAttachmentDefinitions.
+
+10. [Use an OVN-Kubernetes localnet topology to map VLANs to a secondary interface](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-nw_multus_edit_network_additional_vlans)  
+    Integração entre topologia localnet, VLANs físicas e interfaces adicionais.
+
+11. [Deploying hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro)  
+    Arquitetura de implantação dos Hosted Clusters, requisitos de infraestrutura e opções de networking para NodePools.
+
+12. [Additional networks, guaranteed CPUs, and VM scheduling for node pools](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_addl_config)  
+    Configurações adicionais dos workers KubeVirt e utilização padrão da Pod Network.
+
+13. [Adding multiple networks to a node pool](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_add_networks)  
+    Configuração de redes adicionais pelo argumento `--additional-network`, suporte a Linux bridge e localnet e restrições de múltiplas UDNs overlay.
+
+14. [Using an additional network as default](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-hcp_virt_addl_network_deploying_hosted_control_planes_on_openshift_virtualization)  
+    Utilização de uma rede adicional como rede principal dos workers e configuração de `--attach-default-network false`.
+
+15. [Creating a hosted cluster by using the console](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_create_hc_console)  
+    Configuração de múltiplas redes de NodePools por meio do console e seleção da rede padrão dos workers.
+
+---
+
