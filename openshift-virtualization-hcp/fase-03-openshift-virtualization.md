@@ -19611,3 +19611,2682 @@ Estudaremos:
 
 ---
 
+<a name="aula-09"></a>
+
+## Aula 09 — Live Migration, eviction e manutenção dos servidores físicos
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 3 — OpenShift Virtualization**  
+**Versões de referência — OpenShift Virtualization 4.22 e OpenShift Container Platform 4.22**
+
+---
+
+## 1. Objetivo da aula
+
+Nas aulas anteriores, estudamos os requisitos de armazenamento, networking, CPU, memória e scheduling das máquinas virtuais.
+
+Agora vamos reunir esses conhecimentos em uma das operações mais importantes para a sustentação da nossa arquitetura.
+
+**Como realizar a manutenção de um servidor físico que hospeda workers virtuais de múltiplos Hosted Clusters sem comprometer a disponibilidade das aplicações?**
+
+Esse cenário será recorrente durante:
+
+- Atualizações do Management Cluster.
+- Atualizações do OpenShift Virtualization.
+- Atualizações de firmware e BIOS.
+- Substituição de componentes físicos.
+- Manutenção de interfaces de rede.
+- Expansão de memória RAM.
+- Redistribuição de workloads.
+- Manutenção preventiva dos servidores.
+
+Ao final desta aula, você deverá compreender:
+
+- Como funciona internamente uma Live Migration.
+- A finalidade do recurso `VirtualMachineInstanceMigration`.
+- As estratégias de eviction das máquinas virtuais.
+- O comportamento de `cordon`, `drain` e `uncordon`.
+- A utilização do Node Maintenance Operator.
+- O tratamento específico das VMs que representam workers de Hosted Clusters.
+- A diferença entre manutenção planejada e falha abrupta.
+- Como diagnosticar migrações bloqueadas ou malsucedidas.
+
+Esta é uma das aulas mais importantes da Fase 3 para a administração de ambientes de produção.
+
+---
+
+## 2. Comparação com o VMware vSphere
+
+Como você já possui experiência com VMware, podemos iniciar estabelecendo algumas correspondências operacionais.
+
+| VMware vSphere | OpenShift Virtualization |
+|---|---|
+| vMotion | Live Migration |
+| Maintenance Mode | NodeMaintenance ou cordon e drain |
+| Escolha do destino da VM | Scheduling realizado pelo Kubernetes e KubeVirt |
+| Shared Datastore | Armazenamento compartilhado compatível com RWX |
+| Compatibilidade de CPU | Compatibilidade do modelo de CPU da VM entre nodes |
+| DRS | Scheduler e mecanismos de redistribuição, como o descheduler |
+| HA após falha de host | Recuperação das VMs e workloads pelos respectivos mecanismos de gerenciamento |
+| Storage vMotion | Migração de armazenamento, operação distinta da Live Migration convencional |
+
+Essas correspondências são conceituais. As garantias e os mecanismos de execução precisam ser avaliados individualmente em cada plataforma.
+
+No VMware, você pode colocar um host ESXi em manutenção e transferir suas VMs para outros servidores disponíveis.
+
+No OpenShift Virtualization, precisamos considerar também que o servidor físico é um node Kubernetes.
+
+Isso significa que a manutenção poderá envolver simultaneamente:
+
+- Pods convencionais.
+- Pods dos Operators.
+- Componentes de infraestrutura.
+- Pods `virt-launcher`.
+- Máquinas virtuais.
+- Workers de diferentes Hosted Clusters.
+- Aplicações executadas dentro dessas VMs.
+
+---
+
+## 3. Cenário de referência do laboratório
+
+Vamos utilizar a mesma infraestrutura das aulas anteriores.
+
+### 3.1. Servidores físicos
+
+| Node | Rack | CPU física | Memória |
+|---|---|---:|---:|
+| worker-0 | rack-a | 48 cores | 512 GiB |
+| worker-1 | rack-a | 48 cores | 512 GiB |
+| worker-2 | rack-b | 48 cores | 512 GiB |
+| worker-3 | rack-b | 48 cores | 512 GiB |
+| worker-4 | rack-c | 48 cores | 512 GiB |
+| worker-5 | rack-c | 48 cores | 512 GiB |
+
+As capacidades são as premissas didáticas utilizadas na Aula 08.
+
+### 3.2. Hosted Clusters
+
+| Hosted Cluster | Workers virtuais |
+|---|---:|
+| hc-prod-01 | 6 |
+| hc-prod-02 | 6 |
+| hc-hml-01 | 3 |
+| hc-dev-01 | 3 |
+| **Total** | **18** |
+
+Imagine que precisamos atualizar o firmware do servidor físico `worker-0`.
+
+Nesse servidor estão executando três máquinas virtuais pertencentes a Hosted Clusters diferentes.
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        subgraph W0["worker-0 — Manutenção necessária"]
+            VM1["VM worker<br/>hc-prod-01"]
+            VM2["VM worker<br/>hc-prod-02"]
+            VM3["VM worker<br/>hc-dev-01"]
+        end
+
+        W1["worker-1"]
+        W2["worker-2"]
+        W3["worker-3"]
+        W4["worker-4"]
+        W5["worker-5"]
+
+    end
+
+    VM1 --> HC1["Hosted Cluster Produção 01"]
+    VM2 --> HC2["Hosted Cluster Produção 02"]
+    VM3 --> HC3["Hosted Cluster Desenvolvimento 01"]
+
+    style W0 fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+Um desligamento direto desse servidor poderia interromper simultaneamente três workers virtuais.
+
+A Live Migration permite transferir a execução dessas máquinas para outros servidores antes da manutenção.
+
+---
+
+## 4. O que é Live Migration?
+
+A Live Migration permite mover uma máquina virtual em execução de um node físico para outro dentro do mesmo cluster.
+
+O objetivo é preservar o estado de execução do sistema operacional e dos processos existentes durante essa movimentação.
+
+A documentação do OpenShift Virtualization indica a utilização desse mecanismo principalmente para manutenção dos nodes e atualizações do cluster.
+
+### 4.1. Antes da migração
+
+```mermaid
+flowchart TB
+    subgraph SRC["worker-0 — Origem"]
+
+        subgraph POD["virt-launcher origem"]
+            VM["Worker virtual RHCOS"]
+            MEM["Memória em utilização"]
+            CPU["Estado das vCPUs"]
+
+            VM --- MEM
+            VM --- CPU
+        end
+    end
+
+    subgraph DST["worker-2 — Destino"]
+        FREE["Recursos disponíveis"]
+    end
+
+    PVC["PVC compartilhado<br/>RWX + Block"]
+
+    POD --- PVC
+```
+
+### 4.2. Durante a migração
+
+```mermaid
+flowchart TB
+    subgraph SRC["worker-0 — Origem"]
+        POD1["virt-launcher origem"]
+        VM1["VM em execução"]
+        VM1 --- POD1
+    end
+
+    subgraph DST["worker-2 — Destino"]
+        POD2["virt-launcher destino"]
+        VM2["Ambiente de destino"]
+        VM2 --- POD2
+    end
+
+    POD1 -->|"Transferência da memória<br/>e estado de execução"| POD2
+
+    PVC["PVC compartilhado<br/>RWX + Block"]
+
+    POD1 --- PVC
+    POD2 --- PVC
+
+    style POD1 fill:#fef3c7,stroke:#d97706,color:#000
+    style POD2 fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+### 4.3. Após a migração
+
+```mermaid
+flowchart TB
+    subgraph SRC["worker-0 — Origem"]
+        FREE["Servidor liberado<br/>para manutenção"]
+    end
+
+    subgraph DST["worker-2 — Destino"]
+        POD["virt-launcher destino"]
+        VM["Worker virtual RHCOS"]
+        MEM["Estado de memória preservado"]
+
+        VM --- POD
+        VM --- MEM
+    end
+
+    PVC["PVC compartilhado<br/>RWX + Block"]
+
+    POD --- PVC
+
+    style SRC fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+Na arquitetura convencional com armazenamento compartilhado, os discos persistentes permanecem disponíveis no backend.
+
+O processo de migração transfere principalmente o estado de execução da máquina virtual entre os servidores.
+
+A documentação também informa que o tráfego de Live Migration é protegido por TLS por padrão.
+
+---
+
+## 5. Funcionamento interno da Live Migration
+
+### 5.1. Componentes envolvidos
+
+| Componente | Responsabilidade durante a migração |
+|---|---|
+| VirtualMachineInstance | Representa a instância que está sendo movimentada |
+| VirtualMachineInstanceMigration | Representa a solicitação de migração |
+| virt-controller | Coordena a reconciliação dos recursos de virtualização |
+| kube-scheduler | Seleciona um servidor de destino elegível |
+| virt-handler de origem | Participa da coordenação local da VM de origem |
+| virt-handler de destino | Participa da preparação do ambiente de destino |
+| virt-launcher de origem | Hospeda a execução original da VM |
+| virt-launcher de destino | Hospeda o ambiente que receberá a execução |
+| QEMU e libvirt | Executam os mecanismos de virtualização e transferência de estado |
+| CSI e storage | Disponibilizam os volumes necessários |
+| Infraestrutura de rede | Transporta os dados de migração |
+
+### 5.2. Diagrama de sequência
+
+O diagrama apresenta o fluxo funcional simplificado da operação, abstraindo chamadas internas e reconciliações intermediárias.
+
+```mermaid
+sequenceDiagram
+    participant ADM as Administrador ou eviction
+    participant API as OpenShift API
+    participant CTRL as Controllers KubeVirt
+    participant SCH as kube-scheduler
+    participant SRC as Node origem
+    participant DST as Node destino
+    participant STG as Storage compartilhado
+
+    ADM->>API: Solicita migração
+    API->>CTRL: VirtualMachineInstanceMigration
+
+    CTRL->>CTRL: Avalia possibilidade de migração
+    CTRL->>API: Prepara Pod de destino
+
+    SCH->>DST: Seleciona node elegível
+
+    DST->>STG: Disponibiliza volumes da VM
+    DST->>DST: Prepara ambiente de virtualização
+
+    SRC->>DST: Transfere memória e estado da VM
+
+    SRC->>DST: Conclui transferência da execução
+
+    DST->>API: Atualiza estado da VMI
+    CTRL->>API: Registra resultado da migração
+
+    SRC->>SRC: Libera recursos de origem
+```
+
+Durante a migração, podem existir temporariamente dois Pods `virt-launcher` associados à operação.
+
+Um representa o ambiente de origem e o outro representa o ambiente de destino.
+
+Isso explica parte da necessidade de capacidade adicional no Management Cluster.
+
+### 5.3. O que permanece e o que muda?
+
+| Elemento | Comportamento esperado em uma Live Migration bem-sucedida |
+|---|---|
+| VirtualMachine | Preservada |
+| VirtualMachineInstance | Mantém a continuidade da instância |
+| Sistema operacional convidado | Continua executando |
+| Processos dentro da VM | Estado preservado |
+| Memória da VM | Transferida |
+| Servidor físico | Alterado |
+| Pod virt-launcher | Substituído pelo ambiente de destino |
+| PVCs compartilhados | Permanecem associados à VM |
+| Endereço do Pod | Pode mudar |
+| Conectividade de rede | Depende da arquitetura utilizada |
+| Worker do Hosted Cluster | Espera-se continuidade operacional em condições normais |
+
+> **Atenção:** a documentação de networking do OpenShift Virtualization 4.22 informa que o tráfego pelas interfaces conectadas à rede padrão de Pods sofre interrupção durante a Live Migration. Não devemos assumir perda zero de pacotes ou continuidade garantida de todas as sessões TCP.
+
+---
+
+## 6. Pre-copy e Post-copy
+
+Para compreender por que determinadas migrações demoram mais ou não conseguem terminar, precisamos conhecer dois mecanismos de transferência de memória.
+
+### 6.1. Pre-copy
+
+Durante o processo de pre-copy, a memória da VM é transferida enquanto o sistema operacional continua executando na origem.
+
+Entretanto, a VM continua realizando operações de escrita em memória.
+
+As páginas de memória modificadas durante esse processo precisam ser transferidas novamente.
+
+Essas páginas são conhecidas como **dirty pages**.
+
+```mermaid
+flowchart LR
+    subgraph SRC["Origem"]
+        RAM1["Memória da VM"]
+        WRITE["Aplicações modificando memória"]
+        WRITE --> RAM1
+    end
+
+    subgraph DST["Destino"]
+        RAM2["Memória recebida"]
+    end
+
+    RAM1 -->|"Primeira transferência"| RAM2
+    RAM1 -->|"Páginas modificadas"| RAM2
+    RAM1 -->|"Novas alterações"| RAM2
+```
+
+Em condições favoráveis, a quantidade de memória restante diminui progressivamente até que seja possível concluir a transferência da execução.
+
+### 6.2. O problema da convergência
+
+Considere uma VM executando uma aplicação com grande quantidade de alterações em memória, como um banco de dados sob carga intensa.
+
+Se a memória continuar sendo modificada em uma taxa muito elevada, a migração poderá ter dificuldade para convergir.
+
+A documentação utiliza justamente esse cenário para explicar as configurações de migração de workloads pesados.
+
+| Cenário ilustrativo | Tendência |
+|---|---|
+| Poucas alterações de memória e rede rápida | Migração mais simples |
+| Muitas alterações e rede rápida | Maior tempo de transferência |
+| Muitas alterações e rede congestionada | Risco de não convergência |
+| Ausência de progresso na cópia | Possibilidade de cancelamento por timeout |
+
+Isso significa que duas máquinas virtuais com exatamente 64 GiB de memória podem apresentar tempos de migração significativamente diferentes.
+
+### 6.3. Post-copy
+
+O OpenShift Virtualization permite habilitar o modo post-copy para auxiliar a conclusão de migrações quando a fase de pre-copy não consegue convergir.
+
+Nesse modelo, a execução passa para o destino enquanto ainda existem dados de memória a serem transferidos da origem.
+
+```mermaid
+flowchart LR
+    SRC["Servidor de origem<br/>Memória restante"]
+
+    DST["Servidor de destino<br/>VM em execução"]
+
+    SRC -->|"Páginas ainda necessárias"| DST
+    DST -.->|"Solicitação de memória"| SRC
+```
+
+O parâmetro utilizado é:
+
+```yaml
+spec:
+  liveMigrationConfig:
+    allowPostCopy: true
+```
+
+Por padrão, `allowPostCopy` está desabilitado.
+
+### 6.4. Riscos do post-copy
+
+A documentação apresenta uma advertência importante.
+
+O post-copy pode afetar o desempenho durante a transferência e não deve ser utilizado para dados críticos ou em redes instáveis.
+
+Durante parte da operação, a conclusão da migração ainda depende da comunicação com o servidor de origem.
+
+Para nossa arquitetura inicial de produção, recomendo manter o post-copy desabilitado e investigar primeiro:
+
+- Saturação da rede de migração.
+- Quantidade de migrações simultâneas.
+- Taxa de alterações de memória.
+- Capacidade dos servidores.
+- Timeouts configurados.
+
+---
+
+## 7. Pré-requisitos para Live Migration
+
+Os requisitos desta seção foram introduzidos nas aulas anteriores. Agora podemos consolidá-los em uma única matriz operacional.
+
+| Requisito | Motivo |
+|---|---|
+| Storage compartilhado RWX | Disponibilizar os discos para origem e destino |
+| Capacidade de CPU | Executar a VM no servidor de destino |
+| CPU compatível | Preservar a capacidade de execução do guest |
+| Memória disponível | Acomodar a VM durante a transferência |
+| Banda de rede suficiente | Transferir memória e estado |
+| Redes adicionais disponíveis | Preservar a conectividade da VM |
+| Scheduling compatível | Permitir a seleção do destino |
+| Dispositivos migráveis | Evitar dependências físicas incompatíveis |
+| Servidor de origem operacional | Permitir a transferência do estado existente |
+
+### 7.1. Storage
+
+Uma VM com os seguintes discos não atende aos requisitos documentados de migração compartilhada.
+
+| Disco | AccessMode |
+|---|---|
+| Root disk | RWX |
+| Dados 01 | RWX |
+| Dados 02 | RWO |
+
+O terceiro disco é suficiente para impedir a operação.
+
+Nos Hosted Clusters, devemos incluir nessa análise os volumes disponibilizados por intermédio do KubeVirt CSI.
+
+### 7.2. CPU
+
+Quando uma VM utiliza o modelo de CPU do host, o servidor de destino precisa suportar o modelo utilizado pela VM.
+
+Essa condição merece atenção em ambientes com diferentes gerações de processadores.
+
+| Servidor | Geração de CPU |
+|---|---|
+| worker-0 | Geração A |
+| worker-1 | Geração A |
+| worker-2 | Geração A |
+| worker-3 | Geração B |
+| worker-4 | Geração B |
+| worker-5 | Geração B |
+
+A existência de capacidade disponível em um servidor mais antigo não garante que ele possa receber uma VM originada em um servidor mais novo.
+
+Essa compatibilidade precisa ser homologada antes de considerar todos os servidores parte do mesmo conjunto de destinos.
+
+### 7.3. Memória
+
+A documentação apresenta a fórmula aproximada estudada na Aula 08.
+
+\[
+MemóriaReserva =
+NodesEmDrainSimultâneo
+\times
+MaiorTotalDeRequestsDeMemóriaDeVMsPorNode
+\]
+
+Se o servidor mais ocupado possui 350 GiB de requests de memória de VMs e pretendemos realizar manutenção de um node por vez:
+
+```text
+1 × 350 GiB = 350 GiB de reserva aproximada
+```
+
+Para dois nodes simultaneamente:
+
+```text
+2 × 350 GiB = 700 GiB de reserva aproximada
+```
+
+Além da capacidade agregada, precisamos confirmar que existem destinos individuais compatíveis com o tamanho das VMs.
+
+### 7.4. Dispositivos físicos
+
+A documentação apresenta dispositivos passthrough, como GPUs, entre os exemplos de configurações que podem impedir Live Migration.
+
+Isso precisa ser considerado antes de criar NodePools destinados a workloads com acesso direto a hardware.
+
+Workers com esses requisitos podem necessitar de uma estratégia de manutenção diferente.
+
+---
+
+## 8. Rede dedicada para Live Migration
+
+A documentação do OpenShift Virtualization recomenda fortemente a utilização de uma rede Multus dedicada para Live Migration.
+
+O principal benefício é reduzir o impacto da transferência de memória sobre as redes utilizadas pelos workloads.
+
+### 8.1. Migração utilizando infraestrutura compartilhada
+
+```mermaid
+flowchart LR
+    N1["worker-0"]
+    N2["worker-2"]
+
+    NET["Rede compartilhada"]
+
+    N1 -->|"Tráfego das aplicações"| NET
+    N1 -->|"Migração de 64 GiB"| NET
+    N1 -->|"Tráfego de infraestrutura"| NET
+
+    NET --> N2
+
+    style NET fill:#fef3c7,stroke:#d97706,color:#000
+```
+
+Nesse cenário, diversas categorias de tráfego disputam a capacidade da mesma infraestrutura.
+
+### 8.2. Migração utilizando uma rede dedicada
+
+```mermaid
+flowchart TB
+    subgraph NODE1["worker-0"]
+        A["Rede principal"]
+        B["Rede de migração"]
+    end
+
+    subgraph NODE2["worker-2"]
+        C["Rede principal"]
+        D["Rede de migração"]
+    end
+
+    A <-->|"Workloads e infraestrutura"| C
+    B <-->|"Transferência da memória da VM"| D
+
+    style B fill:#dcfce7,stroke:#16a34a,color:#000
+    style D fill:#dcfce7,stroke:#16a34a,color:#000
+```
+
+### 8.3. Aplicação à arquitetura da Aula 07
+
+Na aula anterior, utilizamos:
+
+| Interface | Finalidade |
+|---|---|
+| bond0 | Gerenciamento e infraestrutura principal |
+| bond1 | Redes adicionais de virtualização |
+| br1 | Disponibilização de redes de camada 2 |
+
+Em um projeto de produção, poderíamos avaliar uma rede adicional específica para Live Migration.
+
+| VLAN | Finalidade |
+|---|---|
+| 10 | Management Cluster |
+| 120 | Rede corporativa das VMs |
+| 130 | Rede adicional de serviços |
+| 140 | Live Migration |
+
+A VLAN 140 é uma proposta de planejamento para nosso laboratório.
+
+É importante diferenciar separação lógica de separação física.
+
+Criar uma VLAN exclusiva sobre o mesmo bond utilizado por outras redes separa os domínios de tráfego, mas não cria automaticamente capacidade física adicional.
+
+Se o objetivo for evitar competição de banda, será necessário avaliar também as interfaces físicas, uplinks e switches utilizados.
+
+A rede de migração é uma configuração da infraestrutura de virtualização. Não precisamos adicionar uma interface de migração ao sistema operacional de cada worker RHCOS.
+
+---
+
+## 9. VirtualMachineInstanceMigration — VMIM
+
+O recurso utilizado para representar uma solicitação de Live Migration é o `VirtualMachineInstanceMigration`.
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachineInstanceMigration
+```
+
+Sua abreviação é:
+
+```text
+vmim
+```
+
+### 9.1. Relação com VM e VMI
+
+```mermaid
+flowchart TB
+    VM["VirtualMachine"]
+    VMI["VirtualMachineInstance"]
+
+    VMIM["VirtualMachineInstanceMigration"]
+
+    SRC["virt-launcher origem"]
+    DST["virt-launcher destino"]
+
+    VM --> VMI
+
+    VMIM -->|"Solicita migração"| VMI
+
+    VMI --> SRC
+    VMI --> DST
+
+    SRC -->|"Transferência de estado"| DST
+
+    style VMIM fill:#dbeafe,stroke:#2563eb,color:#000
+```
+
+O VMIM representa uma solicitação específica de migração de uma instância existente.
+
+Ele permite acompanhar a operação e identificar seu resultado.
+
+### 9.2. Permissões necessárias
+
+A documentação informa que, a partir do OpenShift Virtualization 4.19, as operações de Live Migration são restritas aos usuários que receberam explicitamente a função:
+
+```text
+kubevirt.io:migrate
+```
+
+Administradores do cluster também podem executar essas operações.
+
+Para verificar sua autorização no namespace de laboratório:
+
+```bash
+oc auth can-i create virtualmachineinstancemigrations.kubevirt.io \
+  -n virt-lab
+```
+
+Resultado esperado para um usuário autorizado:
+
+```text
+yes
+```
+
+---
+
+## 10. Laboratório prático — Executando uma Live Migration manual
+
+Antes de realizar a manutenção de um servidor que hospeda workers HCP, recomendo testar esse procedimento com uma VM convencional de laboratório.
+
+Utilizaremos uma VM chamada `vm-rhel-9`, preparada com um disco persistente compartilhado RWX.
+
+A VM criada originalmente com ContainerDisk na Aula 03 não deve ser utilizada como comprovação de homologação do storage persistente. Para este exercício, considere o provisionamento estudado nas Aulas 04 e 05.
+
+### 10.1. Identificar a localização atual
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o wide
+```
+
+Exemplo:
+
+```text
+NAME        PHASE     NODENAME   READY
+vm-rhel-9   Running   worker-0   True
+```
+
+### 10.2. Verificar a condição LiveMigratable
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '
+    .status.conditions[]
+    | select(.type == "LiveMigratable")
+  '
+```
+
+Resultado saudável ilustrativo:
+
+```json
+{
+  "type": "LiveMigratable",
+  "status": "True"
+}
+```
+
+Se a condição estiver como `False`, examine os campos `reason` e `message` antes de iniciar a operação.
+
+A condição positiva também não garante que exista naquele momento um servidor de destino com capacidade suficiente.
+
+### 10.3. Acompanhar os Pods
+
+Em outro terminal:
+
+```bash
+oc get pods -n virt-lab \
+  -l kubevirt.io=virt-launcher \
+  -o wide -w
+```
+
+### 10.4. Criar o recurso de migração
+
+```yaml
+apiVersion: kubevirt.io/v1
+kind: VirtualMachineInstanceMigration
+
+metadata:
+  name: migrate-vm-rhel-9
+  namespace: virt-lab
+
+spec:
+  vmiName: vm-rhel-9
+```
+
+O campo:
+
+```yaml
+vmiName: vm-rhel-9
+```
+
+identifica a instância que deverá ser migrada.
+
+Crie o recurso:
+
+```bash
+oc create -f migrate-vm-rhel-9.yaml
+```
+
+A criação do VMIM inicia a solicitação de migração.
+
+### 10.5. Acompanhar a execução
+
+```bash
+oc get vmim -n virt-lab -w
+```
+
+Para consultar os detalhes:
+
+```bash
+oc describe vmim migrate-vm-rhel-9 \
+  -n virt-lab
+```
+
+Também podemos acompanhar a instância:
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab -w
+```
+
+### 10.6. Consultar o resultado
+
+A documentação orienta examinar o status da VMI.
+
+```bash
+oc describe vmi vm-rhel-9 -n virt-lab
+```
+
+Ou:
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab \
+  -o json | jq '.status.migrationState'
+```
+
+Exemplo ilustrativo:
+
+```json
+{
+  "sourceNode": "worker-0",
+  "targetNode": "worker-2",
+  "completed": true,
+  "failed": false,
+  "startTimestamp": "2026-12-01T10:00:00Z",
+  "endTimestamp": "2026-12-01T10:00:45Z"
+}
+```
+
+Confirme a nova localização:
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab -o wide
+```
+
+Resultado esperado:
+
+```text
+NAME        PHASE     NODENAME   READY
+vm-rhel-9   Running   worker-2   True
+```
+
+### 10.7. Validar a continuidade da execução
+
+Antes e depois da migração, dentro do sistema operacional convidado, consulte:
+
+```bash
+uptime
+```
+
+```bash
+cat /proc/sys/kernel/random/boot_id
+```
+
+O objetivo é verificar se houve reinicialização do sistema operacional.
+
+Também recomendo acompanhar durante a operação:
+
+- Conectividade com o gateway.
+- Disponibilidade de uma aplicação HTTP.
+- Sessões existentes.
+- Operações de leitura e escrita em disco.
+
+A homologação deve verificar a experiência real dos serviços consumidores, incluindo eventuais interrupções transitórias.
+
+### 10.8. Cancelando uma migração
+
+A documentação permite cancelar uma Live Migration em andamento removendo o objeto VMIM correspondente.
+
+```bash
+oc delete vmim migrate-vm-rhel-9 \
+  -n virt-lab
+```
+
+Depois, confirme o estado da instância:
+
+```bash
+oc get vmi vm-rhel-9 \
+  -n virt-lab -o wide
+```
+
+```bash
+oc describe vmi vm-rhel-9 -n virt-lab
+```
+
+O cancelamento deve ser utilizado de maneira controlada, após identificar por que a migração precisa ser interrompida.
+
+---
+
+## 11. Configurações globais de Live Migration
+
+O HyperConverged Operator permite controlar determinados limites e timeouts das migrações.
+
+Consulte a configuração atual:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '.spec.liveMigrationConfig'
+```
+
+Os campos não configurados explicitamente podem utilizar valores padrão da plataforma.
+
+### 11.1. Exemplo de configuração documentada
+
+```yaml
+spec:
+  liveMigrationConfig:
+    bandwidthPerMigration: 2048Mi
+    completionTimeoutPerGiB: 800
+    parallelMigrationsPerCluster: 5
+    parallelOutboundMigrationsPerNode: 2
+    progressTimeout: 150
+    allowPostCopy: false
+```
+
+A configuração acima acompanha um exemplo apresentado na documentação oficial. Nem todos os valores representam necessariamente os padrões da plataforma.
+
+### 11.2. Entendendo os parâmetros
+
+| Parâmetro | Finalidade | Padrão confirmado na documentação consultada |
+|---|---|---|
+| `bandwidthPerMigration` | Limite de banda por migração | 0, sem limite configurado |
+| `completionTimeoutPerGiB` | Timeout de conclusão por GiB de memória | Exemplo documentado de 800 segundos |
+| `parallelMigrationsPerCluster` | Migrações simultâneas no cluster | 5 |
+| `parallelOutboundMigrationsPerNode` | Migrações simultâneas saindo de cada servidor | 2 |
+| `progressTimeout` | Tempo tolerado sem progresso na cópia | 150 segundos |
+| `allowPostCopy` | Permite utilizar post-copy | false |
+
+### 11.3. Migrações simultâneas
+
+Imagine um servidor com oito VMs que precisam ser migradas.
+
+Com:
+
+```yaml
+parallelMigrationsPerCluster: 5
+parallelOutboundMigrationsPerNode: 2
+```
+
+O servidor de origem poderá realizar até duas migrações de saída simultaneamente, respeitando também o limite global.
+
+```text
+Primeiro grupo     VM01  VM02
+Segundo grupo      VM03  VM04
+Terceiro grupo     VM05  VM06
+Quarto grupo       VM07  VM08
+```
+
+A sequência é ilustrativa. As próximas operações poderão começar conforme as migrações anteriores forem concluídas e os limites ficarem disponíveis.
+
+### 11.4. Planejamento de banda
+
+Considere uma VM com 32 GiB de memória e uma transferência efetiva de 1 GiB/s.
+
+O limite matemático simplificado para transferir essa quantidade de dados uma única vez seria:
+
+```text
+32 GiB ÷ 1 GiB/s = 32 segundos
+```
+
+O tempo real poderá ser maior devido a:
+
+- Alterações de memória durante a transferência.
+- Utilização concorrente da rede.
+- Preparação do destino.
+- Processamento dos dados.
+- Limitações de CPU.
+- Sobrecarga dos protocolos.
+- Outras migrações simultâneas.
+
+Esse cálculo não deve ser utilizado como previsão exata da duração de uma manutenção.
+
+### 11.5. Progress timeout versus completion timeout
+
+Considere:
+
+```yaml
+progressTimeout: 150
+```
+
+Esse parâmetro controla o tempo tolerado sem progresso na cópia de memória.
+
+Já:
+
+```yaml
+completionTimeoutPerGiB: 800
+```
+
+controla o tempo de conclusão em função do tamanho da memória.
+
+Com o valor de exemplo e uma VM de 6 GiB:
+
+```text
+6 × 800 = 4.800 segundos
+```
+
+Equivalente a 80 minutos.
+
+Trata-se de um limite de controle da operação, e não do tempo esperado para a migração de uma VM desse tamanho.
+
+No método `BlockMigration`, a documentação informa que os discos transferidos também participam do cálculo.
+
+### 11.6. Configuração para workloads pesados
+
+Para workloads com elevada taxa de alteração de memória, a documentação apresenta uma configuração alternativa que inclui:
+
+```yaml
+spec:
+  liveMigrationConfig:
+    bandwidthPerMigration: 0Mi
+    completionTimeoutPerGiB: 150
+    parallelMigrationsPerCluster: 5
+    parallelOutboundMigrationsPerNode: 1
+    progressTimeout: 150
+    allowPostCopy: true
+```
+
+A redução para uma migração de saída por servidor pode ajudar a diminuir a competição por recursos.
+
+Esse exemplo inclui post-copy e deve ser avaliado com especial cuidado devido às restrições mencionadas anteriormente.
+
+---
+
+## 12. EvictionStrategy — O que acontece quando um servidor precisa ser evacuado
+
+Na Aula 03, estudamos o `runStrategy`.
+
+Agora precisamos introduzir uma segunda configuração que controla o comportamento da VM em operações de manutenção.
+
+```yaml
+spec:
+  template:
+    spec:
+      evictionStrategy: LiveMigrate
+```
+
+### 12.1. RunStrategy versus EvictionStrategy
+
+| Característica | RunStrategy | EvictionStrategy |
+|---|---|---|
+| Controla o estado desejado de execução | Sim | Não diretamente |
+| Define reinicialização após determinados encerramentos | Sim | Participa do tratamento da interrupção |
+| Controla o comportamento durante eviction | Não diretamente | Sim |
+| Exemplo | `Always` | `LiveMigrate` |
+| Exemplo | `Manual` | `LiveMigrateIfPossible` |
+
+Uma mesma VM pode possuir:
+
+```yaml
+spec:
+  runStrategy: Always
+
+  template:
+    spec:
+      evictionStrategy: LiveMigrate
+```
+
+Essa configuração representa uma VM que deve permanecer ligada e utilizar Live Migration durante operações de eviction, quando os requisitos forem atendidos.
+
+---
+
+## 13. Estratégias de eviction disponíveis
+
+A documentação de OpenShift Virtualization 4.22 apresenta três estratégias principais para as VMs convencionais.
+
+| Estratégia | Comportamento | Pode interromper a VM? | Pode bloquear upgrade por falta de migrabilidade? |
+|---|---|---|---|
+| `LiveMigrate` | Solicita Live Migration | Não em condições normais de migração | Sim |
+| `LiveMigrateIfPossible` | Tenta migrar e permite interrupção quando a VM não é migrável | Sim | Não por essa condição |
+| `None` | Permite encerramento da instância sem migração | Sim | Não por essa condição |
+
+A estratégia padrão documentada é `LiveMigrate`.
+
+Existe também uma configuração específica de coordenação externa utilizada no cenário de Hosted Control Planes, denominada `External`, que estudaremos na seção 16.
+
+### 13.1. LiveMigrate
+
+```yaml
+evictionStrategy: LiveMigrate
+```
+
+Quando um node precisa ser evacuado, a plataforma tenta transferir a execução da VM para outro servidor.
+
+```mermaid
+flowchart TD
+    DRAIN["Solicitação de eviction"]
+    CHECK{"VM pode ser migrada?"}
+
+    MIG["Live Migration"]
+    BLOCK["Eviction bloqueada"]
+
+    DRAIN --> CHECK
+
+    CHECK -->|Sim| MIG
+    CHECK -->|Não| BLOCK
+
+    style MIG fill:#dcfce7,stroke:#16a34a,color:#000
+    style BLOCK fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+Uma VM não migrável com essa estratégia pode impedir a conclusão de um drain ou bloquear uma atualização da infraestrutura.
+
+Isso pode acontecer, por exemplo, quando a VM possui armazenamento RWO.
+
+### 13.2. LiveMigrateIfPossible
+
+```yaml
+evictionStrategy: LiveMigrateIfPossible
+```
+
+Nesse caso, a plataforma tenta migrar a VM quando ela possui capacidade de migração.
+
+Quando a VM não é migrável, a estratégia permite encerrar a instância e reiniciá-la em outro servidor conforme o gerenciamento do seu ciclo de vida.
+
+```mermaid
+flowchart TD
+    DRAIN["Solicitação de eviction"]
+    CHECK{"VM é migrável?"}
+
+    MIG["Live Migration"]
+    STOP["Encerramento da VMI"]
+    RESTART["Nova execução em outro servidor"]
+
+    DRAIN --> CHECK
+
+    CHECK -->|Sim| MIG
+    CHECK -->|Não| STOP
+
+    STOP --> RESTART
+
+    style MIG fill:#dcfce7,stroke:#16a34a,color:#000
+    style STOP fill:#fef3c7,stroke:#d97706,color:#000
+```
+
+Essa estratégia permite a perda de memória, processos e sessões em execução quando a VM precisa ser encerrada.
+
+Ela também não garante que qualquer falha transitória de uma migração já iniciada resulte imediatamente em fallback para reinicialização.
+
+### 13.3. None
+
+```yaml
+evictionStrategy: None
+```
+
+Permite que a instância seja encerrada sem realizar Live Migration.
+
+É uma opção documentada para VMs que não devem ou não podem ser migradas.
+
+Nesse cenário, devemos considerar:
+
+- Perda do estado da memória.
+- Interrupção dos processos.
+- Encerramento das sessões.
+- Necessidade de boot do sistema operacional.
+- Tempo necessário para recuperação das aplicações.
+
+### 13.4. Alterando a estratégia de uma VM convencional
+
+```bash
+oc edit vm vm-rhel-9 -n virt-lab
+```
+
+Exemplo:
+
+```yaml
+spec:
+  template:
+    spec:
+      evictionStrategy: LiveMigrateIfPossible
+```
+
+A documentação orienta reiniciar a VM para aplicar essa alteração.
+
+```bash
+virtctl restart vm-rhel-9 -n virt-lab
+```
+
+> **Importante para HCP:** não utilize essa alteração individual como procedimento padrão para os workers gerenciados pelo HyperShift. Existe um mecanismo específico para coordenar a interrupção dessas VMs com a drenagem dos workloads do Hosted Cluster.
+
+---
+
+## 14. Cordon, drain e uncordon
+
+Vamos agora relacionar as estratégias de eviction às operações administrativas do Management Cluster.
+
+### 14.1. Cordon
+
+```bash
+oc adm cordon worker-0
+```
+
+Marca o node como não agendável para novos workloads convencionais.
+
+Verifique:
+
+```bash
+oc get node worker-0
+```
+
+Resultado esperado:
+
+```text
+NAME       STATUS                     ROLES
+worker-0   Ready,SchedulingDisabled    worker
+```
+
+O `cordon` não remove as VMs existentes.
+
+```mermaid
+flowchart TB
+    SCH["Scheduler"]
+
+    subgraph NODE["worker-0 — SchedulingDisabled"]
+        VM1["VM existente 01"]
+        VM2["VM existente 02"]
+        VM3["VM existente 03"]
+    end
+
+    NEW["Nova VM"]
+
+    SCH -.->|"Novo agendamento impedido"| NODE
+    SCH --> NEW
+
+    style NODE fill:#fef3c7,stroke:#d97706,color:#000
+```
+
+Essa operação impede a entrada de novos workloads durante a preparação da manutenção.
+
+### 14.2. Drain
+
+```bash
+oc adm drain worker-0 \
+  --ignore-daemonsets
+```
+
+O drain solicita a evacuação dos Pods elegíveis do servidor.
+
+Em uma infraestrutura de virtualização, o resultado para as máquinas virtuais dependerá de suas estratégias de eviction e da capacidade de migração.
+
+```mermaid
+flowchart TD
+    DRAIN["oc adm drain worker-0"]
+
+    POD["Pod convencional"]
+    VM["Pod virt-launcher"]
+    DS["Pod de DaemonSet"]
+
+    DRAIN --> POD
+    DRAIN --> VM
+    DRAIN --> DS
+
+    POD --> RECREATE["Eviction e recriação<br/>pelo controller"]
+
+    VM --> EVICT["Avaliação da EvictionStrategy"]
+
+    EVICT --> MIG["Live Migration"]
+    EVICT --> STOP["Interrupção controlada"]
+    EVICT --> BLOCK["Possível bloqueio"]
+
+    DS --> IGNORE["Permanece no node<br/>com --ignore-daemonsets"]
+```
+
+### 14.3. Uncordon
+
+Depois de concluir a manutenção e validar a integridade do servidor:
+
+```bash
+oc adm uncordon worker-0
+```
+
+Verifique:
+
+```bash
+oc get node worker-0
+```
+
+Resultado esperado:
+
+```text
+NAME       STATUS   ROLES
+worker-0   Ready    worker
+```
+
+O servidor volta a ser elegível para novos agendamentos.
+
+Isso não significa que as VMs anteriormente migradas retornarão automaticamente ao servidor original.
+
+A redistribuição posterior dependerá das políticas de scheduling, do descheduler e das operações administrativas realizadas.
+
+---
+
+## 15. PodDisruptionBudget — PDB
+
+O PodDisruptionBudget é particularmente importante durante operações de manutenção.
+
+Você já conhece seu funcionamento em clusters OpenShift convencionais. Nosso interesse agora está na existência de dois níveis de proteção.
+
+### 15.1. PDBs no Management Cluster
+
+Protegem os workloads administrados nessa camada, incluindo componentes de infraestrutura e recursos envolvidos na execução das VMs.
+
+```bash
+oc get pdb -A
+```
+
+### 15.2. PDBs no Hosted Cluster
+
+Protegem os workloads executados pelos workers virtuais.
+
+```bash
+oc --kubeconfig=hc-prod-01.kubeconfig get pdb -A
+```
+
+### 15.3. Dois níveis de proteção
+
+```mermaid
+flowchart TB
+    subgraph MGMT["Management Cluster"]
+
+        PHYSICAL["Servidor físico"]
+
+        PDB1["PDBs da infraestrutura"]
+
+        VM["Worker KubeVirt"]
+
+        PHYSICAL --> VM
+        PDB1 -.-> VM
+    end
+
+    subgraph HC["Hosted Cluster"]
+
+        NODE["Node RHCOS"]
+        PDB2["PDB das aplicações"]
+
+        APP1["Aplicação A"]
+        APP2["Aplicação B"]
+
+        NODE --> APP1
+        NODE --> APP2
+
+        PDB2 -.-> APP1
+        PDB2 -.-> APP2
+    end
+
+    VM --> NODE
+```
+
+Se o worker puder ser migrado mantendo sua execução, normalmente não é necessário realizar o drain individual dos Pods das aplicações dentro do Hosted Cluster para aquela movimentação.
+
+Quando o worker precisa ser desligado, a proteção das aplicações passa a depender também da coordenação da drenagem dentro do Hosted Cluster.
+
+### 15.4. Exemplo de bloqueio de drain
+
+Uma operação de drain pode apresentar uma mensagem semelhante a:
+
+```text
+Cannot evict pod as it would violate
+the pod's disruption budget.
+```
+
+Verifique:
+
+```bash
+oc get pdb -A
+```
+
+```bash
+oc describe pdb <nome-do-pdb> -n <namespace>
+```
+
+Analise:
+
+- Quantidade de réplicas disponíveis.
+- `minAvailable`.
+- `maxUnavailable`.
+- `disruptionsAllowed`.
+- Pods que ainda não estão Ready.
+
+> **Cuidado:** um PDB bloqueando uma manutenção pode estar protegendo a última réplica disponível de um serviço. A ação inicial deve ser recuperar a capacidade ou identificar a causa da indisponibilidade das demais réplicas.
+
+---
+
+## 16. Tratamento específico dos workers KubeVirt de HCP
+
+Esta é uma das particularidades mais importantes da arquitetura.
+
+Quando um worker virtual pertence a um Hosted Cluster, desligar sua VM representa desligar um node Kubernetes que pode estar executando aplicações.
+
+Precisamos coordenar a manutenção entre as duas camadas.
+
+### 16.1. Worker migrável
+
+O OpenShift Container Platform 4.22 informa que a Live Migration dos workers KubeVirt está habilitada por padrão quando os requisitos de armazenamento RWX são atendidos para:
+
+- Root volume das VMs.
+- StorageClasses mapeadas para o provedor KubeVirt CSI.
+
+Os demais requisitos gerais de migração continuam aplicáveis.
+
+Fluxo esperado:
+
+```mermaid
+sequenceDiagram
+    participant ADM as Administrador
+    participant MGMT as Management Cluster
+    participant KV as OpenShift Virtualization
+    participant VM as Worker virtual
+    participant HC as Hosted Cluster
+
+    ADM->>MGMT: Drain do servidor físico
+    MGMT->>KV: Solicita eviction da VM
+
+    KV->>KV: Avalia migrabilidade
+    KV->>VM: Executa Live Migration
+
+    VM-->>HC: Mantém execução do worker
+    KV-->>MGMT: Libera servidor de origem
+```
+
+O objetivo é preservar o funcionamento do worker virtual durante a manutenção do servidor físico.
+
+### 16.2. Worker não migrável
+
+Agora considere um worker com GPU passthrough ou outro impedimento para Live Migration.
+
+O procedimento exige maior cuidado.
+
+Se a VM for desligada diretamente, os Pods das aplicações poderão ser interrompidos sem que o Hosted Cluster tenha realizado uma evacuação planejada.
+
+A documentação estabelece que, por padrão, os controllers de Hosted Control Planes tentam drenar os workloads dos nodes KubeVirt não migráveis antes de interromper as VMs.
+
+Isso permite que os PDBs existentes no Hosted Cluster participem da proteção das aplicações.
+
+```mermaid
+sequenceDiagram
+    participant MGMT as Management Cluster
+    participant HCP as Controllers HCP
+    participant HC as Hosted Cluster API
+    participant NODE as Worker virtual
+    participant APPS as Aplicações
+
+    MGMT->>HCP: Solicita interrupção coordenada
+    HCP->>HC: Solicita drain do worker virtual
+
+    HC->>APPS: Avalia PDBs e evacua workloads
+    APPS-->>HC: Workloads realocados
+
+    HC-->>HCP: Drain concluído
+    HCP->>NODE: Permite interrupção da VM
+
+    NODE->>NODE: Reinicialização quando aplicável
+    NODE-->>HC: Retorna à operação
+```
+
+A sequência representa a coordenação lógica esperada.
+
+Se os workloads não puderem ser drenados ou se não houver capacidade para sua realocação, a operação poderá encontrar impedimentos.
+
+---
+
+## 17. EvictionStrategy External para Hosted Control Planes
+
+A documentação específica de HCP apresenta uma configuração para sincronizar a interrupção das VMs não migráveis com a drenagem dos workloads dos Hosted Clusters.
+
+Essa configuração é especialmente relevante quando existem dispositivos incompatíveis com Live Migration ou durante determinadas atualizações do OpenShift Virtualization Operator.
+
+O valor utilizado é:
+
+```yaml
+evictionStrategy: External
+```
+
+### 17.1. Por que utilizar External?
+
+Considere uma VM que representa um worker virtual de produção.
+
+Ela está executando:
+
+- Uma réplica de banco de dados.
+- Pods de aplicações.
+- Componentes de infraestrutura do Hosted Cluster.
+
+A camada de virtualização precisa permitir que o gerenciamento externo coordene a retirada desses workloads antes do desligamento da VM.
+
+O procedimento documentado combina:
+
+```yaml
+evictionStrategy: External
+```
+
+com:
+
+```yaml
+workloadUpdateStrategy:
+  workloadUpdateMethods:
+    - LiveMigrate
+    - Evict
+```
+
+A intenção é permitir a migração das VMs elegíveis e coordenar a eviction daquelas que não podem migrar.
+
+### 17.2. Consultando a configuração atual
+
+Antes de qualquer alteração:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '{
+    evictionStrategy: .spec.evictionStrategy,
+    workloadUpdateStrategy: .spec.workloadUpdateStrategy
+  }'
+```
+
+A documentação também orienta consultar os valores permitidos pela API:
+
+```bash
+oc explain \
+  --api-version=hco.kubevirt.io/v1beta1 \
+  hyperconverged.spec.evictionStrategy
+```
+
+A versão `v1beta1` corresponde à API utilizada pelo procedimento oficial específico de HCP consultado.
+
+### 17.3. Configuração documentada
+
+O primeiro patch configura a estratégia de eviction.
+
+```bash
+oc patch -n openshift-cnv \
+  hyperconvergeds.v1beta1.hco.kubevirt.io \
+  kubevirt-hyperconverged \
+  --type=merge \
+  -p '{
+    "spec": {
+      "evictionStrategy": "External"
+    }
+  }'
+```
+
+O segundo configura os métodos de atualização dos workloads.
+
+```bash
+oc patch -n openshift-cnv \
+  hyperconvergeds.v1beta1.hco.kubevirt.io \
+  kubevirt-hyperconverged \
+  --type=merge \
+  -p '{
+    "spec": {
+      "workloadUpdateStrategy": {
+        "workloadUpdateMethods": [
+          "LiveMigrate",
+          "Evict"
+        ]
+      }
+    }
+  }'
+```
+
+Validação:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o jsonpath='{.spec.evictionStrategy}{"\n"}'
+```
+
+Resultado esperado:
+
+```text
+External
+```
+
+Consulte também os métodos configurados:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o jsonpath='{.spec.workloadUpdateStrategy.workloadUpdateMethods}{"\n"}'
+```
+
+### 17.4. Cuidados com essa configuração
+
+> **Atenção:** esses comandos alteram o HyperConverged do Management Cluster e possuem abrangência de plataforma.
+
+Antes de aplicá-los em produção, avalie:
+
+- Existência de VMs convencionais no mesmo Management Cluster.
+- Presença de workers HCP não migráveis.
+- Configuração atual de eviction.
+- Estratégia de atualização dos workloads.
+- Disponibilidade dos Hosted Clusters.
+- Capacidade dos workers restantes para receber as aplicações.
+
+O procedimento oficial documenta essa configuração para a coordenação de VMs KubeVirt não migráveis.
+
+Para nosso primeiro laboratório, composto por workers convencionais com RWX e sem dispositivos passthrough, começaria validando o comportamento padrão antes de introduzir essa alteração global.
+
+---
+
+## 18. Validando a migrabilidade dos NodePools
+
+Na Aula 04, introduzimos a condição:
+
+```text
+KubeVirtNodesLiveMigratable
+```
+
+Agora ela passa a fazer parte do procedimento operacional de manutenção.
+
+### 18.1. Consultar os NodePools
+
+```bash
+oc get nodepool -A
+```
+
+Para consultar um NodePool específico:
+
+```bash
+oc get nodepool hc-prod-01-workers \
+  -n clusters \
+  -o json | jq '
+    .status.conditions[]
+    | select(.type == "KubeVirtNodesLiveMigratable")
+  '
+```
+
+Exemplo saudável:
+
+```yaml
+type: KubeVirtNodesLiveMigratable
+status: "True"
+reason: AsExpected
+message: All is well
+```
+
+Exemplo de problema:
+
+```yaml
+type: KubeVirtNodesLiveMigratable
+status: "False"
+reason: DisksNotLiveMigratable
+message: |
+  3 of 3 machines are not live migratable
+```
+
+### 18.2. Criando um inventário consolidado
+
+O comando abaixo permite consultar todos os NodePools da plataforma KubeVirt.
+
+```bash
+oc get nodepool -A -o json | jq -r '
+  .items[]
+  | select(.spec.platform.type == "KubeVirt")
+  | . as $np
+  | (
+      [
+        .status.conditions[]?
+        | select(
+            .type == "KubeVirtNodesLiveMigratable"
+          )
+      ][0]
+    ) as $condition
+  | [
+      $np.metadata.namespace,
+      $np.metadata.name,
+      ($condition.status // "Unknown"),
+      ($condition.reason // "-")
+    ]
+  | @tsv
+'
+```
+
+Exemplo ilustrativo:
+
+```text
+clusters   hc-prod-01-workers   True    AsExpected
+clusters   hc-prod-02-workers   True    AsExpected
+clusters   hc-hml-01-workers    True    AsExpected
+clusters   hc-dev-01-workers    False   DisksNotLiveMigratable
+```
+
+Uma condição ausente ou desconhecida também precisa ser investigada.
+
+Não devemos interpretar `Unknown` como confirmação de que a manutenção ocorrerá normalmente.
+
+### 18.3. Migrabilidade do NodePool versus disponibilidade de destino
+
+A condição positiva do NodePool indica o atendimento aos critérios de migrabilidade verificados pelo gerenciamento HCP.
+
+Ainda precisamos avaliar:
+
+- Capacidade disponível nos servidores de destino.
+- Restrições de scheduling.
+- Compatibilidade física de CPU.
+- Disponibilidade das redes adicionais.
+- Saúde dos componentes de virtualização.
+- Condições atuais do storage.
+
+Essa avaliação deve acontecer imediatamente antes da manutenção.
+
+---
+
+## 19. Node Maintenance Operator — NMO
+
+Além dos comandos tradicionais de `cordon` e `drain`, o OpenShift Virtualization documenta a utilização do Node Maintenance Operator para administrar o modo de manutenção dos servidores.
+
+O NMO é um Operator independente, disponibilizado por meio do Software Catalog.
+
+Sua função consiste em observar recursos do tipo:
+
+```text
+NodeMaintenance
+```
+
+Quando um recurso de manutenção é criado, o Operator coordena a retirada do servidor do conjunto de nodes disponíveis para novos workloads e solicita a evacuação dos Pods elegíveis.
+
+Quando o recurso é removido, o servidor volta a ficar disponível para novos agendamentos.
+
+### 19.1. Arquitetura
+
+```mermaid
+flowchart TB
+    ADM["Administrador"]
+    CR["NodeMaintenance CR"]
+    NMO["Node Maintenance Operator"]
+    NODE["Servidor físico"]
+
+    ADM --> CR
+    CR --> NMO
+
+    NMO --> CORDON["Impede novos agendamentos"]
+    NMO --> DRAIN["Solicita evacuação"]
+
+    CORDON --> NODE
+    DRAIN --> NODE
+
+    DRAIN --> MIG["Migração ou eviction dos workloads"]
+```
+
+### 19.2. Comparação operacional
+
+| Característica | Cordon e drain | Node Maintenance Operator |
+|---|---|---|
+| Modelo de operação | Comandos administrativos | Recurso declarativo |
+| Habilita manutenção de nodes | Sim | Sim |
+| Necessita Operator adicional | Não | Sim |
+| Integração com automações declarativas | Exige automação dos comandos | Facilitada pelo CR |
+| Retorno ao scheduling | `oc adm uncordon` | Remoção do NodeMaintenance |
+| Dependência de recursos disponíveis | Sim | Sim |
+
+O NMO não elimina a necessidade de storage compartilhado, servidores compatíveis e capacidade computacional adequada.
+
+Para esta etapa do aprendizado, considero suficiente conhecer seu funcionamento e dominar o procedimento administrativo com `oc adm cordon` e `oc adm drain`.
+
+Isso evita introduzir um Operator adicional antes de consolidarmos o comportamento da manutenção em si.
+
+---
+
+## 20. Runbook prático — Manutenção de um servidor físico
+
+Vamos construir agora o procedimento que utilizaria como referência inicial para realizar a manutenção planejada do `worker-0` do Management Cluster.
+
+O exemplo assume:
+
+- Servidor destinado à virtualização.
+- Múltiplos Hosted Clusters.
+- Storage compartilhado.
+- Infraestrutura de rede previamente homologada.
+- Operação de manutenção de um servidor por vez.
+
+Os comandos devem ser executados no contexto do Management Cluster, exceto quando um kubeconfig de Hosted Cluster for explicitamente utilizado.
+
+---
+
+### Etapa 1 — Confirmar o contexto administrativo
+
+```bash
+oc whoami
+```
+
+```bash
+oc whoami --show-server
+```
+
+Resultado esperado:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+Defina o servidor de manutenção:
+
+```bash
+NODE=worker-0
+```
+
+Essa confirmação é importante porque estaremos administrando dois níveis de clusters.
+
+Executar um drain no contexto errado pode afetar um worker virtual quando o objetivo era realizar manutenção no servidor físico.
+
+---
+
+### Etapa 2 — Verificar a saúde do Management Cluster
+
+```bash
+oc get nodes
+```
+
+```bash
+oc get clusteroperators
+```
+
+```bash
+oc get mcp
+```
+
+```bash
+oc get hyperconverged -n openshift-cnv
+```
+
+```bash
+oc get pods -n openshift-cnv
+```
+
+Avalie se existem:
+
+- Nodes já indisponíveis.
+- MachineConfigPools em atualização ou degradados.
+- ClusterOperators degradados.
+- Componentes de virtualização indisponíveis.
+- Problemas de storage ou networking.
+
+Evite iniciar uma manutenção planejada sem compreender as degradações já existentes.
+
+---
+
+### Etapa 3 — Inventariar as VMs do servidor
+
+```bash
+oc get vmi -A -o json | jq -r \
+  --arg node "$NODE" '
+    .items[]
+    | select(.status.nodeName == $node)
+    | [
+        .metadata.namespace,
+        .metadata.name,
+        .status.phase
+      ]
+    | @tsv
+  '
+```
+
+Exemplo:
+
+```text
+hc-prod-01   worker-vm-01   Running
+hc-prod-02   worker-vm-03   Running
+hc-dev-01    worker-vm-02   Running
+```
+
+Os nomes são ilustrativos.
+
+Liste também todos os Pods do servidor:
+
+```bash
+oc get pods -A \
+  --field-selector spec.nodeName="$NODE" \
+  -o wide
+```
+
+Isso permite identificar workloads adicionais que poderão participar do drain.
+
+---
+
+### Etapa 4 — Verificar a migrabilidade individual
+
+```bash
+oc get vmi -A -o json | jq -r \
+  --arg node "$NODE" '
+    .items[]
+    | select(.status.nodeName == $node)
+    | . as $vmi
+    | (
+        [
+          .status.conditions[]?
+          | select(.type == "LiveMigratable")
+        ][0]
+      ) as $condition
+    | [
+        $vmi.metadata.namespace,
+        $vmi.metadata.name,
+        ($condition.status // "Unknown"),
+        ($condition.reason // "-"),
+        ($condition.message // "-")
+      ]
+    | @tsv
+  '
+```
+
+Exemplo saudável:
+
+```text
+hc-prod-01   worker-vm-01   True   -   -
+hc-prod-02   worker-vm-03   True   -   -
+hc-dev-01    worker-vm-02   True   -   -
+```
+
+Se encontrar uma VM não migrável, interrompa o fluxo normal de manutenção e determine como sua interrupção será coordenada.
+
+Não assuma que a VM será automaticamente reiniciada de forma segura.
+
+---
+
+### Etapa 5 — Verificar os Hosted Clusters afetados
+
+No Management Cluster:
+
+```bash
+oc get hostedcluster -A
+```
+
+```bash
+oc get nodepool -A
+```
+
+Para os Hosted Clusters que possuem workers no servidor de manutenção:
+
+```bash
+oc --kubeconfig=hc-prod-01.kubeconfig get nodes
+```
+
+```bash
+oc --kubeconfig=hc-prod-01.kubeconfig get co
+```
+
+```bash
+oc --kubeconfig=hc-prod-01.kubeconfig get pdb -A
+```
+
+Repita para os demais clusters afetados.
+
+Confirme que eles possuem capacidade operacional e que não estão passando simultaneamente por outras intervenções críticas.
+
+---
+
+### Etapa 6 — Verificar capacidade para migração
+
+```bash
+oc adm top nodes
+```
+
+```bash
+oc get nodes \
+  -L topology.kubernetes.io/zone \
+  -L workload-profile
+```
+
+```bash
+oc get vmim -A
+```
+
+Verifique também os requests já alocados nos possíveis destinos:
+
+```bash
+oc describe node worker-1
+```
+
+```bash
+oc describe node worker-2
+```
+
+Identifique se cada VM possui pelo menos um destino capaz de acomodá-la.
+
+Quando houver storage distribuído integrado aos mesmos servidores físicos, inclua os procedimentos próprios de manutenção dessa solução antes de retirar o host de operação.
+
+---
+
+### Etapa 7 — Executar o cordon
+
+```bash
+oc adm cordon "$NODE"
+```
+
+Confirme:
+
+```bash
+oc get node "$NODE"
+```
+
+Resultado:
+
+```text
+NAME       STATUS                     ROLES
+worker-0   Ready,SchedulingDisabled    worker
+```
+
+---
+
+### Etapa 8 — Avaliar o drain antes da execução
+
+A documentação permite realizar uma simulação administrativa utilizando `--dry-run`.
+
+```bash
+oc adm drain "$NODE" \
+  --ignore-daemonsets \
+  --dry-run=true
+```
+
+Essa consulta ajuda a identificar recursos que participariam da evacuação.
+
+Ela não comprova que todas as migrações conseguirão terminar nem substitui a validação das condições das VMs e dos PDBs.
+
+---
+
+### Etapa 9 — Iniciar o acompanhamento das migrações
+
+Abra terminais separados.
+
+#### Terminal 1 — Migrações
+
+```bash
+oc get vmim -A -w
+```
+
+#### Terminal 2 — Instâncias virtuais
+
+```bash
+oc get vmi -A -o wide -w
+```
+
+#### Terminal 3 — Pods de virtualização
+
+```bash
+oc get pods -A \
+  -l kubevirt.io=virt-launcher \
+  -o wide -w
+```
+
+#### Terminal 4 — Eventos
+
+```bash
+oc get events -A -w
+```
+
+Durante a operação, acompanhe também a disponibilidade das aplicações críticas nos Hosted Clusters afetados.
+
+---
+
+### Etapa 10 — Executar o drain
+
+Como abordagem inicial conservadora:
+
+```bash
+oc adm drain "$NODE" \
+  --ignore-daemonsets \
+  --timeout=45m
+```
+
+O valor de 45 minutos é uma escolha operacional ilustrativa para o laboratório. Ele não representa um timeout oficial recomendado pela Red Hat para todos os ambientes virtualizados.
+
+Se o drain identificar recursos que impeçam a continuação, investigue-os antes de acrescentar parâmetros mais permissivos.
+
+#### Entendendo os principais argumentos
+
+| Argumento | Comportamento |
+|---|---|
+| `--ignore-daemonsets` | Permite continuar ignorando os Pods gerenciados por DaemonSets |
+| `--timeout` | Limita o tempo de espera do comando |
+| `--grace-period` | Configura o período de encerramento gracioso |
+| `--delete-emptydir-data` | Permite remover Pods com dados locais em emptyDir |
+| `--force` | Permite continuar mesmo com determinados Pods sem controller responsável |
+| `--pod-selector` | Seleciona um subconjunto de Pods |
+| `--dry-run` | Simula a operação |
+
+A documentação geral de reinicialização graciosa do OpenShift apresenta também uma combinação com `--delete-emptydir-data` e `--force`.
+
+Esses parâmetros precisam ser avaliados conforme os workloads encontrados.
+
+> **Cuidado:** `--delete-emptydir-data` permite descartar dados locais. `--force` permite remover determinados Pods sem gerenciamento por controller. Nenhum desses argumentos transforma uma VM não migrável em uma VM migrável.
+
+---
+
+### Etapa 11 — Confirmar a evacuação
+
+Confira se ainda existem VMIs executando no servidor.
+
+```bash
+oc get vmi -A -o json | jq -r \
+  --arg node "$NODE" '
+    .items[]
+    | select(.status.nodeName == $node)
+    | [
+        .metadata.namespace,
+        .metadata.name
+      ]
+    | @tsv
+  '
+```
+
+O resultado esperado é uma lista vazia.
+
+Verifique os Pods restantes:
+
+```bash
+oc get pods -A \
+  --field-selector spec.nodeName="$NODE"
+```
+
+Pods de DaemonSets poderão permanecer devido ao argumento `--ignore-daemonsets`.
+
+Consulte também:
+
+```bash
+oc get vmim -A
+```
+
+Confirme que as operações relevantes foram concluídas e que os workers virtuais estão funcionando nos servidores de destino.
+
+**Somente considere o servidor liberado para desligamento após confirmar a conclusão do drain, a retirada dos workloads necessários e a saúde dos serviços afetados.**
+
+---
+
+### Etapa 12 — Executar a manutenção física
+
+Nesse momento, o servidor poderá ser submetido à operação planejada, conforme o procedimento apropriado para o equipamento.
+
+Exemplos:
+
+- Atualização de BIOS.
+- Atualização de firmware.
+- Substituição de memória.
+- Substituição de fontes.
+- Manutenção de placas de rede.
+- Limpeza preventiva.
+- Reinicialização planejada.
+
+Durante a intervenção, mantenha o acesso ao BMC disponível.
+
+---
+
+### Etapa 13 — Validar o retorno do servidor
+
+Depois que o servidor voltar:
+
+```bash
+oc get node "$NODE"
+```
+
+O estado esperado antes do uncordon é:
+
+```text
+Ready,SchedulingDisabled
+```
+
+Confirme as condições:
+
+```bash
+oc get node "$NODE" \
+  -o json | jq '.status.conditions'
+```
+
+Valide a infraestrutura de virtualização:
+
+```bash
+oc get pods -n openshift-cnv -o wide | grep "$NODE"
+```
+
+Verifique também as interfaces físicas utilizando o NMState:
+
+```bash
+oc get nns "$NODE" -o json | jq '
+  .status.currentState.interfaces[]
+  | select(
+      .name == "bond0"
+      or .name == "bond1"
+      or .name == "br1"
+    )
+'
+```
+
+Quando houver intervenção em CPU, memória ou interfaces de rede, confirme também que os recursos e as características esperadas continuam disponíveis.
+
+---
+
+### Etapa 14 — Executar o uncordon
+
+```bash
+oc adm uncordon "$NODE"
+```
+
+Confirme:
+
+```bash
+oc get node "$NODE"
+```
+
+Resultado:
+
+```text
+NAME       STATUS   ROLES
+worker-0   Ready    worker
+```
+
+Finalize com:
+
+```bash
+oc get nodes
+```
+
+```bash
+oc get co
+```
+
+```bash
+oc get vmi -A -o wide
+```
+
+```bash
+oc get hostedcluster -A
+```
+
+```bash
+oc get nodepool -A
+```
+
+Antes de iniciar a manutenção de outro servidor, confirme a estabilidade da infraestrutura e dos Hosted Clusters.
+
+---
+
+## 21. Manutenção planejada versus falha abrupta
+
+Essa distinção é fundamental para avaliar corretamente a disponibilidade da arquitetura.
+
+### 21.1. Manutenção planejada
+
+O servidor de origem está funcionando.
+
+```mermaid
+flowchart LR
+    A["Servidor operacional"]
+    B["Cordon"]
+    C["Drain"]
+    D["Live Migration"]
+    E["Servidor liberado"]
+    F["Manutenção"]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+```
+
+O estado de memória pode ser transferido porque o servidor permanece acessível durante a operação.
+
+### 21.2. Falha abrupta
+
+Imagine uma falha de placa-mãe ou perda completa de alimentação elétrica.
+
+```mermaid
+flowchart TB
+    FAIL["Falha abrupta do servidor"]
+
+    LOST["Estado de execução da VM perdido"]
+
+    DETECT["Detecção da indisponibilidade"]
+
+    RECOVER["Recuperação da VM<br/>conforme mecanismos aplicáveis"]
+
+    BOOT["Novo boot do RHCOS"]
+
+    READY["Retorno do worker"]
+
+    FAIL --> LOST
+    LOST --> DETECT
+    DETECT --> RECOVER
+    RECOVER --> BOOT
+    BOOT --> READY
+
+    style FAIL fill:#fee2e2,stroke:#dc2626,color:#000
+```
+
+A documentação específica de Hosted Control Planes esclarece que, para uma Live Migration bem-sucedida, o servidor de origem precisa estar funcionando corretamente.
+
+Uma falha abrupta do node de infraestrutura pode resultar em reinicialização forçada das VMs anteriormente hospedadas naquele servidor.
+
+### 21.3. Comparação
+
+| Característica | Manutenção planejada | Falha abrupta |
+|---|---|---|
+| Servidor de origem operacional | Sim | Não necessariamente |
+| Transferência da memória | Possível | Não disponível após perda completa da origem |
+| Live Migration | Possível | Inviável após perda da execução original |
+| Preservação de processos | Esperada durante migração bem-sucedida | Não |
+| Drain prévio das aplicações | Possível quando necessário | Geralmente inviável |
+| Proteção por PDB contra a interrupção inicial | Aplicável às interrupções voluntárias | Não evita a falha física |
+| Reinicialização das VMs | Pode ser evitada | Pode ser necessária |
+| Tempo de recuperação | Dependente da migração | Dependente da recuperação e do boot |
+
+O armazenamento compartilhado preserva a possibilidade de acesso aos discos em outros servidores, mas não recupera o conteúdo da memória RAM perdida com a falha física.
+
+Os procedimentos específicos de detecção, fencing, recuperação de nodes e prevenção de execução concorrente serão aprofundados na Fase 6.
+
+---
+
+## 22. Troubleshooting de Live Migration
+
+### 22.1. Fluxo inicial de diagnóstico
+
+```mermaid
+flowchart TD
+    START["Live Migration não conclui"]
+
+    MIG{"VMI LiveMigratable?"}
+    VMIM{"VMIM criado?"}
+    TARGET{"Destino selecionado?"}
+    POD{"virt-launcher destino iniciou?"}
+    PROGRESS{"Transferência progride?"}
+    FINISH{"Migração concluiu?"}
+
+    A["Investigar storage e dispositivos"]
+    B["Investigar solicitação, RBAC e controllers"]
+    C["Investigar scheduling e capacidade"]
+    D["Investigar volumes, rede e runtime"]
+    E["Investigar banda, dirty pages e timeouts"]
+    F["Investigar eventos e falhas da migração"]
+    OK["Validar guest e aplicações"]
+
+    START --> MIG
+
+    MIG -->|Não| A
+    MIG -->|Sim| VMIM
+
+    VMIM -->|Não| B
+    VMIM -->|Sim| TARGET
+
+    TARGET -->|Não| C
+    TARGET -->|Sim| POD
+
+    POD -->|Não| D
+    POD -->|Sim| PROGRESS
+
+    PROGRESS -->|Não| E
+    PROGRESS -->|Sim| FINISH
+
+    FINISH -->|Não| F
+    FINISH -->|Sim| OK
+```
+
+### 22.2. Cenário 1 — Migração pendente por storage
+
+```bash
+oc describe vmi <vm> -n <namespace>
+```
+
+Procure por:
+
+```text
+LiveMigratable: False
+```
+
+Consulte os volumes:
+
+```bash
+oc get pvc -n <namespace> \
+  -o custom-columns='PVC:.metadata.name,MODE:.spec.volumeMode,ACCESS:.spec.accessModes,CLASS:.spec.storageClassName'
+```
+
+Verifique todos os discos, incluindo os volumes adicionais associados ao worker.
+
+Em HCP, examine também o NodePool:
+
+```bash
+oc get nodepool <nodepool> \
+  -n <namespace> \
+  -o json | jq '
+    .status.conditions[]
+    | select(.type == "KubeVirtNodesLiveMigratable")
+  '
+```
+
+---
+
+### 22.3. Cenário 2 — Destino sem capacidade
+
+```bash
+oc get vmim -A
+```
+
+```bash
+oc describe vmim <migration> -n <namespace>
+```
+
+Localize os Pods pendentes:
+
+```bash
+oc get pods -n <namespace> -o wide
+```
+
+Depois:
+
+```bash
+oc describe pod <virt-launcher-destino> \
+  -n <namespace>
+```
+
+Procure por mensagens como:
+
+```text
+Insufficient memory
+```
+
+```text
+Insufficient cpu
+```
+
+```text
+node(s) didn't match Pod's node affinity/selector
+```
+
+```text
+node(s) had untolerated taint
+```
+
+Nesse cenário, aumentar o timeout da migração provavelmente não resolverá o problema de scheduling.
+
+Precisamos disponibilizar um destino compatível.
+
+---
+
+### 22.4. Cenário 3 — Migração em execução por tempo excessivo
+
+Consulte:
+
+```bash
+oc get vmi <vm> \
+  -n <namespace> \
+  -o json | jq '.status.migrationState'
+```
+
+Verifique a configuração global:
+
+```bash
+oc get hyperconverged kubevirt-hyperconverged \
+  -n openshift-cnv \
+  -o json | jq '.spec.liveMigrationConfig'
+```
+
+Investigue:
+
+- Migrações simultâneas.
+- Saturação da rede.
+- Taxa elevada de alteração de memória.
+- Carga de CPU na origem e no destino.
+- Timeouts.
+- Erros reportados pelos componentes de virtualização.
+
+Uma VM executando workloads intensivos em memória pode exigir uma estratégia diferente daquela utilizada para VMs pouco ocupadas.
+
+---
+
+### 22.5. Cenário 4 — Drain bloqueado por PDB
+
+```bash
+oc get pdb -A
+```
+
+Identifique o namespace e o objeto associado ao bloqueio.
+
+```bash
+oc describe pdb <pdb> -n <namespace>
+```
+
+Quando o problema envolver um worker HCP não migrável, investigue também os PDBs do Hosted Cluster.
+
+```bash
+oc --kubeconfig=hc-prod-01.kubeconfig \
+  get pdb -A
+```
+
+Não confunda o bloqueio de uma eviction na infraestrutura com o bloqueio da drenagem das aplicações dentro do worker virtual.
+
+---
+
+### 22.6. Cenário 5 — Live Migration concluída, mas a VM perdeu conectividade
+
+Consulte o novo servidor de execução:
+
+```bash
+oc get vmi <vm> -n <namespace> -o wide
+```
+
+Valide:
+
+```bash
+oc get nns <node-destino> -o yaml
+```
+
+```bash
+oc get nnce
+```
+
+```bash
+oc get net-attach-def -n <namespace>
+```
+
+Compare entre origem e destino:
+
+- Linux bridges.
+- Bonds.
+- VLANs permitidas.
+- MTU.
+- Estado das interfaces físicas.
+- Configuração de rede do guest.
+
+Uma interrupção transitória da Pod Network durante a migração é documentada.
+
+Uma interrupção persistente após a conclusão exige investigação adicional.
+
+---
+
+### 22.7. Cenário 6 — Coleta de logs dos componentes
+
+Identifique os componentes envolvidos:
+
+```bash
+oc get pods -n openshift-cnv -o wide | \
+  grep -E 'virt-controller|virt-handler'
+```
+
+Consulte os logs do handler do servidor de origem:
+
+```bash
+oc logs <virt-handler-origem> \
+  -n openshift-cnv \
+  --since=30m
+```
+
+Consulte o handler de destino:
+
+```bash
+oc logs <virt-handler-destino> \
+  -n openshift-cnv \
+  --since=30m
+```
+
+Consulte o `virt-launcher`:
+
+```bash
+oc logs <virt-launcher> \
+  -n <namespace> \
+  -c compute \
+  --since=30m
+```
+
+Correlacione os eventos utilizando:
+
+- Nome da VM.
+- Nome da VMI.
+- UID da migração.
+- Node de origem.
+- Node de destino.
+- Horário de início da operação.
+
+A correlação temporal é especialmente importante quando existem várias migrações simultâneas no Management Cluster.
+
+---
+
+## 23. Checklist operacional de manutenção
+
+Este checklist poderá ser reutilizado futuramente durante as operações de sustentação e atualização da infraestrutura.
+
+### Antes da manutenção
+
+- [ ] Confirmar o contexto do Management Cluster.
+- [ ] Confirmar a saúde dos ClusterOperators.
+- [ ] Verificar a disponibilidade dos nodes físicos.
+- [ ] Confirmar que não existem atualizações conflitantes.
+- [ ] Inventariar as VMs do servidor.
+- [ ] Identificar os Hosted Clusters afetados.
+- [ ] Validar as condições `LiveMigratable`.
+- [ ] Validar `KubeVirtNodesLiveMigratable` nos NodePools.
+- [ ] Verificar a capacidade de CPU dos destinos.
+- [ ] Verificar a capacidade de memória dos destinos.
+- [ ] Confirmar disponibilidade do storage compartilhado.
+- [ ] Confirmar redes adicionais e compatibilidade dos destinos.
+- [ ] Investigar VMs não migráveis.
+- [ ] Avaliar PDBs relevantes nas duas camadas.
+- [ ] Confirmar acesso ao BMC.
+- [ ] Verificar os requisitos adicionais da solução de armazenamento.
+
+### Durante a manutenção
+
+- [ ] Executar cordon.
+- [ ] Avaliar o drain em modo de simulação.
+- [ ] Iniciar o acompanhamento das migrações.
+- [ ] Executar drain.
+- [ ] Monitorar VMIMs e VMIs.
+- [ ] Monitorar os Hosted Clusters afetados.
+- [ ] Confirmar a continuidade das aplicações.
+- [ ] Confirmar a retirada dos workloads necessários.
+- [ ] Liberar o servidor para manutenção física.
+
+### Após a manutenção
+
+- [ ] Confirmar retorno do node em Ready.
+- [ ] Validar CPU e memória detectadas.
+- [ ] Validar interfaces, bonds e bridges.
+- [ ] Confirmar a disponibilidade do virt-handler.
+- [ ] Confirmar a integridade da infraestrutura de storage.
+- [ ] Executar uncordon.
+- [ ] Verificar o estado das VMs.
+- [ ] Verificar os NodePools.
+- [ ] Validar a saúde dos Hosted Clusters.
+- [ ] Avaliar a distribuição física resultante.
+- [ ] Confirmar a estabilidade antes de iniciar o próximo servidor.
+
+Os comandos e resultados desta aula representam um procedimento de referência elaborado para o laboratório. Não foram executados em um ambiente real e devem ser homologados conforme a arquitetura física, os workloads e os mecanismos de armazenamento efetivamente utilizados.
+
+---
+
+## 24. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deverá conseguir responder às seguintes perguntas.
+
+- [ ] Qual é a diferença entre Live Migration e reinicialização de uma VM?
+- [ ] Qual é a responsabilidade do recurso VirtualMachineInstanceMigration?
+- [ ] Por que podem existir dois Pods virt-launcher durante a migração?
+- [ ] Como funcionam pre-copy e post-copy?
+- [ ] Por que uma VM com elevada taxa de alteração de memória pode não concluir uma migração?
+- [ ] Quais são os requisitos de CPU, memória, storage e networking?
+- [ ] Qual é a finalidade de uma rede dedicada para Live Migration?
+- [ ] Como verificar se uma VMI é migrável?
+- [ ] Qual é a diferença entre RunStrategy e EvictionStrategy?
+- [ ] Quando utilizar LiveMigrate, LiveMigrateIfPossible e None?
+- [ ] Qual é a finalidade da estratégia External no cenário HCP?
+- [ ] Qual é a diferença entre cordon, drain e uncordon?
+- [ ] Como os PDBs interferem nas operações de manutenção?
+- [ ] Qual é a responsabilidade do Node Maintenance Operator?
+- [ ] Como verificar a migrabilidade dos workers de um NodePool?
+- [ ] Por que uma falha abrupta não permite a transferência normal da memória da VM?
+- [ ] Como realizar a manutenção planejada de um servidor que hospeda múltiplos Hosted Clusters?
+
+Com esses conhecimentos, estamos preparados para consolidar a capacidade de diagnóstico da camada de virtualização antes de iniciar efetivamente o provisionamento dos Hosted Clusters.
+
+---
+
+## 25. Próxima aula — Encerramento da Fase 3
+
+Na **Aula 10 — Troubleshooting e homologação do OpenShift Virtualization para HCP**, concluiremos a Fase 3.
+
+O objetivo será consolidar os conhecimentos adquiridos nas nove aulas em uma metodologia operacional de diagnóstico e em um procedimento de validação da infraestrutura.
+
+A aula deverá contemplar:
+
+- Saúde do HCO e dos componentes do OpenShift Virtualization.
+- Diagnóstico de VMs e VMIs.
+- Falhas de provisionamento de discos.
+- Problemas de CDI e DataVolumes.
+- Falhas de scheduling.
+- Problemas de rede, Multus e NMState.
+- Falhas de Live Migration.
+- Correlação de problemas entre servidores físicos e VMs.
+- Coleta de evidências para suporte.
+- Checklist final de homologação para receber o HyperShift.
+
+Após essa etapa, poderemos avançar para a Fase 4, dedicada ao HyperShift, MCE e provisionamento dos Hosted Clusters.
+
+**Pergunta sugerida para continuidade:**
+
+> Vamos concluir a Fase 3, Aula 10. Explique como realizar o troubleshooting e a homologação do OpenShift Virtualization 4.22 para hospedar múltiplos Hosted Clusters, incluindo HCO, KubeVirt, VMs, VMIs, virt-launcher, CDI, storage, networking, scheduling e Live Migration. Apresente uma metodologia de diagnóstico por camadas, comandos de investigação, coleta de evidências e um checklist final de preparação do Management Cluster para receber o HyperShift. Utilize exclusivamente o MCP da Red Hat.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Virtualization 4.22
+
+1. [Migrate virtual machines](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-virt_migrate_vms)  
+   Arquitetura geral de migração, permissões, proteção TLS, políticas e movimentação de máquinas virtuais.
+
+2. [Live migration requirements](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-conditional_virt_live_migration_requirements_2)  
+   Requisitos de armazenamento compartilhado, compatibilidade de CPU, reserva de memória e rede dedicada Multus.
+
+3. [Start live migration with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-virt_initiating_vm_migration_cli)  
+   Criação de VirtualMachineInstanceMigration, permissões RBAC e validação do estado da migração.
+
+4. [Cancel live migration with the CLI](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-virt_canceling_vm_migration_cli)  
+   Cancelamento de uma migração por meio da remoção do recurso VMIM.
+
+5. [Configure live migration limits and timeouts](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-virt_configuring_live_migration_limits)  
+   Limites de banda, paralelismo, progress timeout, completion timeout e configurações do HyperConverged.
+
+6. [Configure live migration for heavy workloads](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/migrate-virt_configuring_live_migration_heavy)  
+   Dirty pages, dificuldades de convergência, post-copy e recomendações para workloads pesados.
+
+7. [Run and eviction strategies](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-virt_about_run_eviction_strategies)  
+   Comportamento das estratégias LiveMigrate, LiveMigrateIfPossible e None, configuração por VM e impacto sobre upgrades.
+
+8. [Node maintenance mode](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/administer-conditional_virt_about_node_maintenance)  
+   Funcionamento do Node Maintenance Operator e utilização do recurso NodeMaintenance.
+
+9. [Connect a VM to the default pod network](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/configure-conditional_virt_connect_vm_to_default_pod_network)  
+   Comportamento da conectividade das interfaces da Pod Network durante Live Migration.
+
+10. [Volume and access modes for VM disks](https://docs.redhat.com/en/documentation/red_hat_openshift_virtualization/4.22/plan-conditional_virt_about_storage_volumes_for_vm_disks)  
+    Requisitos de armazenamento RWX e limitações de migração com volumes RWO ou dispositivos passthrough.
+
+### Red Hat OpenShift Container Platform 4.22 — Administração de nodes
+
+11. [Evacuate pods on nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/optimize-nodes_nodes_working_evacuating)  
+    Procedimentos de cordon, drain, uncordon, parâmetros de evacuação e simulação administrativa.
+
+12. [Rebooting a node gracefully](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-nodes_nodes_rebooting_gracefully_nodes)  
+    Reinicialização planejada de servidores, evacuação de workloads e tratamento de bloqueios relacionados a PDBs.
+
+13. [OpenShift CLI administrator commands](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/reference-oc_adm_by_example_content)  
+    Referência dos comandos administrativos `oc adm cordon` e `oc adm drain`.
+
+### Red Hat OpenShift Container Platform 4.22 — Hosted Control Planes
+
+14. [Live migration for compute nodes](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_live_migration)  
+    Live Migration de workers KubeVirt, requisitos de RWX, condição KubeVirtNodesLiveMigratable, drenagem de workloads e falhas abruptas.
+
+15. [Evicting KubeVirt virtual machines](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_virt_evict_vms_2)  
+    Coordenação da interrupção de workers não migráveis, estratégia External e configuração de workloadUpdateMethods.
+
+16. [Manage hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/administer-hcp_manage_virt_con_2)  
+    Administração dos Hosted Clusters sobre KubeVirt, storage, eviction, distribuição e manutenção das VMs dos NodePools.
+
+---
+
