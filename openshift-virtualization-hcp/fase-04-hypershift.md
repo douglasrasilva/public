@@ -1715,10 +1715,6 @@ Estudaremos:
 - Verificação do ConfigMap `supported-versions`.
 - Troubleshooting inicial da instalação.
 
-**Pergunta sugerida para continuidade:**
-
-> Vamos continuar a Fase 4, Aula 02. Explique passo a passo como instalar e configurar o Multicluster Engine 2.17 e o HyperShift Operator no Management Cluster OpenShift 4.22, considerando uma instalação independente do RHACM. Inclua instalação via console e CLI, canais suportados, Subscription, OperatorGroup, MultiClusterEngine, registro do local-cluster, habilitação do HyperShift, validação dos componentes, ConfigMap supported-versions e troubleshooting inicial. Utilize exclusivamente o MCP da Red Hat.
-
 ---
 
 [↑ Voltar ao índice](#indice)
