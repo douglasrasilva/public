@@ -6021,3 +6021,2979 @@ Manteremos o foco na configuração necessária para criar o primeiro Hosted Clu
 
 ---
 
+<a name="aula-03"></a>
+
+# Aula 03 — Preparação de DNS, Wildcard Routes, MetalLB e Load Balancing para HCP
+
+[↑ Voltar ao índice](#indice)
+
+**Fase 4 — HyperShift e provisionamento de Hosted Clusters**  
+**Versões de referência — OpenShift Container Platform 4.22, OpenShift Virtualization 4.22 e MCE 2.17**
+
+---
+
+## 1. Objetivo da aula
+
+Na aula anterior, instalamos o Multicluster Engine (MCE) e habilitamos o HyperShift Operator no Management Cluster.
+
+Antes de provisionarmos nosso primeiro Hosted Cluster, precisamos preparar a infraestrutura responsável pela exposição dos serviços de rede.
+
+Essa preparação envolve quatro elementos fundamentais.
+
+- DNS dos Hosted Clusters.
+- Configuração de Wildcard Routes no Management Cluster.
+- Disponibilização de serviços do tipo `LoadBalancer` utilizando MetalLB.
+- Comunicação entre clientes, Hosted Control Planes e workers KubeVirt.
+
+Esses elementos possuem relação direta com a disponibilidade dos clusters hospedados, especialmente quando diversos Hosted Clusters compartilham a mesma infraestrutura física.
+
+Ao final desta aula, você deverá ser capaz de:
+
+- Planejar os endereços IP necessários para múltiplos Hosted Clusters.
+- Compreender o comportamento padrão de DNS e Ingress do HyperShift sobre KubeVirt.
+- Identificar quando utilizar domínios personalizados.
+- Instalar e configurar o MetalLB.
+- Configurar `IPAddressPool` e `L2Advertisement`.
+- Habilitar Wildcard Routes.
+- Compreender os requisitos de firewall.
+- Validar a infraestrutura de Load Balancing antes do provisionamento.
+- Diagnosticar problemas iniciais de alocação e conectividade.
+
+Nesta aula, vamos concentrar nossos esforços na **preparação operacional da infraestrutura**. Os fluxos internos de networking, serviços espelhados, Konnectivity e publicação dos endpoints serão aprofundados na Fase 5.
+
+---
+
+## 2. Relembrando nossa arquitetura
+
+Continuaremos utilizando o ambiente de referência das fases anteriores.
+
+### 2.1. Management Cluster
+
+| Componente | Configuração |
+|---|---|
+| Nome | `mgmt-01` |
+| Base Domain | `example.com` |
+| Plataforma | IPI Bare Metal |
+| OpenShift | 4.22 |
+| OpenShift Virtualization | 4.22 |
+| MCE | 2.17 |
+| RHACM | Não instalado |
+| Control planes | 3 servidores físicos |
+| Infra nodes | 3 servidores físicos |
+| Workers de virtualização | 6 servidores físicos |
+| CNI | OVN-Kubernetes |
+| Machine Network | `192.168.10.0/24` |
+| Pod Network | `10.128.0.0/14` |
+| Service Network | `172.30.0.0/16` |
+
+### 2.2. Endereçamento existente
+
+| Componente | Endereço IP |
+|---|---|
+| Gateway | `192.168.10.1` |
+| DNS primário | `192.168.10.2` |
+| DNS secundário | `192.168.10.3` |
+| NTP | `192.168.10.4` |
+| API VIP | `192.168.10.5` |
+| Ingress VIP | `192.168.10.6` |
+| Provisioner | `192.168.10.7` |
+| Bootstrap | `192.168.10.8` |
+| Masters | `192.168.10.11-13` |
+| Infra nodes | `192.168.10.21-23` |
+| Workers | `192.168.10.31-36` |
+| **Pool reservado para MetalLB** | **`192.168.10.200-229`** |
+
+### 2.3. Hosted Clusters planejados
+
+| Hosted Cluster | Finalidade | Workers virtuais |
+|---|---|---:|
+| `hc-lab-01` | Laboratório | 3 |
+| `hc-dev-01` | Desenvolvimento | 3 |
+| `hc-hml-01` | Homologação | 3 |
+| `hc-prod-01` | Produção | 6 |
+| `hc-prod-02` | Produção | 6 |
+| **Total** | | **21** |
+
+O primeiro cluster que provisionaremos será o `hc-lab-01`.
+
+Os endereços IP, nomes e quantitativos apresentados nesta aula são exemplos de planejamento. Os comandos e resultados esperados precisam ser validados no ambiente real.
+
+---
+
+## 3. Por que precisamos de uma infraestrutura adicional de Load Balancing?
+
+Em seu ambiente tradicional de OpenShift instalado via IPI no VMware, cada cluster possui sua própria infraestrutura de exposição de serviços.
+
+Normalmente, você se preocupa com:
+
+- Endpoint da API.
+- Endpoint interno da API.
+- Ingress das aplicações.
+- Resolução DNS.
+- Distribuição das requisições entre os nodes.
+- Disponibilidade dos respectivos VIPs.
+
+Quando utilizamos Hosted Control Planes, os mesmos requisitos funcionais continuam existindo.
+
+A diferença está em onde os componentes são executados e como os endpoints são publicados.
+
+### 3.1. Arquitetura tradicional
+
+```mermaid
+flowchart TB
+    CLIENT[Administradores e aplicações]
+
+    CLIENT --> API[API VIP]
+    CLIENT --> ING[Ingress VIP]
+
+    subgraph OCP[OpenShift tradicional]
+        API --> M1[Master 01]
+        API --> M2[Master 02]
+        API --> M3[Master 03]
+
+        ING --> R1[Router 01]
+        ING --> R2[Router 02]
+
+        R1 --> APP[Aplicações]
+        R2 --> APP
+    end
+```
+
+Cada cluster possui seus próprios nodes de control plane e sua própria infraestrutura de exposição.
+
+### 3.2. Arquitetura com Hosted Control Planes
+
+```mermaid
+flowchart TB
+    ADMIN[Administradores]
+    USER[Usuários das aplicações]
+
+    subgraph MGMT[Management Cluster Bare Metal]
+        LB[MetalLB]
+        ROUTER[Ingress Controller do Management Cluster]
+
+        subgraph HCP1[Hosted Control Plane 01]
+            API1[kube-apiserver]
+            OAUTH1[OAuth]
+            IGN1[Ignition]
+        end
+
+        subgraph HCP2[Hosted Control Plane 02]
+            API2[kube-apiserver]
+            OAUTH2[OAuth]
+            IGN2[Ignition]
+        end
+
+        subgraph VIRT[OpenShift Virtualization]
+            VM1[Workers virtuais HC01]
+            VM2[Workers virtuais HC02]
+        end
+
+        LB --> API1
+        LB --> API2
+
+        ROUTER --> VM1
+        ROUTER --> VM2
+
+        VM1 --> API1
+        VM2 --> API2
+    end
+
+    ADMIN --> LB
+    USER --> ROUTER
+```
+
+O diagrama representa uma configuração com publicação de API por LoadBalancer e Ingress padrão dos Hosted Clusters. Outros serviços podem utilizar estratégias de publicação diferentes.
+
+Observe que o Management Cluster passa a fornecer infraestrutura compartilhada para múltiplos clusters.
+
+Isso inclui:
+
+- Capacidade computacional.
+- Storage.
+- Rede das VMs.
+- Serviços de Load Balancing.
+- Infraestrutura de Ingress compartilhada, quando utilizado o comportamento padrão.
+- Publicação dos endpoints dos Hosted Control Planes.
+
+Consequentemente, falhas nessa infraestrutura podem afetar diversos Hosted Clusters simultaneamente.
+
+> **Ponto importante**
+>
+> A documentação do OpenShift 4.22 estabelece que o MetalLB deve estar configurado antes da criação de Hosted Clusters na plataforma KubeVirt.
+
+---
+
+## 4. Quais endpoints precisamos disponibilizar?
+
+Antes de configurar DNS ou MetalLB, precisamos distinguir os diferentes tipos de tráfego da arquitetura.
+
+| Endpoint | Finalidade | Principais consumidores |
+|---|---|---|
+| Kubernetes API | Administração e comunicação com o control plane | `oc`, controllers, kubelets |
+| OAuth | Autenticação | Administradores e usuários |
+| Ignition | Inicialização dos workers | Máquinas virtuais RHCOS |
+| Konnectivity | Comunicação entre control plane e rede dos workers | Componentes do Hosted Cluster |
+| Ingress | Publicação das aplicações | Usuários e sistemas externos |
+| Services LoadBalancer | Exposição direta de serviços | Aplicações e integrações externas |
+
+Esses endpoints podem utilizar diferentes estratégias de publicação, dependendo da configuração do Hosted Cluster.
+
+Entre elas estão:
+
+- `LoadBalancer`.
+- `NodePort`.
+- `Route`.
+
+Não devemos assumir que todos os componentes necessitam de um endereço IP externo individual.
+
+Essa distinção será particularmente importante no dimensionamento do pool do MetalLB.
+
+### 4.1. Separação entre API e Ingress
+
+Existem duas necessidades arquiteturais diferentes.
+
+**Acesso ao control plane**
+
+```text
+Administrador
+     |
+     v
+Endpoint da API
+     |
+     v
+kube-apiserver do Hosted Control Plane
+```
+
+**Acesso às aplicações**
+
+```text
+Usuário
+     |
+     v
+Endpoint de Ingress
+     |
+     v
+Ingress Controller do Hosted Cluster
+     |
+     v
+Service
+     |
+     v
+Pods das aplicações
+```
+
+Uma falha no acesso à API não significa automaticamente indisponibilidade das aplicações.
+
+Da mesma maneira, uma falha na publicação do Ingress pode impedir o acesso às aplicações enquanto a API permanece disponível.
+
+Essa separação é fundamental durante o troubleshooting.
+
+---
+
+## 5. Comportamento padrão de DNS dos Hosted Clusters KubeVirt
+
+Uma característica interessante do HyperShift sobre OpenShift Virtualization é a possibilidade de aproveitar a infraestrutura de DNS e Ingress existente no Management Cluster.
+
+A documentação do OpenShift 4.22 estabelece que, por padrão, os Hosted Clusters KubeVirt tornam-se subdomínios do domínio de aplicações do cluster que hospeda as máquinas virtuais.
+
+### 5.1. DNS existente no Management Cluster
+
+Durante a instalação IPI Bare Metal, configuramos os seguintes registros.
+
+| Registro DNS | Destino |
+|---|---|
+| `api.mgmt-01.example.com` | `192.168.10.5` |
+| `api-int.mgmt-01.example.com` | `192.168.10.5` |
+| `*.apps.mgmt-01.example.com` | `192.168.10.6` |
+
+O domínio de aplicações é:
+
+```text
+apps.mgmt-01.example.com
+```
+
+Podemos consultar essa configuração diretamente no cluster.
+
+```bash
+oc get ingresses.config.openshift.io cluster \
+  -o jsonpath='{.spec.domain}{"\n"}'
+```
+
+Resultado esperado:
+
+```text
+apps.mgmt-01.example.com
+```
+
+Também podemos consultar o domínio do IngressController padrão.
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o jsonpath='{.status.domain}{"\n"}'
+```
+
+### 5.2. DNS padrão do Hosted Cluster
+
+Ao criarmos o Hosted Cluster `hc-lab-01`, utilizando o comportamento padrão, seu domínio de aplicações será:
+
+```text
+*.apps.hc-lab-01.apps.mgmt-01.example.com
+```
+
+A composição segue o formato:
+
+```text
+*.apps.<hosted-cluster>.<domínio-de-ingress-do-management>
+```
+
+Para nossos cinco Hosted Clusters, teremos o seguinte planejamento.
+
+| Hosted Cluster | Wildcard de aplicações |
+|---|---|
+| `hc-lab-01` | `*.apps.hc-lab-01.apps.mgmt-01.example.com` |
+| `hc-dev-01` | `*.apps.hc-dev-01.apps.mgmt-01.example.com` |
+| `hc-hml-01` | `*.apps.hc-hml-01.apps.mgmt-01.example.com` |
+| `hc-prod-01` | `*.apps.hc-prod-01.apps.mgmt-01.example.com` |
+| `hc-prod-02` | `*.apps.hc-prod-02.apps.mgmt-01.example.com` |
+
+Por exemplo, uma aplicação chamada `financeiro`, publicada no cluster `hc-prod-01`, poderia utilizar o endereço:
+
+```text
+financeiro.apps.hc-prod-01.apps.mgmt-01.example.com
+```
+
+O acesso utilizaria HTTPS.
+
+```text
+https://financeiro.apps.hc-prod-01.apps.mgmt-01.example.com
+```
+
+### 5.3. Como o tráfego chega ao Hosted Cluster?
+
+```mermaid
+flowchart TB
+    CLIENT[Cliente externo]
+
+    DNS[DNS corporativo]
+
+    VIP[Ingress VIP do Management Cluster<br/>192.168.10.6]
+
+    subgraph MGMT[Management Cluster]
+        ROUTER[Ingress Controller do Management]
+
+        WR1[Wildcard Route HC-LAB]
+        WR2[Wildcard Route HC-PROD]
+
+        subgraph HC1[Hosted Cluster LAB]
+            IR1[Ingress Controller LAB]
+            APP1[Aplicações LAB]
+        end
+
+        subgraph HC2[Hosted Cluster PROD]
+            IR2[Ingress Controller PROD]
+            APP2[Aplicações PROD]
+        end
+
+        ROUTER --> WR1
+        ROUTER --> WR2
+
+        WR1 --> IR1
+        WR2 --> IR2
+
+        IR1 --> APP1
+        IR2 --> APP2
+    end
+
+    CLIENT --> DNS
+    DNS -. Resolução .-> VIP
+    CLIENT --> VIP
+    VIP --> ROUTER
+```
+
+Nesse modelo, o domínio solicitado permite selecionar o encaminhamento correspondente ao Hosted Cluster.
+
+A infraestrutura de Ingress do Management Cluster participa da publicação das aplicações dos clusters hospedados.
+
+Isso reduz a necessidade de criar um balanceador de Ingress dedicado para cada Hosted Cluster.
+
+Também cria uma dependência compartilhada que deve ser considerada no planejamento de alta disponibilidade.
+
+### 5.4. Limitação importante do comportamento padrão
+
+A documentação do OpenShift 4.22 apresenta uma restrição explícita.
+
+> **O Ingress padrão de Hosted Clusters sobre OpenShift Virtualization aceita somente tráfego HTTPS na porta 443. O tráfego HTTP sem criptografia na porta 80 é rejeitado.**
+
+| Protocolo | Porta | Ingress padrão |
+|---|---:|---|
+| HTTPS | 443 | Permitido |
+| HTTP | 80 | Rejeitado |
+
+Essa limitação aplica-se ao comportamento padrão de Ingress dos Hosted Clusters KubeVirt.
+
+É um aspecto que deve ser identificado antes de migrar aplicações existentes.
+
+Considere, por exemplo:
+
+- Aplicações legadas que utilizam apenas HTTP.
+- Integrações com sistemas que não suportam TLS.
+- Soluções que dependem de acesso direto à porta 80.
+- Aplicações que exigem uma infraestrutura dedicada de Load Balancing.
+
+Nesses casos, devemos avaliar a configuração personalizada de Ingress e DNS.
+
+---
+
+## 6. Wildcard DNS e Wildcard Route
+
+Apesar de possuírem nomes semelhantes, são configurações realizadas em camadas diferentes.
+
+Essa distinção é essencial para compreender o comportamento do HCP.
+
+### 6.1. Wildcard DNS
+
+O Wildcard DNS pertence à infraestrutura de resolução de nomes.
+
+Exemplo:
+
+```dns
+*.apps.mgmt-01.example.com. 300 IN A 192.168.10.6
+```
+
+Quando um cliente consulta determinado nome de aplicação, o servidor DNS precisa retornar um endereço IP alcançável.
+
+Exemplo:
+
+```bash
+dig +short console-openshift-console.apps.mgmt-01.example.com
+```
+
+Resultado esperado:
+
+```text
+192.168.10.6
+```
+
+Para o Hosted Cluster, devemos validar também a resolução de nomes com os níveis adicionais de subdomínio.
+
+```bash
+dig +short teste.apps.hc-lab-01.apps.mgmt-01.example.com
+```
+
+No cenário planejado, esperamos:
+
+```text
+192.168.10.6
+```
+
+Essa validação deve ser realizada efetivamente na infraestrutura DNS corporativa, especialmente quando existem delegações, zonas intermediárias ou configurações específicas de resolução.
+
+### 6.2. Wildcard Route
+
+A Wildcard Route pertence à camada de Ingress do OpenShift.
+
+Ela permite que uma Route corresponda a múltiplos nomes pertencentes a determinado subdomínio.
+
+Uma Route convencional utiliza um hostname específico.
+
+```yaml
+spec:
+  host: financeiro.apps.mgmt-01.example.com
+```
+
+Uma Route com comportamento wildcard utiliza a política:
+
+```yaml
+spec:
+  wildcardPolicy: Subdomain
+```
+
+No contexto do HyperShift, essa funcionalidade permite que o Ingress compartilhado encaminhe requisições destinadas aos domínios dos Hosted Clusters.
+
+Para isso, o IngressController do Management Cluster precisa aceitar Wildcard Routes.
+
+### 6.3. Comparação entre as duas configurações
+
+| Característica | Wildcard DNS | Wildcard Route |
+|---|---|---|
+| Camada | DNS | Ingress |
+| Responsável | Servidor DNS | OpenShift Ingress Controller |
+| Função | Resolver nomes para endereços | Encaminhar requisições |
+| Configuração | Zona DNS | Recursos do OpenShift |
+| Problema típico | Nome não resolve | Requisição não encontra encaminhamento |
+| Dependência para Ingress padrão do HCP | Sim | Sim |
+
+É possível ter DNS funcionando corretamente e ainda assim não conseguir acessar uma aplicação.
+
+Também é possível ter uma Route corretamente admitida pelo router e o cliente não conseguir resolver seu endereço.
+
+---
+
+## 7. Habilitando Wildcard Routes no Management Cluster
+
+A habilitação de Wildcard Routes é um pré-requisito documentado para a implantação de Hosted Control Planes sobre OpenShift Virtualization.
+
+### 7.1. Consultando os IngressControllers existentes
+
+No Management Cluster:
+
+```bash
+oc get ingresscontroller \
+  -n openshift-ingress-operator
+```
+
+Exemplo de resultado:
+
+```text
+NAME      AGE
+default   30d
+```
+
+Consultar a configuração completa:
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o yaml
+```
+
+Consultar especificamente a política de admissão:
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o jsonpath='{.spec.routeAdmission}{"\n"}'
+```
+
+O campo que nos interessa é:
+
+```yaml
+spec:
+  routeAdmission:
+    wildcardPolicy: WildcardsAllowed
+```
+
+### 7.2. Salvando a configuração atual
+
+Antes de alterar um recurso compartilhado por todas as aplicações do Management Cluster, recomendo registrar a configuração existente.
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o yaml > ingresscontroller-default-before-hcp.yaml
+```
+
+Esse arquivo poderá ser utilizado como referência durante uma análise de mudança ou eventual reversão.
+
+### 7.3. Aplicando a configuração
+
+A documentação apresenta a alteração do campo `routeAdmission` utilizando JSON Patch.
+
+Para nosso procedimento, utilizaremos um Merge Patch equivalente, preservando outras propriedades eventualmente existentes dentro de `routeAdmission`.
+
+```bash
+oc patch ingresscontroller default \
+  -n openshift-ingress-operator \
+  --type=merge \
+  -p '{
+    "spec": {
+      "routeAdmission": {
+        "wildcardPolicy": "WildcardsAllowed"
+      }
+    }
+  }'
+```
+
+Resultado esperado:
+
+```text
+ingresscontroller.operator.openshift.io/default patched
+```
+
+Essa alteração autoriza a admissão de Wildcard Routes pelo IngressController padrão.
+
+Ela não cria registros DNS e também não provisiona os Hosted Clusters.
+
+### 7.4. Validando a alteração
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o jsonpath='{.spec.routeAdmission.wildcardPolicy}{"\n"}'
+```
+
+Resultado esperado:
+
+```text
+WildcardsAllowed
+```
+
+Verifique as condições do IngressController.
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o jsonpath='{range .status.conditions[*]}{.type}{" = "}{.status}{"\n"}{end}'
+```
+
+Verifique também o ClusterOperator.
+
+```bash
+oc get clusteroperator ingress
+```
+
+Resultado esperado após a estabilização:
+
+```text
+NAME      VERSION   AVAILABLE   PROGRESSING   DEGRADED
+ingress   4.22.x    True        False         False
+```
+
+Por fim, acompanhe os pods dos routers.
+
+```bash
+oc get pods -n openshift-ingress -o wide
+```
+
+### 7.5. Cuidados em produção
+
+A alteração é realizada no IngressController do Management Cluster.
+
+Portanto, possui alcance maior que um único Hosted Cluster.
+
+Antes de aplicá-la em produção, recomendo avaliar:
+
+- Quais equipes podem criar Routes no Management Cluster.
+- Quais namespaces possuem autonomia para publicar aplicações.
+- Políticas de admissão de Routes já existentes.
+- Existência de outros IngressControllers.
+- Capacidade e distribuição dos routers.
+- Impacto potencial sobre aplicações compartilhadas.
+
+A habilitação de Wildcard Routes aumenta a importância da governança dos recursos de Ingress.
+
+---
+
+## 8. Alternativa ao DNS padrão — Domínios personalizados
+
+O comportamento padrão é conveniente para laboratórios e ambientes que aceitam a hierarquia DNS do Management Cluster.
+
+Entretanto, muitas organizações possuem padrões próprios de nomenclatura.
+
+Considere os seguintes endereços.
+
+### Comportamento padrão
+
+```text
+financeiro.apps.hc-prod-01.apps.mgmt-01.example.com
+```
+
+### Domínio personalizado
+
+```text
+financeiro.apps.hc-prod-01.example.com
+```
+
+A documentação do OpenShift 4.22 permite definir um domínio base personalizado durante a criação do Hosted Cluster KubeVirt.
+
+Esse procedimento envolve três etapas principais.
+
+1. Criar o Hosted Cluster especificando o domínio base.
+2. Criar o serviço de Load Balancing para o Ingress.
+3. Configurar o Wildcard DNS correspondente.
+
+### 8.1. Definição do domínio base
+
+Durante o provisionamento, podemos utilizar o parâmetro:
+
+```bash
+--base-domain example.com
+```
+
+Exemplo conceitual do comando:
+
+```bash
+hcp create cluster kubevirt \
+  --name hc-prod-01 \
+  --base-domain example.com \
+  ...
+```
+
+O comando está propositalmente incompleto. Estudaremos os demais parâmetros nas próximas aulas.
+
+Nesse cenário, o domínio de aplicações planejado será:
+
+```text
+*.apps.hc-prod-01.example.com
+```
+
+### 8.2. Arquitetura com Ingress dedicado
+
+```mermaid
+flowchart TB
+    USER[Clientes externos]
+
+    DNS[DNS corporativo]
+
+    subgraph MGMT[Management Cluster]
+        MLB[MetalLB]
+
+        LB1[LoadBalancer HC-PROD-01<br/>192.168.10.210]
+        LB2[LoadBalancer HC-PROD-02<br/>192.168.10.211]
+
+        subgraph VM1[Workers KubeVirt PROD-01]
+            R1[Ingress Controller]
+            APP1[Aplicações]
+        end
+
+        subgraph VM2[Workers KubeVirt PROD-02]
+            R2[Ingress Controller]
+            APP2[Aplicações]
+        end
+
+        MLB -. Alocação .-> LB1
+        MLB -. Alocação .-> LB2
+
+        LB1 --> R1
+        LB2 --> R2
+
+        R1 --> APP1
+        R2 --> APP2
+    end
+
+    USER --> DNS
+    USER --> LB1
+    USER --> LB2
+```
+
+Nesse exemplo, os endereços `.210` e `.211` são ilustrativos. A criação dos registros deve considerar os IPs efetivamente atribuídos aos serviços.
+
+### 8.3. Como o LoadBalancer alcança os workers?
+
+A documentação descreve um Service do tipo `NodePort`, existente dentro do Hosted Cluster, responsável pela exposição do Ingress.
+
+Seu nome é:
+
+```text
+router-nodeport-default
+```
+
+Namespace:
+
+```text
+openshift-ingress
+```
+
+Depois que o Hosted Cluster estiver provisionado, poderemos consultar as portas atribuídas.
+
+```bash
+oc --kubeconfig=hc-prod-01-kubeconfig \
+  get service router-nodeport-default \
+  -n openshift-ingress
+```
+
+Recuperar a porta HTTP:
+
+```bash
+oc --kubeconfig=hc-prod-01-kubeconfig \
+  get service router-nodeport-default \
+  -n openshift-ingress \
+  -o jsonpath='{.spec.ports[?(@.name=="http")].nodePort}'
+```
+
+Recuperar a porta HTTPS:
+
+```bash
+oc --kubeconfig=hc-prod-01-kubeconfig \
+  get service router-nodeport-default \
+  -n openshift-ingress \
+  -o jsonpath='{.spec.ports[?(@.name=="https")].nodePort}'
+```
+
+Suponha que tenhamos os seguintes resultados.
+
+| Protocolo | NodePort ilustrativo |
+|---|---:|
+| HTTP | 31080 |
+| HTTPS | 31443 |
+
+Poderíamos criar o seguinte Service no **Management Cluster**, adaptando o exemplo da documentação.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: hc-prod-01-apps
+  namespace: clusters-hc-prod-01
+spec:
+  type: LoadBalancer
+
+  selector:
+    kubevirt.io: virt-launcher
+
+  ports:
+    - name: https-443
+      protocol: TCP
+      port: 443
+      targetPort: 31443
+
+    - name: http-80
+      protocol: TCP
+      port: 80
+      targetPort: 31080
+```
+
+> **Atenção**
+>
+> Esse manifesto é um exemplo para utilização futura. O namespace, o seletor e os NodePorts precisam ser validados após o provisionamento do Hosted Cluster. Não devemos aplicar esse YAML agora.
+
+O fluxo resultante seria:
+
+```text
+Cliente HTTPS
+     |
+     | TCP 443
+     v
+Service LoadBalancer no Management Cluster
+     |
+     | TCP 31443
+     v
+virt-launcher / VM Worker
+     |
+     v
+NodePort do Hosted Cluster
+     |
+     v
+Ingress Controller do Hosted Cluster
+     |
+     v
+Aplicação
+```
+
+Depois de obter o endereço externo do LoadBalancer:
+
+```bash
+oc get service hc-prod-01-apps \
+  -n clusters-hc-prod-01 \
+  -o jsonpath='{.status.loadBalancer.ingress[0].ip}{"\n"}'
+```
+
+Supondo o resultado:
+
+```text
+192.168.10.210
+```
+
+Configuramos o DNS correspondente:
+
+```dns
+*.apps.hc-prod-01.example.com. 300 IN A 192.168.10.210
+```
+
+A documentação exige que essa resolução esteja disponível interna e externamente ao cluster.
+
+### 8.4. Comparação entre os modelos
+
+| Característica | Ingress padrão | Ingress personalizado |
+|---|---|---|
+| Domínio derivado do Management | Sim | Não obrigatório |
+| Domínio próprio | Não | Sim |
+| Wildcard Route compartilhada | Utilizada | Fluxo dedicado documentado |
+| HTTP na porta 80 | Rejeitado | Pode ser publicado |
+| HTTPS na porta 443 | Sim | Sim |
+| LoadBalancer dedicado ao Ingress | Dispensado no fluxo padrão | Necessário no procedimento apresentado |
+| Consumo adicional de IP | Menor | Maior |
+| Configuração manual | Menor | Maior |
+| Dependência do router do Management para aplicações | Sim | Evitada no fluxo dedicado |
+
+### 8.5. Qual modelo utilizaremos?
+
+Para nosso primeiro Hosted Cluster, utilizaremos o comportamento padrão.
+
+Para os clusters de produção, minha recomendação é avaliar o uso de domínios personalizados, especialmente quando houver:
+
+- Requisitos corporativos de nomenclatura.
+- Necessidade de exposição HTTP.
+- Necessidade de segregação do tráfego de Ingress.
+- Requisitos específicos de certificados.
+- Balanceadores dedicados.
+- Requisitos de capacidade distintos entre ambientes.
+
+Essa é uma recomendação de arquitetura para nosso cenário, e não uma exigência geral do produto.
+
+---
+
+## 9. DNS da API dos Hosted Clusters
+
+Até aqui discutimos principalmente o domínio das aplicações.
+
+Precisamos separar esse assunto do endereço utilizado para acessar a API Kubernetes.
+
+O OpenShift 4.22 permite configurar um nome DNS externo para a API do Hosted Cluster diferente do endpoint interno utilizado durante o bootstrap dos nodes e na comunicação do control plane.
+
+O campo utilizado no recurso `HostedCluster` é:
+
+```yaml
+spec:
+  kubeAPIServerDNSName: api.hc-prod-01.example.com
+```
+
+O fragmento acima demonstra somente o campo de configuração do nome.
+
+A utilização desse recurso exige:
+
+- Um nome DNS resolvível.
+- Um endereço de destino alcançável.
+- Um certificado TLS válido que cubra o nome configurado.
+- A configuração correspondente do certificado no HostedCluster.
+
+Essa possibilidade é particularmente útil em ambientes com:
+
+- DNS interno e externo diferentes.
+- Split-horizon DNS.
+- NAT.
+- Certificados emitidos por autoridades certificadoras corporativas.
+- Padronização dos endpoints administrativos.
+
+Para nosso planejamento futuro, poderíamos desejar a seguinte nomenclatura.
+
+| Hosted Cluster | DNS externo desejado para API |
+|---|---|
+| `hc-lab-01` | `api.hc-lab-01.example.com` |
+| `hc-dev-01` | `api.hc-dev-01.example.com` |
+| `hc-hml-01` | `api.hc-hml-01.example.com` |
+| `hc-prod-01` | `api.hc-prod-01.example.com` |
+| `hc-prod-02` | `api.hc-prod-02.example.com` |
+
+> **Importante**
+>
+> Esses nomes são uma proposta de personalização. Não devemos presumir que serão criados automaticamente, nem associá-los antecipadamente a endereços arbitrários do MetalLB.
+
+Na criação do primeiro Hosted Cluster, utilizaremos os endpoints fornecidos pelo provisionamento e analisaremos os valores efetivamente configurados.
+
+---
+
+## 10. O papel do MetalLB na arquitetura
+
+Em ambientes Bare Metal, precisamos disponibilizar uma implementação capaz de atender aos Services do tipo `LoadBalancer`.
+
+No nosso ambiente, essa responsabilidade será do MetalLB.
+
+### 10.1. O problema que o MetalLB resolve
+
+Considere o seguinte Service.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: minha-aplicacao
+spec:
+  type: LoadBalancer
+  selector:
+    app: minha-aplicacao
+  ports:
+    - port: 443
+      targetPort: 8443
+```
+
+Ao criar esse recurso, esperamos que algum componente disponibilize um endereço externo para o serviço.
+
+```bash
+oc get service minha-aplicacao
+```
+
+Sem uma implementação capaz de atender ao LoadBalancer, podemos encontrar a seguinte situação:
+
+```text
+NAME              TYPE           CLUSTER-IP      EXTERNAL-IP
+minha-aplicacao   LoadBalancer   172.30.20.10    <pending>
+```
+
+Com o MetalLB devidamente configurado, o Service pode receber um endereço externo.
+
+```text
+NAME              TYPE           CLUSTER-IP      EXTERNAL-IP
+minha-aplicacao   LoadBalancer   172.30.20.10    192.168.10.200
+```
+
+A partir desse momento, precisamos garantir que o endereço seja anunciado e alcançável pelos clientes.
+
+### 10.2. Componentes principais
+
+| Componente | Responsabilidade |
+|---|---|
+| MetalLB Operator | Instalação e gerenciamento dos componentes do MetalLB |
+| MetalLB CR | Declara a instância do MetalLB |
+| Controller | Gerencia a atribuição de IPs aos Services |
+| Speaker | Anuncia os endereços IP na rede |
+| IPAddressPool | Define os endereços disponíveis |
+| L2Advertisement | Define os pools anunciados em camada 2 |
+| Service LoadBalancer | Solicita a exposição de um serviço |
+
+### 10.3. Relacionamento entre os componentes
+
+```mermaid
+flowchart TB
+    OP[MetalLB Operator]
+
+    CR[MetalLB CR]
+
+    CTRL[MetalLB Controller]
+
+    POOL[IPAddressPool<br/>192.168.10.200-229]
+
+    SVC[Service LoadBalancer]
+
+    ADV[L2Advertisement]
+
+    SP1[Speaker Node 01]
+    SP2[Speaker Node 02]
+    SP3[Speaker Node 03]
+
+    NET[Rede física VLAN 10]
+
+    OP --> CR
+    CR --> CTRL
+    CR --> SP1
+    CR --> SP2
+    CR --> SP3
+
+    POOL --> CTRL
+    SVC --> CTRL
+
+    CTRL -. Atribui IP .-> SVC
+
+    ADV --> SP1
+    ADV --> SP2
+    ADV --> SP3
+
+    SP1 -. Anúncio do VIP .-> NET
+```
+
+Existem duas funções que devemos distinguir durante a administração.
+
+**Alocação**
+
+O controller seleciona um endereço disponível e o atribui ao Service.
+
+**Anúncio**
+
+O speaker torna esse endereço alcançável pela rede utilizando o mecanismo de anúncio configurado.
+
+Essa distinção explica por que podemos encontrar um Service com `EXTERNAL-IP` atribuído e, mesmo assim, não conseguir acessá-lo.
+
+---
+
+## 11. Funcionamento do MetalLB em Layer 2
+
+Utilizaremos o MetalLB em modo Layer 2, seguindo o procedimento apresentado pela documentação de implantação do HCP sobre OpenShift Virtualization.
+
+Nesse modo, o MetalLB utiliza:
+
+- ARP para IPv4.
+- NDP para IPv6.
+
+Para cada IP de serviço, um node assume a responsabilidade de responder pela resolução daquele endereço.
+
+### 11.1. Exemplo de funcionamento
+
+Considere três servidores físicos.
+
+| Node | Endereço IP |
+|---|---|
+| `worker-0` | `192.168.10.31` |
+| `worker-1` | `192.168.10.32` |
+| `worker-2` | `192.168.10.33` |
+
+Um Service recebe o endereço:
+
+```text
+192.168.10.200
+```
+
+Suponha que o speaker do `worker-1` seja responsável por anunciar esse endereço.
+
+```mermaid
+flowchart TB
+    CLIENT[Cliente ou Gateway]
+
+    SWITCH[Switch VLAN 10]
+
+    subgraph N1[Worker 0]
+        SP1[Speaker]
+    end
+
+    subgraph N2[Worker 1]
+        SP2[Speaker responsável<br/>192.168.10.200]
+    end
+
+    subgraph N3[Worker 2]
+        SP3[Speaker]
+    end
+
+    CLIENT --> SWITCH
+
+    SWITCH --> N1
+    SWITCH --> N2
+    SWITCH --> N3
+
+    SP2 -. Resposta ARP .-> CLIENT
+```
+
+Quando ocorre uma consulta ARP para `192.168.10.200`, o speaker responsável responde utilizando o endereço MAC correspondente ao node anunciante.
+
+O tráfego destinado ao VIP é encaminhado para esse servidor.
+
+A infraestrutura de Services do cluster realiza o encaminhamento aos endpoints correspondentes.
+
+### 11.2. O IP precisa estar configurado na interface física?
+
+No planejamento apresentado pela documentação para Layer 2, os endereços são disponibilizados pelo pool e anunciados pelos speakers.
+
+Não devemos configurar previamente os IPs do pool como endereços estáticos individuais nos servidores físicos.
+
+Também não precisamos criar uma interface dedicada para cada Hosted Cluster.
+
+O requisito fundamental é que o pool pertença à rede apropriada dos nodes anunciantes e exista conectividade entre os clientes e essa rede.
+
+### 11.3. O que acontece quando o servidor anunciante falha?
+
+Considere uma falha física no `worker-1`.
+
+```mermaid
+flowchart TB
+    CLIENT[Cliente ou Gateway]
+
+    SWITCH[Switch VLAN 10]
+
+    W1[Worker 0<br/>Novo anunciante]
+    W2[Worker 1<br/>Indisponível]
+    W3[Worker 2]
+
+    CLIENT --> SWITCH
+
+    SWITCH --> W1
+    SWITCH -. Falha .-> W2
+    SWITCH --> W3
+
+    W1 -. Novo anúncio do VIP .-> CLIENT
+
+    style W2 fill:#f8d7da,stroke:#dc3545,color:#000
+    style W1 fill:#d4edda,stroke:#28a745,color:#000
+```
+
+A documentação estabelece que, no modo Layer 2, o failover ocorre automaticamente para outro node quando o anunciante se torna indisponível.
+
+O endereço externo do Service permanece o mesmo.
+
+Entretanto, devemos considerar a convergência da rede e a possibilidade de interrupção temporária das conexões durante a falha.
+
+### 11.4. Limitação de capacidade do Layer 2
+
+Um aspecto particularmente importante para produção é que, no modo Layer 2, o tráfego destinado a um IP de serviço passa por um único node anunciante em determinado momento.
+
+Isso significa que possuir seis servidores físicos não implica que o tráfego de um único VIP utilizará simultaneamente as seis interfaces físicas.
+
+| Característica | MetalLB Layer 2 |
+|---|---|
+| Configuração de roteadores BGP | Dispensada |
+| Protocolo IPv4 | ARP |
+| Protocolo IPv6 | NDP |
+| Anunciantes simultâneos por IP | Um |
+| Failover automático | Sim |
+| Dependência de conectividade Layer 2 | Sim |
+| Possível concentração de tráfego | Sim |
+
+Para nosso laboratório, Layer 2 é uma escolha adequada.
+
+Para ambientes com grandes volumes de tráfego, será importante avaliar posteriormente BGP e outras alternativas de distribuição de tráfego, considerando a infraestrutura de rede disponível.
+
+---
+
+## 12. Planejamento do pool de endereços IP
+
+Reservaremos o seguinte intervalo:
+
+```text
+192.168.10.200 - 192.168.10.229
+```
+
+Total:
+
+```text
+30 endereços IPv4
+```
+
+### 12.1. Requisitos para o intervalo
+
+Antes de configurar o pool, devemos garantir que os endereços:
+
+- Estejam disponíveis.
+- Pertençam à rede apropriada dos nodes anunciantes.
+- Não estejam atribuídos a servidores físicos.
+- Não estejam atribuídos a outros balanceadores.
+- Estejam excluídos do escopo DHCP.
+- Não sejam utilizados pelos VIPs existentes do Management Cluster.
+- Sejam alcançáveis pelas redes consumidoras.
+- Estejam registrados no inventário de endereçamento da organização.
+
+### 12.2. Rede física proposta
+
+```mermaid
+flowchart TB
+    GW[Gateway<br/>192.168.10.1]
+
+    VLAN[VLAN 10<br/>192.168.10.0/24]
+
+    MASTER[Masters<br/>.11 até .13]
+
+    INFRA[Infra nodes<br/>.21 até .23]
+
+    WORKER[Workers<br/>.31 até .36]
+
+    APIVIP[API VIP Management<br/>.5]
+
+    INGVIP[Ingress VIP Management<br/>.6]
+
+    POOL[MetalLB IPAddressPool<br/>.200 até .229]
+
+    GW --> VLAN
+
+    VLAN --> MASTER
+    VLAN --> INFRA
+    VLAN --> WORKER
+    VLAN --> APIVIP
+    VLAN --> INGVIP
+    VLAN --> POOL
+```
+
+Observe que estamos utilizando a Machine Network para o pool do MetalLB.
+
+Não estamos utilizando:
+
+```text
+10.128.0.0/14
+```
+
+Nem:
+
+```text
+172.30.0.0/16
+```
+
+Essas redes possuem outras finalidades dentro da arquitetura do OpenShift.
+
+### 12.3. Quantos endereços IP cada Hosted Cluster consome?
+
+Não existe um valor único que possamos aplicar indiscriminadamente a todos os Hosted Clusters.
+
+O consumo depende de:
+
+- Estratégia de publicação da API.
+- Estratégia de publicação dos demais serviços do control plane.
+- Utilização de Ingress padrão ou dedicado.
+- Quantidade de Services do tipo LoadBalancer criados pelas aplicações.
+- Configurações específicas de exposição dos serviços.
+
+Para planejamento, podemos elaborar uma estimativa inicial.
+
+| Finalidade | Quantidade estimada |
+|---|---:|
+| APIs de cinco Hosted Clusters usando LoadBalancer | 5 |
+| Ingress dedicado para dois clusters de produção | 2 |
+| Services adicionais de aplicações | 10 |
+| Reserva operacional e crescimento | 13 |
+| **Total** | **30** |
+
+Essa tabela representa um exercício de dimensionamento. Ela não estabelece a quantidade oficial de endereços exigida pelo HyperShift.
+
+Precisaremos conferir o consumo real após o provisionamento do primeiro cluster.
+
+### 12.4. O risco dos Services LoadBalancer criados nos Hosted Clusters
+
+Esse é um dos pontos mais importantes da aula.
+
+A documentação do OpenShift 4.22 informa que, quando um Service do tipo `LoadBalancer` é criado em um Hosted Cluster sobre OpenShift Virtualization, um Service LoadBalancer espelhado é criado e configurado automaticamente no Management Cluster.
+
+Consequentemente, os Hosted Clusters podem utilizar a mesma infraestrutura de Load Balancing configurada no Management Cluster.
+
+```mermaid
+flowchart TB
+    subgraph HC1[Hosted Cluster 01]
+        S1[Service LoadBalancer<br/>Aplicação A]
+    end
+
+    subgraph HC2[Hosted Cluster 02]
+        S2[Service LoadBalancer<br/>Aplicação B]
+    end
+
+    subgraph MGMT[Management Cluster]
+        MS1[Service espelhado A]
+        MS2[Service espelhado B]
+
+        MLB[MetalLB Controller]
+
+        POOL[Pool compartilhado<br/>30 IPs]
+
+        MS1 --> MLB
+        MS2 --> MLB
+
+        MLB --> POOL
+    end
+
+    S1 -. Espelhamento .-> MS1
+    S2 -. Espelhamento .-> MS2
+```
+
+Imagine que uma equipe de desenvolvimento crie 20 Services do tipo LoadBalancer dentro do `hc-dev-01`.
+
+Se esses serviços consumirem endereços do mesmo pool utilizado pelos demais clusters, poderemos comprometer a capacidade de provisionar novos serviços ou Hosted Clusters.
+
+> **Risco de produção**
+>
+> O esgotamento de um pool compartilhado pode produzir impacto entre ambientes administrativamente independentes.
+
+Portanto, recomendo estabelecer desde o início:
+
+- Monitoramento da utilização do pool.
+- Inventário dos LoadBalancers.
+- Governança sobre a criação de Services externos.
+- Reserva de capacidade para novos Hosted Clusters.
+- Avaliação futura de pools separados e políticas de alocação.
+
+A configuração avançada de segregação precisa considerar como os Services são efetivamente criados e espelhados pelo HyperShift.
+
+---
+
+## 13. Verificações antes da instalação do MetalLB
+
+Todos os comandos desta seção devem ser executados no Management Cluster.
+
+### 13.1. Confirmar o contexto
+
+```bash
+oc whoami
+```
+
+```bash
+oc whoami --show-server
+```
+
+Resultado esperado:
+
+```text
+https://api.mgmt-01.example.com:6443
+```
+
+### 13.2. Confirmar a versão
+
+```bash
+oc get clusterversion
+```
+
+```bash
+oc version
+```
+
+### 13.3. Verificar a saúde do cluster
+
+```bash
+oc get clusteroperators
+```
+
+```bash
+oc get nodes -o wide
+```
+
+Os componentes relevantes devem estar disponíveis e os nodes devem estar `Ready`.
+
+### 13.4. Verificar se o MetalLB já está instalado
+
+```bash
+oc get csv -A | grep -i metallb
+```
+
+```bash
+oc get subscription -A | grep -i metallb
+```
+
+```bash
+oc get namespace metallb-system
+```
+
+Se o MetalLB já estiver instalado, devemos analisar a configuração existente antes de criar novos recursos.
+
+### 13.5. Verificar o catálogo de Operators
+
+```bash
+oc get packagemanifest metallb-operator \
+  -n openshift-marketplace
+```
+
+Consultar o canal disponível:
+
+```bash
+oc get packagemanifest metallb-operator \
+  -n openshift-marketplace \
+  -o jsonpath='{.status.defaultChannel}{"\n"}'
+```
+
+O procedimento documentado utiliza o canal:
+
+```text
+stable
+```
+
+---
+
+## 14. Instalando o MetalLB Operator pela console
+
+A documentação do OpenShift 4.22 disponibiliza procedimentos de instalação pela console e pela CLI.
+
+Utilize apenas um dos métodos.
+
+### Passo 1 — Acessar o catálogo
+
+Na console do Management Cluster:
+
+```text
+Ecosystem
+  └── Software Catalog
+```
+
+### Passo 2 — Pesquisar o Operator
+
+Pesquisar por:
+
+```text
+MetalLB
+```
+
+Selecionar o MetalLB Operator disponibilizado pela Red Hat.
+
+### Passo 3 — Instalar
+
+Clique em:
+
+```text
+Install
+```
+
+O procedimento oficial orienta aceitar as configurações padrão.
+
+A instalação deverá ocorrer no namespace:
+
+```text
+metallb-system
+```
+
+### Passo 4 — Validar
+
+Acesse:
+
+```text
+Ecosystem
+  └── Installed Operators
+```
+
+Selecione o namespace:
+
+```text
+metallb-system
+```
+
+Resultado esperado:
+
+```text
+MetalLB Operator    Succeeded
+```
+
+> **Importante**
+>
+> A instalação do Operator representa apenas a primeira etapa. Ainda precisamos criar a instância do MetalLB, o pool de endereços e a configuração de anúncio.
+
+---
+
+## 15. Instalando o MetalLB Operator pela CLI
+
+Este será o método utilizado em nosso laboratório por permitir maior facilidade de reprodução e futura integração com GitOps.
+
+### 15.1. Criar o namespace
+
+Arquivo sugerido:
+
+```text
+01-metallb-namespace.yaml
+```
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: metallb-system
+```
+
+Aplicar:
+
+```bash
+oc apply -f 01-metallb-namespace.yaml
+```
+
+Validar:
+
+```bash
+oc get namespace metallb-system
+```
+
+### 15.2. Criar o OperatorGroup
+
+Arquivo:
+
+```text
+02-metallb-operatorgroup.yaml
+```
+
+```yaml
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: metallb-operator
+  namespace: metallb-system
+```
+
+Aplicar:
+
+```bash
+oc apply -f 02-metallb-operatorgroup.yaml
+```
+
+Validar:
+
+```bash
+oc get operatorgroup -n metallb-system
+```
+
+Resultado esperado:
+
+```text
+NAME                AGE
+metallb-operator    10s
+```
+
+Estamos seguindo o exemplo oficial de instalação do MetalLB Operator pela CLI.
+
+### 15.3. Criar a Subscription
+
+Arquivo:
+
+```text
+03-metallb-subscription.yaml
+```
+
+```yaml
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: metallb-operator-sub
+  namespace: metallb-system
+spec:
+  channel: stable
+  name: metallb-operator
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic
+```
+
+| Campo | Finalidade |
+|---|---|
+| `channel` | Canal de atualização do Operator |
+| `name` | Pacote instalado pelo OLM |
+| `source` | Catálogo oficial da Red Hat |
+| `sourceNamespace` | Namespace do catálogo |
+| `installPlanApproval` | Política de aprovação dos InstallPlans |
+
+Utilizaremos aprovação automática no laboratório. Em produção, essa escolha deve seguir a política de mudanças da organização.
+
+Aplicar:
+
+```bash
+oc apply -f 03-metallb-subscription.yaml
+```
+
+### 15.4. Acompanhar a instalação
+
+```bash
+oc get subscription -n metallb-system
+```
+
+```bash
+oc get installplan -n metallb-system
+```
+
+```bash
+oc get csv -n metallb-system -w
+```
+
+Ou consultar diretamente a fase do CSV:
+
+```bash
+oc get clusterserviceversion \
+  -n metallb-system \
+  -o custom-columns=NAME:.metadata.name,PHASE:.status.phase
+```
+
+Resultado esperado:
+
+```text
+NAME                             PHASE
+metallb-operator.<versão>        Succeeded
+```
+
+### 15.5. Validar os CRDs
+
+```bash
+oc get crd | grep metallb.io
+```
+
+Entre os recursos esperados para nossa configuração, devemos encontrar:
+
+```text
+metallbs.metallb.io
+ipaddresspools.metallb.io
+l2advertisements.metallb.io
+```
+
+Podemos aguardar explicitamente o estabelecimento dos CRDs.
+
+```bash
+oc wait \
+  --for=condition=Established \
+  crd/metallbs.metallb.io \
+  --timeout=300s
+```
+
+```bash
+oc wait \
+  --for=condition=Established \
+  crd/ipaddresspools.metallb.io \
+  --timeout=300s
+```
+
+```bash
+oc wait \
+  --for=condition=Established \
+  crd/l2advertisements.metallb.io \
+  --timeout=300s
+```
+
+---
+
+## 16. Criando a instância do MetalLB
+
+Agora precisamos solicitar ao Operator a implantação dos componentes funcionais do MetalLB.
+
+### 16.1. Criar o recurso MetalLB
+
+Arquivo:
+
+```text
+04-metallb-instance.yaml
+```
+
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: MetalLB
+metadata:
+  name: metallb
+  namespace: metallb-system
+```
+
+Aplicar:
+
+```bash
+oc apply -f 04-metallb-instance.yaml
+```
+
+Resultado esperado:
+
+```text
+metallb.metallb.io/metallb created
+```
+
+Esse recurso segue o exemplo apresentado especificamente na documentação de implantação do Hosted Control Planes sobre OpenShift Virtualization 4.22.
+
+### 16.2. Acompanhar a reconciliação
+
+```bash
+oc get metallb -n metallb-system
+```
+
+```bash
+oc get pods -n metallb-system -o wide
+```
+
+```bash
+oc get deployment -n metallb-system
+```
+
+```bash
+oc get daemonset -n metallb-system
+```
+
+Devemos identificar os componentes responsáveis pelo gerenciamento e anúncio dos endereços.
+
+Exemplo simplificado:
+
+```text
+NAME                                   READY   STATUS
+metallb-operator-controller-manager    1/1     Running
+controller-xxxxxxxxxx-xxxxx            1/1     Running
+speaker-xxxxx                          1/1     Running
+speaker-yyyyy                          1/1     Running
+speaker-zzzzz                          1/1     Running
+```
+
+Os nomes e a quantidade de containers por pod podem variar conforme a versão e a configuração instalada.
+
+### 16.3. Verificar a distribuição dos speakers
+
+```bash
+oc get pods \
+  -n metallb-system \
+  -o wide
+```
+
+Essa verificação é importante porque nosso Management Cluster possui grupos diferentes de servidores.
+
+- Masters.
+- Infra nodes.
+- Workers de virtualização.
+
+Precisamos identificar em quais nodes os speakers estão efetivamente executando e se esses nodes possuem conectividade com a VLAN utilizada pelo pool.
+
+Não devemos presumir que os speakers estarão automaticamente restritos aos servidores destinados à virtualização ou aos infra nodes.
+
+---
+
+## 17. Configurando o IPAddressPool
+
+O `IPAddressPool` define os endereços IP que o MetalLB poderá atribuir aos Services.
+
+### 17.1. Manifesto
+
+Arquivo:
+
+```text
+05-metallb-ipaddresspool.yaml
+```
+
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: hcp-pool
+  namespace: metallb-system
+spec:
+  addresses:
+    - 192.168.10.200-192.168.10.229
+  autoAssign: true
+```
+
+### 17.2. Explicação dos parâmetros
+
+| Campo | Descrição |
+|---|---|
+| `metadata.name` | Identificador do pool |
+| `metadata.namespace` | Namespace do MetalLB |
+| `spec.addresses` | Intervalo de endereços disponíveis |
+| `spec.autoAssign` | Permite alocação automática para Services elegíveis |
+
+O campo:
+
+```yaml
+autoAssign: true
+```
+
+permite que Services que não especificam explicitamente um pool recebam endereços desse intervalo.
+
+Essa configuração simplifica o laboratório, inclusive para recursos criados automaticamente por outros Operators.
+
+Entretanto, o nome `hcp-pool` possui finalidade organizacional. Ele não restringe automaticamente a utilização do pool aos Hosted Clusters.
+
+### 17.3. Aplicar
+
+```bash
+oc apply -f 05-metallb-ipaddresspool.yaml
+```
+
+### 17.4. Validar
+
+```bash
+oc get ipaddresspool -n metallb-system
+```
+
+```bash
+oc describe ipaddresspool hcp-pool \
+  -n metallb-system
+```
+
+```bash
+oc get ipaddresspool hcp-pool \
+  -n metallb-system \
+  -o yaml
+```
+
+A documentação do OpenShift 4.22 também permite acompanhar a quantidade de endereços atribuídos e disponíveis pelo status do `IPAddressPool`.
+
+```bash
+oc get ipaddresspool hcp-pool \
+  -n metallb-system \
+  -o jsonpath='{.status}{"\n"}'
+```
+
+Essa informação será importante para acompanhar o crescimento do ambiente.
+
+---
+
+## 18. Configurando o L2Advertisement
+
+A criação do pool define quais endereços podem ser atribuídos.
+
+Precisamos configurar também como esses endereços serão anunciados na rede.
+
+### 18.1. Manifesto
+
+Arquivo:
+
+```text
+06-metallb-l2advertisement.yaml
+```
+
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: hcp-l2-advertisement
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+    - hcp-pool
+```
+
+### 18.2. Explicação
+
+O campo:
+
+```yaml
+ipAddressPools:
+  - hcp-pool
+```
+
+associa o anúncio Layer 2 ao pool criado anteriormente.
+
+Dessa forma, os endereços atribuídos a partir de `hcp-pool` poderão ser anunciados pelos speakers elegíveis.
+
+### 18.3. Aplicar
+
+```bash
+oc apply -f 06-metallb-l2advertisement.yaml
+```
+
+### 18.4. Validar
+
+```bash
+oc get l2advertisement -n metallb-system
+```
+
+```bash
+oc describe l2advertisement hcp-l2-advertisement \
+  -n metallb-system
+```
+
+### 18.5. Estado esperado da configuração
+
+```bash
+oc get metallb,ipaddresspool,l2advertisement \
+  -n metallb-system
+```
+
+Resultado ilustrativo:
+
+```text
+NAME                           AGE
+metallb.metallb.io/metallb     10m
+
+NAME                                      AGE
+ipaddresspool.metallb.io/hcp-pool         5m
+
+NAME                                                   AGE
+l2advertisement.metallb.io/hcp-l2-advertisement         2m
+```
+
+Neste momento, o MetalLB possui a configuração necessária para iniciarmos os testes de alocação e anúncio.
+
+---
+
+## 19. Requisitos de firewall e conectividade
+
+A documentação do OpenShift 4.22 possui uma seção específica sobre requisitos de firewall para Hosted Control Planes sobre OpenShift Virtualization.
+
+Devemos considerar tanto a comunicação administrativa quanto os fluxos iniciados pelos workers.
+
+### 19.1. Kubernetes API
+
+A porta padrão da API é:
+
+```text
+TCP 6443
+```
+
+Quando utilizada a publicação por LoadBalancer, é necessário permitir acesso aos endereços correspondentes do pool do MetalLB.
+
+Se a estratégia de publicação for NodePort, a porta efetivamente atribuída ao Service deverá ser liberada.
+
+### 19.2. Konnectivity
+
+O Konnectivity Agent estabelece um túnel reverso que possibilita a comunicação bidirecional necessária entre os componentes.
+
+A documentação especifica a necessidade de acesso de saída ao endereço da API do cluster na porta 6443, considerando a configuração padrão.
+
+Se o endereço for interno, a comunicação deverá ser permitida a partir das redes dos workloads.
+
+Se for externo, os nodes precisam conseguir alcançar esse destino.
+
+Uma falha nesse fluxo pode comprometer operações administrativas que dependem da comunicação entre o control plane e os workers.
+
+### 19.3. Ignition e OAuth
+
+Quando esses componentes utilizarem a estratégia de publicação NodePort, será necessário liberar as portas efetivamente configuradas para:
+
+- `ignition-server`.
+- `oauth-server`.
+
+Esses valores deverão ser identificados após a definição da estratégia de publicação.
+
+### 19.4. Matriz inicial de conectividade
+
+| Origem | Destino | Porta ou protocolo | Finalidade |
+|---|---|---|---|
+| Administradores | API do Management Cluster | TCP 6443 | Administração |
+| Administradores | API dos Hosted Clusters | TCP 6443 por padrão | Administração |
+| Workers KubeVirt | API do Hosted Cluster | TCP 6443 por padrão | Comunicação com a API |
+| Konnectivity Agent | Endereço da API | TCP 6443 por padrão | Túnel reverso |
+| Clientes | Ingress padrão | TCP 443 | Aplicações HTTPS |
+| Clientes | Ingress personalizado | TCP 80/443, conforme exposição | Aplicações |
+| Workers em bootstrap | Ignition | Conforme publicação | Inicialização |
+| Usuários | OAuth | Conforme publicação | Autenticação |
+| Clientes autorizados | Pool MetalLB | Portas dos Services publicados | Acesso aos serviços |
+| Rede local IPv4 | Nodes anunciantes | ARP | Resolução dos VIPs |
+| Rede local IPv6 | Nodes anunciantes | NDP | Resolução dos VIPs |
+
+> **Limitação documental**
+>
+> Não foi possível confirmar, nas seções consultadas da documentação 4.22, uma matriz completa das portas internas de comunicação entre os speakers do MetalLB. Portanto, não vou estabelecer uma regra adicional específica para essa comunicação sem confirmação documental.
+
+### 19.5. Cuidados durante a implementação
+
+Evite criar regras excessivamente permissivas para todo o intervalo do MetalLB.
+
+Por exemplo, reservar:
+
+```text
+192.168.10.200-192.168.10.229
+```
+
+não significa que todas as redes devam possuir acesso irrestrito a todas as portas desse intervalo.
+
+A documentação recomenda restringir o acesso às origens necessárias e evitar exposição pública desnecessária.
+
+---
+
+## 20. Validando o MetalLB antes de instalar o primeiro Hosted Cluster
+
+Este é o teste mais importante da aula.
+
+Não recomendo utilizar o provisionamento do primeiro Hosted Cluster como teste inicial do MetalLB.
+
+Se houver uma falha de conectividade, teremos vários componentes envolvidos simultaneamente:
+
+- HyperShift.
+- KubeVirt.
+- MetalLB.
+- DNS.
+- Ignition.
+- Control Plane Operator.
+- OVN-Kubernetes.
+
+É preferível validar a infraestrutura de Load Balancing isoladamente.
+
+Utilizaremos uma aplicação HTTP simples, adaptando o exemplo oficial do MetalLB para o OpenShift 4.22.
+
+### 20.1. Criar uma aplicação de teste
+
+Arquivo:
+
+```text
+07-metallb-test.yaml
+```
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: test-metallb
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-httpd
+  namespace: test-metallb
+spec:
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: test-httpd
+
+  template:
+    metadata:
+      labels:
+        app: test-httpd
+
+    spec:
+      containers:
+        - name: httpd
+          image: registry.access.redhat.com/ubi9/httpd-24:latest
+
+          ports:
+            - name: http
+              containerPort: 8080
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-httpd-lb
+  namespace: test-metallb
+
+  annotations:
+    metallb.io/address-pool: hcp-pool
+
+spec:
+  type: LoadBalancer
+
+  selector:
+    app: test-httpd
+
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 8080
+```
+
+### 20.2. Entendendo a configuração
+
+A annotation:
+
+```yaml
+metallb.io/address-pool: hcp-pool
+```
+
+solicita explicitamente um endereço do pool que acabamos de configurar.
+
+O Service expõe:
+
+```text
+TCP 80
+```
+
+E encaminha a comunicação para:
+
+```text
+TCP 8080
+```
+
+no container da aplicação.
+
+O teste utiliza um Service LoadBalancer diretamente. Portanto, a restrição de HTTP do Ingress padrão dos Hosted Clusters não se aplica a esse teste.
+
+### 20.3. Aplicar
+
+```bash
+oc apply -f 07-metallb-test.yaml
+```
+
+### 20.4. Confirmar a disponibilidade do Deployment
+
+```bash
+oc rollout status deployment/test-httpd \
+  -n test-metallb \
+  --timeout=180s
+```
+
+```bash
+oc get pods -n test-metallb -o wide
+```
+
+Resultado esperado:
+
+```text
+NAME                          READY   STATUS
+test-httpd-xxxxxxxxxx-xxxxx   1/1     Running
+```
+
+### 20.5. Confirmar a alocação do endereço externo
+
+```bash
+oc get service -n test-metallb -w
+```
+
+Resultado ilustrativo:
+
+```text
+NAME            TYPE           CLUSTER-IP      EXTERNAL-IP       PORT(S)
+test-httpd-lb   LoadBalancer   172.30.40.12     192.168.10.200    80:30550/TCP
+```
+
+O campo mais importante é:
+
+```text
+EXTERNAL-IP
+```
+
+Ele deverá apresentar um endereço pertencente ao nosso intervalo.
+
+### 20.6. Analisar os eventos do Service
+
+```bash
+oc describe service test-httpd-lb \
+  -n test-metallb
+```
+
+A documentação apresenta eventos semelhantes aos seguintes:
+
+```text
+Events:
+
+  Type     Reason         From
+  ----     ------         ----
+
+  Normal   IPAllocated    metallb-controller
+  Normal   nodeAssigned   metallb-speaker
+```
+
+O evento `IPAllocated` indica que o controller realizou a atribuição do endereço.
+
+O evento `nodeAssigned` indica a seleção do node responsável pelo anúncio.
+
+Essas duas informações são extremamente úteis para separar problemas de alocação de problemas de anúncio.
+
+### 20.7. Recuperar o IP automaticamente
+
+```bash
+LB_IP=$(oc get service test-httpd-lb \
+  -n test-metallb \
+  -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+```
+
+```bash
+echo "$LB_IP"
+```
+
+Resultado ilustrativo:
+
+```text
+192.168.10.200
+```
+
+### 20.8. Testar o acesso externo
+
+A partir do provisioner ou de uma estação administrativa com acesso à rede:
+
+```bash
+curl -v --connect-timeout 5 "http://${LB_IP}"
+```
+
+Também podemos testar somente o estabelecimento da conexão TCP.
+
+```bash
+nc -vz "$LB_IP" 80
+```
+
+O resultado esperado é o estabelecimento da conexão e uma resposta HTTP da aplicação.
+
+O código HTTP dependerá do conteúdo disponibilizado pela imagem.
+
+### 20.9. Testar a partir de redes diferentes
+
+Recomendo realizar a validação a partir de pelo menos três localidades.
+
+| Origem | Objetivo |
+|---|---|
+| Provisioner na VLAN 10 | Validar conectividade local |
+| Estação administrativa em outra VLAN | Validar roteamento e firewall |
+| Rede representativa dos usuários | Validar acesso real dos consumidores |
+
+Se o acesso funcionar apenas na VLAN do cluster, ainda precisamos investigar roteamento, ACLs e firewall antes de considerar a infraestrutura homologada.
+
+### 20.10. Validar a capacidade restante do pool
+
+```bash
+oc get ipaddresspool hcp-pool \
+  -n metallb-system \
+  -o yaml
+```
+
+Considerando que o pool possuía 30 endereços e apenas o Service de teste recebeu um IP, esperamos uma capacidade restante de 29 endereços.
+
+### 20.11. Remover a aplicação de teste
+
+Após concluir os testes:
+
+```bash
+oc delete namespace test-metallb
+```
+
+Acompanhe a remoção:
+
+```bash
+oc get namespace test-metallb
+```
+
+Depois, confira novamente o status do pool.
+
+```bash
+oc get ipaddresspool hcp-pool \
+  -n metallb-system \
+  -o jsonpath='{.status}{"\n"}'
+```
+
+A capacidade deverá ser recuperada após a remoção do Service e a reconciliação do MetalLB.
+
+---
+
+## 21. Validando o DNS antes do provisionamento
+
+### 21.1. Validar os registros existentes
+
+```bash
+dig +short api.mgmt-01.example.com
+```
+
+Esperado:
+
+```text
+192.168.10.5
+```
+
+```bash
+dig +short api-int.mgmt-01.example.com
+```
+
+Esperado:
+
+```text
+192.168.10.5
+```
+
+```bash
+dig +short teste.apps.mgmt-01.example.com
+```
+
+Esperado:
+
+```text
+192.168.10.6
+```
+
+### 21.2. Validar os futuros subdomínios
+
+```bash
+dig +short teste.apps.hc-lab-01.apps.mgmt-01.example.com
+```
+
+```bash
+dig +short teste.apps.hc-dev-01.apps.mgmt-01.example.com
+```
+
+```bash
+dig +short teste.apps.hc-prod-01.apps.mgmt-01.example.com
+```
+
+No modelo padrão planejado, esperamos que esses nomes resolvam para o Ingress VIP do Management Cluster.
+
+```text
+192.168.10.6
+```
+
+### 21.3. Testar os dois servidores DNS
+
+```bash
+dig @192.168.10.2 \
+  teste.apps.hc-lab-01.apps.mgmt-01.example.com \
+  +short
+```
+
+```bash
+dig @192.168.10.3 \
+  teste.apps.hc-lab-01.apps.mgmt-01.example.com \
+  +short
+```
+
+Ambos devem apresentar resultados consistentes.
+
+### 21.4. Automatizar a verificação dos Hosted Clusters
+
+```bash
+for cluster in \
+  hc-lab-01 \
+  hc-dev-01 \
+  hc-hml-01 \
+  hc-prod-01 \
+  hc-prod-02
+do
+  hostname="teste.apps.${cluster}.apps.mgmt-01.example.com"
+
+  echo "Consultando ${hostname}"
+
+  dig +short "${hostname}"
+
+  echo
+done
+```
+
+Resultado esperado no ambiente planejado:
+
+```text
+Consultando teste.apps.hc-lab-01.apps.mgmt-01.example.com
+192.168.10.6
+
+Consultando teste.apps.hc-dev-01.apps.mgmt-01.example.com
+192.168.10.6
+
+Consultando teste.apps.hc-hml-01.apps.mgmt-01.example.com
+192.168.10.6
+
+Consultando teste.apps.hc-prod-01.apps.mgmt-01.example.com
+192.168.10.6
+
+Consultando teste.apps.hc-prod-02.apps.mgmt-01.example.com
+192.168.10.6
+```
+
+> **Atenção**
+>
+> Neste momento estamos validando exclusivamente a resolução DNS. Os Hosted Clusters ainda não existem e suas Wildcard Routes ainda não foram provisionadas. Portanto, não esperamos conseguir acessar suas aplicações.
+
+---
+
+## 22. Troubleshooting inicial
+
+Vamos analisar os principais cenários de falha que podem ocorrer durante essa preparação.
+
+### 22.1. Service LoadBalancer permanece em Pending
+
+Sintoma:
+
+```text
+EXTERNAL-IP
+<pending>
+```
+
+Primeiro comando:
+
+```bash
+oc describe service test-httpd-lb \
+  -n test-metallb
+```
+
+Em seguida:
+
+```bash
+oc get pods -n metallb-system
+```
+
+```bash
+oc get ipaddresspool -n metallb-system
+```
+
+```bash
+oc describe ipaddresspool hcp-pool \
+  -n metallb-system
+```
+
+```bash
+oc get events -n metallb-system \
+  --sort-by=.lastTimestamp
+```
+
+Possíveis causas a investigar:
+
+- Instância do MetalLB ausente.
+- Controller indisponível.
+- Pool inexistente.
+- Pool esgotado.
+- Annotation apontando para um pool incorreto.
+- Configuração de alocação incompatível.
+
+Nesse cenário, concentre a investigação inicialmente na atribuição do endereço.
+
+---
+
+### 22.2. Service recebe um IP, mas não responde
+
+Sintoma:
+
+```text
+EXTERNAL-IP
+192.168.10.200
+```
+
+Entretanto:
+
+```bash
+curl --connect-timeout 5 http://192.168.10.200
+```
+
+Retorna timeout.
+
+Verificações:
+
+```bash
+oc describe service test-httpd-lb \
+  -n test-metallb
+```
+
+```bash
+oc get l2advertisement -n metallb-system -o yaml
+```
+
+```bash
+oc get pods -n metallb-system -o wide
+```
+
+```bash
+oc get endpointslice -n test-metallb
+```
+
+```bash
+oc get pods -n test-metallb -o wide
+```
+
+Verificar no sistema operacional de uma máquina pertencente à mesma rede Layer 2:
+
+```bash
+ip neigh show 192.168.10.200
+```
+
+Investigar:
+
+- Ausência de anúncio Layer 2.
+- Speakers indisponíveis.
+- VLAN incorreta.
+- Falha de resolução ARP.
+- Endereço IP em conflito.
+- ACLs de rede.
+- Firewall.
+- Ausência de endpoints no Service.
+- Falha da aplicação.
+
+O fato de o Service possuir um `EXTERNAL-IP` comprova somente a etapa de alocação.
+
+---
+
+### 22.3. Funciona na VLAN local, mas falha em outras redes
+
+Nesse cenário, já existem evidências de que o anúncio Layer 2 e o acesso local estão funcionando.
+
+Devemos concentrar a investigação em:
+
+- Roteamento entre VLANs.
+- Gateway.
+- ACLs.
+- Firewall.
+- Caminho de retorno.
+- Políticas de segurança da rede física.
+
+Comandos úteis a partir de um cliente Linux:
+
+```bash
+ip route get 192.168.10.200
+```
+
+```bash
+curl -v --connect-timeout 5 http://192.168.10.200
+```
+
+```bash
+nc -vz 192.168.10.200 80
+```
+
+Evite alterar configurações do HyperShift enquanto o problema básico de conectividade do MetalLB não estiver resolvido.
+
+---
+
+### 22.4. DNS resolve, mas as aplicações do Hosted Cluster não funcionam
+
+Depois que os Hosted Clusters estiverem provisionados, devemos separar as verificações.
+
+Primeiro, confirmar a resolução:
+
+```bash
+dig +short \
+  financeiro.apps.hc-prod-01.apps.mgmt-01.example.com
+```
+
+Segundo, verificar a política de Wildcard Routes:
+
+```bash
+oc get ingresscontroller default \
+  -n openshift-ingress-operator \
+  -o jsonpath='{.spec.routeAdmission.wildcardPolicy}{"\n"}'
+```
+
+Terceiro, verificar os routers do Management Cluster:
+
+```bash
+oc get pods -n openshift-ingress -o wide
+```
+
+Quarto, identificar as Routes com política wildcard.
+
+```bash
+oc get routes -A \
+  -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,HOST:.spec.host,WILDCARD:.spec.wildcardPolicy'
+```
+
+Depois, investigar a camada interna do Hosted Cluster com seu próprio kubeconfig.
+
+```bash
+oc --kubeconfig=hc-prod-01-kubeconfig \
+  get pods -n openshift-ingress
+```
+
+```bash
+oc --kubeconfig=hc-prod-01-kubeconfig \
+  get routes -A
+```
+
+A investigação deve seguir o caminho completo da requisição.
+
+```text
+DNS
+  |
+  v
+Ingress VIP do Management
+  |
+  v
+Router do Management
+  |
+  v
+Wildcard Route
+  |
+  v
+Workers KubeVirt
+  |
+  v
+Router do Hosted Cluster
+  |
+  v
+Service
+  |
+  v
+Pods
+```
+
+---
+
+### 22.5. HTTPS funciona, mas HTTP não funciona
+
+Se estivermos utilizando o Ingress padrão do Hosted Cluster KubeVirt, esse comportamento pode estar correto.
+
+A documentação do OpenShift 4.22 estabelece que o modelo padrão rejeita tráfego HTTP na porta 80.
+
+Antes de investigar firewall ou abrir incidentes, confirme o modelo de publicação utilizado.
+
+---
+
+### 22.6. Novos Hosted Clusters não conseguem obter IPs
+
+Investigar o consumo global do pool.
+
+```bash
+oc get services -A \
+  --field-selector spec.type=LoadBalancer
+```
+
+Uma alternativa para visualizar os serviços é:
+
+```bash
+oc get services -A \
+  -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,TYPE:.spec.type,EXTERNAL-IP:.status.loadBalancer.ingress[*].ip'
+```
+
+Se a ferramenta `jq` estiver disponível:
+
+```bash
+oc get services -A -o json | jq -r '
+  .items[]
+  | select(.spec.type == "LoadBalancer")
+  | [
+      .metadata.namespace,
+      .metadata.name,
+      (.status.loadBalancer.ingress[0].ip // "PENDING")
+    ]
+  | @tsv
+'
+```
+
+Consultar a capacidade:
+
+```bash
+oc get ipaddresspool \
+  -n metallb-system \
+  -o yaml
+```
+
+Lembre-se de considerar os Services espelhados originados pelos Hosted Clusters.
+
+---
+
+## 23. Impactos de falhas em uma arquitetura com múltiplos Hosted Clusters
+
+Uma das responsabilidades mais importantes do administrador dessa arquitetura é compreender o alcance de cada falha.
+
+A tabela abaixo apresenta uma análise operacional derivada das dependências estudadas.
+
+| Falha | Impacto potencial |
+|---|---|
+| DNS corporativo indisponível | Falha de resolução de APIs e aplicações |
+| Ingress VIP do Management indisponível | Aplicações dos Hosted Clusters que utilizam Ingress padrão podem ficar inacessíveis |
+| Routers do Management indisponíveis | Interrupção do encaminhamento compartilhado |
+| Wildcard Routes desabilitadas | Comprometimento da admissão das rotas necessárias |
+| MetalLB Controller indisponível | Novas alocações de IP podem falhar |
+| Falha de um speaker anunciante | Failover do anúncio para outro node elegível |
+| Indisponibilidade dos speakers elegíveis | VIPs podem ficar inalcançáveis |
+| Esgotamento do IPAddressPool | Novos LoadBalancers podem permanecer em Pending |
+| Falha da VLAN dos VIPs | Múltiplos serviços externos podem ficar inacessíveis |
+| Falha do Ingress dedicado de um Hosted Cluster | Aplicações daquele cluster podem ficar inacessíveis |
+| Falha de acesso à API de um Hosted Cluster | Administração e comunicação com seu control plane comprometidas |
+
+### 23.1. Exemplo de incidente compartilhado
+
+Imagine que os seguintes clusters estejam funcionando normalmente.
+
+```text
+hc-dev-01
+hc-hml-01
+hc-prod-01
+hc-prod-02
+```
+
+Todos utilizam o modelo padrão de Ingress.
+
+Uma falha na infraestrutura dos routers do Management Cluster pode produzir a seguinte situação.
+
+```mermaid
+flowchart TB
+    USERS[Usuários externos]
+
+    ROUTER[Ingress Management<br/>Indisponível]
+
+    HC1[HC-DEV-01]
+    HC2[HC-HML-01]
+    HC3[HC-PROD-01]
+    HC4[HC-PROD-02]
+
+    USERS --> ROUTER
+
+    ROUTER -. Falha .-> HC1
+    ROUTER -. Falha .-> HC2
+    ROUTER -. Falha .-> HC3
+    ROUTER -. Falha .-> HC4
+
+    style ROUTER fill:#f8d7da,stroke:#dc3545,color:#000
+```
+
+Os workers virtuais podem continuar executando.
+
+Os pods das aplicações podem continuar saudáveis.
+
+Os Services internos podem continuar respondendo.
+
+Mesmo assim, os usuários externos podem estar impossibilitados de acessar as aplicações.
+
+Essa é uma diferença operacional importante em relação a um conjunto de clusters tradicionais com infraestruturas de Ingress independentes.
+
+---
+
+## 24. Recomendações para nosso ambiente de produção
+
+Considerando o objetivo de hospedar múltiplos Hosted Clusters, adotaria inicialmente as seguintes decisões de arquitetura.
+
+| Assunto | Recomendação |
+|---|---|
+| MetalLB | Implantar no Management Cluster |
+| Modo inicial | Layer 2 |
+| Rede inicial | VLAN 10 |
+| Pool inicial | `192.168.10.200-229` |
+| Wildcard Routes | Habilitadas |
+| DNS de laboratório | Padrão do HyperShift |
+| DNS de desenvolvimento | Avaliar comportamento padrão |
+| DNS de produção | Avaliar domínio personalizado |
+| Ingress de produção | Avaliar balanceador dedicado |
+| Consumo de IPs | Monitoramento contínuo |
+| Firewall | Liberação por serviço e origem |
+| Alta disponibilidade | Validar failover dos anúncios e disponibilidade dos routers |
+| Governança | Controlar criação de Services LoadBalancer |
+
+Essas decisões são propostas para o cenário estudado. O dimensionamento definitivo dependerá dos testes, dos requisitos das aplicações e da infraestrutura de rede disponível.
+
+### 24.1. O que deixaremos para a Fase 5?
+
+Alguns assuntos possuem importância operacional suficiente para receber uma abordagem específica posteriormente.
+
+- MetalLB em modo BGP.
+- Distribuição de tráfego entre racks.
+- Seleção de interfaces de anúncio.
+- Restrições de anúncio por node.
+- Estratégias de publicação dos serviços do HyperShift.
+- Configuração detalhada de API, OAuth e Ignition.
+- Funcionamento interno dos serviços espelhados.
+- Konnectivity.
+- DNS personalizado da API e certificados.
+- Troubleshooting avançado de fluxos de rede.
+
+Não precisamos dominar todos esses mecanismos para realizar o primeiro provisionamento.
+
+---
+
+## 25. Checklist de homologação antes do primeiro Hosted Cluster
+
+### 25.1. Management Cluster
+
+- [ ] OpenShift 4.22 operacional.
+- [ ] Nodes necessários em estado `Ready`.
+- [ ] ClusterOperators saudáveis.
+- [ ] OVN-Kubernetes operacional.
+- [ ] OpenShift Virtualization instalado.
+- [ ] MCE 2.17 instalado.
+- [ ] HyperShift Operator operacional.
+
+### 25.2. DNS
+
+- [ ] `api.mgmt-01.example.com` resolve corretamente.
+- [ ] `api-int.mgmt-01.example.com` resolve corretamente.
+- [ ] `*.apps.mgmt-01.example.com` resolve corretamente.
+- [ ] Resolução dos futuros subdomínios validada.
+- [ ] DNS primário e secundário apresentam respostas consistentes.
+- [ ] Modelo de DNS dos Hosted Clusters definido.
+
+### 25.3. Ingress
+
+- [ ] IngressController padrão disponível.
+- [ ] `wildcardPolicy: WildcardsAllowed` configurado.
+- [ ] ClusterOperator Ingress disponível.
+- [ ] Routers operacionais.
+- [ ] Restrição de HTTPS do modelo padrão compreendida.
+
+### 25.4. MetalLB
+
+- [ ] Operator instalado.
+- [ ] CSV em `Succeeded`.
+- [ ] Instância MetalLB criada.
+- [ ] Controller operacional.
+- [ ] Speakers operacionais.
+- [ ] Distribuição dos speakers verificada.
+- [ ] IPAddressPool criado.
+- [ ] L2Advertisement criado.
+- [ ] Intervalo excluído do DHCP.
+- [ ] Ausência de conflitos de IP confirmada.
+- [ ] Capacidade disponível verificada.
+
+### 25.5. Testes funcionais
+
+- [ ] Service LoadBalancer de teste criado.
+- [ ] Endereço externo atribuído.
+- [ ] Evento de alocação identificado.
+- [ ] Evento de anúncio identificado.
+- [ ] Acesso validado a partir da VLAN local.
+- [ ] Acesso validado a partir de redes externas autorizadas.
+- [ ] Comunicação HTTP de teste funcional.
+- [ ] Aplicação de teste removida.
+- [ ] Endereço devolvido ao pool.
+
+### 25.6. Firewall
+
+- [ ] Comunicação com a API na porta 6443 planejada.
+- [ ] Acesso ao pool do MetalLB planejado.
+- [ ] Requisitos de Ignition e OAuth identificados.
+- [ ] Comunicação do Konnectivity considerada.
+- [ ] Portas dinâmicas serão conferidas após o provisionamento.
+
+---
+
+## 26. O que precisamos dominar antes de avançar
+
+Ao concluir esta aula, você deve conseguir responder às seguintes perguntas.
+
+1. Por que o MetalLB é necessário na arquitetura de HCP sobre OpenShift Virtualization?
+
+2. Qual é a diferença entre Wildcard DNS e Wildcard Route?
+
+3. Como é formado o domínio padrão de aplicações de um Hosted Cluster KubeVirt?
+
+4. Por que uma aplicação publicada no Ingress padrão pode funcionar em HTTPS e falhar em HTTP?
+
+5. Qual é a diferença entre o MetalLB Controller e o Speaker?
+
+6. Qual é a responsabilidade do IPAddressPool e do L2Advertisement?
+
+7. Por que um Service pode possuir um endereço externo e continuar inacessível?
+
+8. Como a falha de um servidor físico anunciante afeta um VIP em Layer 2?
+
+9. Como um Service criado dentro de um Hosted Cluster pode consumir endereços do Management Cluster?
+
+10. Como a indisponibilidade do Ingress do Management Cluster pode afetar aplicações de diferentes Hosted Clusters?
+
+Se você compreender esses pontos e conseguir executar os testes funcionais apresentados, terá uma base suficiente para avançarmos ao primeiro provisionamento.
+
+---
+
+## 27. Estado atual da nossa infraestrutura
+
+Considerando a execução bem-sucedida dos procedimentos realizados até esta aula, teremos a seguinte arquitetura preparada.
+
+```mermaid
+flowchart TB
+    DNS[DNS corporativo]
+
+    subgraph MGMT[Management Cluster OCP 4.22]
+        subgraph INFRA[Infraestrutura compartilhada]
+            OVN[OVN-Kubernetes]
+            ING[Ingress Controller<br/>WildcardsAllowed]
+            STORAGE[StorageClasses]
+            MLB[MetalLB]
+            POOL[IPAddressPool<br/>30 endereços]
+            L2[L2Advertisement]
+        end
+
+        subgraph VIRT[OpenShift Virtualization 4.22]
+            HCO[HCO]
+            KV[KubeVirt]
+            CDI[CDI]
+        end
+
+        subgraph HYPER[Gerenciamento de Hosted Clusters]
+            MCE[MCE 2.17]
+            HO[HyperShift Operator]
+        end
+
+        MLB --> POOL
+        MLB --> L2
+
+        HCO --> KV
+        HCO --> CDI
+
+        MCE --> HO
+    end
+
+    DNS --> ING
+
+    HO -. Próxima etapa .-> HC[Primeiro Hosted Cluster<br/>hc-lab-01]
+
+    style HC fill:#fff3cd,stroke:#d39e00,color:#000
+```
+
+| Componente | Estado esperado |
+|---|---|
+| Management Cluster | Preparado |
+| OpenShift Virtualization | Preparado |
+| MCE | Preparado |
+| HyperShift Operator | Preparado |
+| DNS | Preparado |
+| Wildcard Routes | Habilitadas |
+| MetalLB | Configurado |
+| Load Balancing | Validado |
+| CLI `hcp` | Próxima etapa |
+| Primeiro Hosted Cluster | Ainda não provisionado |
+
+---
+
+## 28. Próxima aula
+
+Na próxima aula, prepararemos as ferramentas e os artefatos necessários para executar o provisionamento do primeiro Hosted Cluster.
+
+Estudaremos:
+
+- Instalação da CLI `hcp`.
+- Obtenção da CLI compatível com o ambiente.
+- Autenticação no Management Cluster.
+- Permissões necessárias.
+- Pull Secret.
+- Chaves SSH.
+- Release Images.
+- Identificação das versões suportadas.
+- Preparação das variáveis de ambiente.
+- Organização dos arquivos de provisionamento.
+
+---
+
+[↑ Voltar ao índice](#indice)
+
+## Referências oficiais consultadas
+
+### Red Hat OpenShift Container Platform 4.22 — Hosted Control Planes
+
+1. [Deploying hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-deploying_hosted_control_planes_on_openshift_virtualization_intro)  
+   Implantação de Hosted Control Planes utilizando máquinas virtuais KubeVirt.
+
+2. [Prerequisites to deploy hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_prereqs)  
+   Pré-requisitos de rede, Wildcard Routes, virtualização e infraestrutura.
+
+3. [Configuring MetalLB](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_metallb)  
+   Configuração do MetalLB, IPAddressPool e L2Advertisement para Hosted Clusters KubeVirt.
+
+4. [Configuring the default ingress and DNS for hosted control planes on OpenShift Virtualization](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_ingress_dns)  
+   Formação dos subdomínios, habilitação de Wildcard Routes e limitação de HTTPS.
+
+5. [Customized ingress and DNS behavior](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_ingress_dns_custom)  
+   Configuração personalizada de domínios e Ingress.
+
+6. [Setting up the load balancer](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/install-hcp_virt_load_balancer_deploying_hosted_control_planes_on_openshift_virtualization)  
+   Exposição do Ingress por NodePort, criação de LoadBalancers e serviços espelhados.
+
+7. [Setting up a wildcard DNS](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_virt_wildcard_dns)  
+   Configuração do Wildcard DNS associado ao endereço externo do LoadBalancer.
+
+8. [Defining a custom DNS name](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/deploy-hcp_custom_dns)  
+   Personalização do endereço DNS externo da API e requisitos de certificados.
+
+9. [OpenShift Virtualization firewall and port requirements](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/configure-hcp_virt_firewall_port_4)  
+   Requisitos de comunicação da API, Konnectivity, Ignition, OAuth e MetalLB.
+
+### Red Hat OpenShift Container Platform 4.22 — Networking and MetalLB
+
+10. [Install the MetalLB Operator from the software catalog by using the web console](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-metallb_installing_using_web_console)  
+    Instalação e validação do MetalLB Operator pela console.
+
+11. [Install from the software catalog using the CLI](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-nw_metallb_installing_operator_cli)  
+    Instalação declarativa utilizando Namespace, OperatorGroup e Subscription.
+
+12. [MetalLB concepts for layer 2 mode](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-nw_metallb_layer2)  
+    Funcionamento dos anúncios ARP e NDP, seleção do anunciante e failover.
+
+13. [Configure a service with MetalLB](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-nw_metallb_configure_svc)  
+    Criação de aplicações de teste, Services LoadBalancer, alocação de IP e análise de eventos.
+
+14. [View the IPAddressPool status](https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/networking-nw_metallb_viewing_ipaddresspool_status)  
+    Monitoramento dos endereços atribuídos e disponíveis nos pools do MetalLB.
+
+---
+
